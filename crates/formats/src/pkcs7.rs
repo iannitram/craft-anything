@@ -238,7 +238,7 @@ impl SignedData {
         }
         for c in &self.certificates {
             if let Some(p) = der::certificate_parts(c)
-                && p.issuer == self.signer_issuer.as_slice()
+                && crate::der::names_equal(p.issuer, self.signer_issuer.as_slice())
                 && p.serial == self.signer_serial.as_slice()
             {
                 return Some(c);
@@ -417,6 +417,80 @@ mod tests {
         assert!(parse_signed_data(&cms).unwrap().signed_attrs_reencoded.is_none());
         assert!(crate::verify::verify_pkcs7_detached(CONTENT, &cms).unwrap().signature_valid.is_valid());
         assert!(!crate::verify::verify_pkcs7_detached(b"changed", &cms).unwrap().signature_valid.is_valid());
+    }
+
+    fn sid_issuer_at(cms: &[u8]) -> (usize, usize) {
+        // Returns start..end byte range of the SignerInfo issuer Name.
+        let ci = crate::der::children(cms, &crate::der::read(cms, 0).unwrap());
+        let sd = crate::der::children(cms, &ci[1]);
+        let fields = crate::der::children(cms, &sd[0]);
+        let signers = crate::der::children(cms, fields.last().unwrap());
+        let signer = crate::der::children(cms, &signers[0]);
+        let sid = signer[1];
+        let issuer = crate::der::children(cms, &sid)[0];
+        (issuer.start, issuer.end())
+    }
+
+    fn patch_sid_issuer_tag(cms: &[u8], from: u8, to: u8) -> Vec<u8> {
+        let (start, end) = sid_issuer_at(cms);
+        let mut out = cms.to_vec();
+        // collect all TLVs in range
+        let mut nodes = Vec::new();
+        fn walk(data: &[u8], tlv: crate::der::Tlv, nodes: &mut Vec<crate::der::Tlv>) {
+            nodes.push(tlv);
+            for child in crate::der::children(data, &tlv) {
+                walk(data, child, nodes);
+            }
+        }
+        walk(&out, crate::der::read(&out, start).unwrap(), &mut nodes);
+        for n in nodes {
+            if (n.start >= start && n.end() <= end) && n.tag == from {
+                out[n.start] = to;
+            }
+        }
+        out
+    }
+
+    fn patch_sid_issuer_lowercase(cms: &[u8]) -> Vec<u8> {
+        let (start, end) = sid_issuer_at(cms);
+        let mut out = cms.to_vec();
+        let mut nodes = Vec::new();
+        fn walk(data: &[u8], tlv: crate::der::Tlv, nodes: &mut Vec<crate::der::Tlv>) {
+            nodes.push(tlv);
+            for child in crate::der::children(data, &tlv) {
+                walk(data, child, nodes);
+            }
+        }
+        walk(&out, crate::der::read(&out, start).unwrap(), &mut nodes);
+        for n in nodes {
+            if n.start >= start && n.end() <= end && (n.tag == 0x0c || n.tag == 0x13 || n.tag == 0x16) {
+                for b in &mut out[n.content..n.end()] {
+                    if b.is_ascii_uppercase() {
+                        *b = b.to_ascii_lowercase();
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn signer_cert_found_with_reencoded_sid_issuer_tag() {
+        let base = genuinely_signed_cms(None, &[]);
+        assert!(parse_signed_data(&base).unwrap().signer_cert().is_some());
+        let changed = patch_sid_issuer_tag(&base, 0x0c, 0x13);
+        let parsed = parse_signed_data(&changed).unwrap();
+        assert!(parsed.signer_cert().is_some(), "re-encoded issuer Name should still resolve");
+        assert!(crate::verify::verify_pkcs7_detached(CONTENT, &changed).unwrap().signature_valid.is_valid());
+    }
+
+    #[test]
+    fn signer_cert_found_with_lowercase_sid_issuer() {
+        let base = genuinely_signed_cms(None, &[]);
+        let changed = patch_sid_issuer_lowercase(&base);
+        let parsed = parse_signed_data(&changed).unwrap();
+        assert!(parsed.signer_cert().is_some(), "case variant should still resolve");
+        assert!(crate::verify::verify_pkcs7_detached(CONTENT, &changed).unwrap().signature_valid.is_valid());
     }
 
     #[test]

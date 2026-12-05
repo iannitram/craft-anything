@@ -2,6 +2,13 @@
 # One per line, written as in a catalog's first column (\n for a line break).
 # `cargo xtask i18n-coverage` lets these be missing from the catalogs, and fails once a string
 # here is translated in every catalog or no longer shown: the translation PR takes it out.
+Open in its own window
+Copy these lines
+Wrap long lines
+Drag to change the height
+{name}: build activity
+{name} is turned off. Turn it on or choose another AI.
+Choose another AI
 Requests per minute
 Set request rate
 Set to 0 for no limit.
@@ -24,6 +31,121 @@ Your sign-in was saved, but opening the site again to check it didn't work.
 The sign-in window was open too long, so it was closed. What it had saved is kept.
 Stopped waiting for the sign-in window. What it had saved is kept.
 Stopped the sign-in.
+From your request:
+A sign-in is saved for this site, and studies of it use it.
+The window opens with the saved sign-in; what you leave when you close it replaces it. To use another account, sign out on the site there first.
+Forget the saved sign-in
+Studies of this site start signed out again.
+Forgot the saved sign-in. Studies of this site start signed out again.
+No sign-in was saved, so there was nothing to forget.
+Couldn't forget the sign-in.
 Wait until the new project is made.
 This project's usage record couldn't be read, so what its builds spent isn't known.
 Arguments in square brackets must be a list of quoted words, like ["--port", "8080"]. Or leave out the brackets and separate them with spaces.
+Search project files
+Starts it and reads its tools, without adding it.
+Test a plugin
+It answered, with no tools.
+It answered with {n} tools: {names}.
+The plugin's test failed.
+This run used {tokens}, {cost}.
+This run used {tokens}. Its cost isn't known: not every turn reported its own.
+This run's builder didn't report how many tokens it used.
+Take a sound out of an Unreal game
+Hold to the floor
+{program} (or its path on {host})
+Chat AI
+Use for chat
+Builder for a new run: {name}
+No builder available for a new run.
+Builds aren't counted while this record can't be read.
+Set it aside and count again
+Moves usage.json aside as usage.unreadable.json in the project folder and starts a new record. Builds from now on are counted; earlier ones aren't included.
+Count the usage again
+Set aside as usage.unreadable.json. Builds are counted again from now.
+Couldn't set the usage record aside.
+at least {n}
+Counted again since an unreadable usage record was set aside (usage.unreadable.json): earlier builds aren't included.
+Count a project's usage again
+A newer version of Ghidra is available.
+Needs a newer Java
+Install incomplete
+Unsupported version
+Get Ghidra {version}
+Ghidra's install is incomplete.
+An older Ghidra is installed and still works. Craft Anything can bring Ghidra {version} and the Java runtime it needs (about {mb} MB) in beside it, in its own folder. Nothing else on your computer changes.
+Your reply to ‘{question}’ is saved, but its delivery isn't confirmed: {reply}
+Retry these words while the question is still waiting. If it has ended, keep them for your next message.
+Delivery status couldn't be confirmed: {reason}
+Send the answer
+Read the conversation
+Reading the conversation
+Sending your answer…
+UI scale
+UI scale percentage
+Reset UI scale
+{name} can't be attached: a message takes videos up to 100 MB.
+Attach pictures or videos
+Pictures and videos
+Videos
+Attach pictures or videos (or drop them here; paste pictures)
+The builder gets videos as files, not as pictures of their frames.
+(1 video attached)
+({n} videos attached)
+(1 picture and 1 video attached)
+({n} pictures and 1 video attached)
+(1 picture and {n} videos attached)
+({p} pictures and {v} videos attached)
+Copy this entry
+Longer than shown here: Copy takes all of it.
+Nothing here with these filters.
+Nothing recorded yet
+Show the Raw tab
+What an AI is sent and sends back shows here as it happens: messages, tool calls with their JSON, tool results and summaries. Secrets are hidden. It stays on this computer.
+cut to fit
+failed
+showing the newest {n}
+streaming
+succeeded
+{n} entries, {kb} KB kept
+{n} older ones let go
+Free models have their own daily request limits and can be busy.
+This model can't call tools, so builds ask it in plain text, which works less well.
+Its context window is only {tokens} tokens, so long builds may not fit.
+{n} models found, {free} free
+free
+no tools
+Coding agents
+Many sign in with your own subscription, so no key is needed.
+An API key, billed per use, or a model server such as llama.cpp.
+Nothing can build yet: install a coding agent such as Claude Code, Codex or Gemini CLI and sign in to it once (many sign in with your own subscription, so no API key is needed), or add an API key below.
+Install a coding agent such as Claude Code, Codex or Gemini CLI and sign in to it once, then press Look again. Many sign in with your own subscription, so no API key is needed. Or add any engine that speaks the OpenAI API, such as llama.cpp, or a hosted service with its key.
+Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window). Many sign in with your own subscription, so no API key is needed. Or add an AI with an API key. Craft Anything never sees your account.
+Nothing found yet. We look for coding agents (Claude Code, Codex, Gemini CLI: many need no API key once you sign in), API keys and local model servers (llama.cpp, LM Studio). One on another port or computer can be added on the Custom endpoint tab.
+Subscription sign-in
+Your own server
+The app's own sign-in
+Uses your plan's limits; requests aren't billed to an API key.
+Each request is billed to the key's account.
+Runs on a server you control; no account is billed.
+Uses whatever the app is signed in with: a plan or a key. Check it to find out which.
+Account: {account}
+Saved findings by kind
+No saved findings yet
+What tools find is saved here; nothing runs again to show it.
+Ask about this
+Attached: {what}
+Remove the attachment
+Extracted by
+No separate AI
+The builder takes what it needs itself.
+After the study, this AI takes the game's own files out for the builder. For everything you make, like Extracts in Settings → AI.
+unknown version
+the folder set in Settings → Engines
+the engine store
+a standard install folder
+an unpacked copy
+Ghidra {version}: {path}, from {source}.
+Some searches didn't finish, so something may be missing: {searches}.
+coding agents other than OpenCode
+the server at {address}

@@ -85,6 +85,9 @@ const DECLARED: &[Declared] = &[
     // Its print path gets neither; ACP (`acp = true` on the backend) hands over the server and
     // its permission requests, but isn't what a run does unless the person turned it on.
     Declared { id: "devin", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No },
+    // `kimi acp` takes our server in `session/new` and asks with `session/request_permission`;
+    // its print mode (`kimi -p`) has neither, so it isn't used. No live run has checked either yet.
+    Declared { id: "kimi-code", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No },
     // Its headless profile takes a patch overlay that holds the server, but no run has checked
     // that what it wants to do reaches our approval policy.
     Declared {
@@ -92,6 +95,18 @@ const DECLARED: &[Declared] = &[
         path: Path::Argv,
         tool_server: Given::Yes,
         approvals: Given::NotYet("its headless profile asks nothing of the host, and no run has checked whether an approval request reaches us"),
+        mid_turn_notes: Given::No,
+    },
+    // `zcode.cjs -p` (#1781). ZCode reads servers from `~/.zcode/cli/config.json`, where Setup can
+    // register ours, but a run hands it nothing for this build's project, and nothing in `-p`
+    // asks anyone: its `--mode` decides alone.
+    Declared {
+        id: "zcode",
+        path: Path::Argv,
+        tool_server: Given::NotYet(
+            "a run names no server of its own; ZCode's saved config (~/.zcode/cli/config.json) may hold ours from Setup, but no headless run has confirmed it reads it, and it wouldn't be this build's project",
+        ),
+        approvals: Given::NotYet("`-p` can't ask anyone; `--mode build` decides what it does, and no run has checked what that mode refuses"),
         mid_turn_notes: Given::No,
     },
     // Any other CLI: the prompt as its last argument, its output streamed as text.
@@ -160,6 +175,7 @@ mod tests {
             reads_checked: false,
             question: false,
             message_file: None,
+            run_dir: None,
         };
         (adapter.args(&cx), adapter.mcp_env(&mcp, Access::Build).ok().flatten().map(|(k, v)| format!("{k}={v}")))
     }

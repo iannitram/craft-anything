@@ -3,7 +3,8 @@
 
 use crate::js_app::{AppGraph, ModuleSummary};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::hash::Hash;
 
 fn set<'a>(it: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
     it.map(String::from).collect()
@@ -64,24 +65,30 @@ fn same_content(a: &ModuleSummary, b: &ModuleSummary) -> bool {
     }
 }
 
-/// Claim unmatched `left` items against unclaimed `right` items for one priority tier.
-fn claim_pass<L, R, K: Copy>(
-    left: &[L],
-    right: &[R],
-    matched: &mut [Option<(usize, K)>],
+/// Claim unmatched `left` items against unclaimed `right` items for one priority tier: each takes
+/// the first unclaimed right item with an equal key (`None` never matches). The right keys are
+/// indexed once per pass, so a pass doesn't rescan the right side for every left item.
+fn claim_pass<K: Hash + Eq, T: Copy>(
+    left: impl IntoIterator<Item = Option<K>>,
+    right: impl IntoIterator<Item = Option<K>>,
+    matched: &mut [Option<(usize, T)>],
     used: &mut BTreeSet<usize>,
-    tier: K,
-    mut predicate: impl FnMut(&L, &R) -> bool,
+    tier: T,
 ) {
-    for (li, l_item) in left.iter().enumerate() {
-        if matched.get(li).is_some_and(Option::is_some) {
-            continue;
+    let mut free: HashMap<K, VecDeque<usize>> = HashMap::new();
+    for (ri, key) in right.into_iter().enumerate() {
+        if let Some(key) = key
+            && !used.contains(&ri)
+        {
+            free.entry(key).or_default().push_back(ri);
         }
-        if let Some(ri) = right.iter().enumerate().position(|(ri, r_item)| !used.contains(&ri) && predicate(l_item, r_item)) {
+    }
+    for (slot, key) in matched.iter_mut().zip(left) {
+        if slot.is_none()
+            && let Some(ri) = key.and_then(|k| free.get_mut(&k)).and_then(VecDeque::pop_front)
+        {
             used.insert(ri);
-            if let Some(slot) = matched.get_mut(li) {
-                *slot = Some((ri, tier));
-            }
+            *slot = Some((ri, tier));
         }
     }
 }
@@ -99,25 +106,27 @@ enum ModuleMatch {
 /// changed, with the old name; same structure (fingerprint) elsewhere → renamed. Each right
 /// module is used once across priority passes.
 fn match_modules<'a>(l: &'a [ModuleSummary], r: &'a [ModuleSummary]) -> Value {
-    // Names without their build hash that occur exactly once on each side.
-    let unique = |mods: &'a [ModuleSummary]| {
-        let mut count: BTreeMap<String, usize> = BTreeMap::new();
-        for m in mods {
-            if let Some(k) = without_build_hash(&m.path) {
-                *count.entry(k).or_default() += 1;
-            }
+    // Each module's name without its build hash, and the names that occur exactly once on a side.
+    let hashless = |mods: &'a [ModuleSummary]| mods.iter().map(|m| without_build_hash(&m.path)).collect::<Vec<_>>();
+    let unique = |names: &[Option<String>]| {
+        let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+        for k in names.iter().flatten() {
+            *count.entry(k).or_default() += 1;
         }
-        count.into_iter().filter(|(_, n)| *n == 1).map(|(k, _)| k).collect::<BTreeSet<String>>()
+        count.into_iter().filter(|(_, n)| *n == 1).map(|(k, _)| k.to_string()).collect::<BTreeSet<String>>()
     };
-    let (unique_l, unique_r) = (unique(l), unique(r));
+    let (hashless_l, hashless_r) = (hashless(l), hashless(r));
+    let (unique_l, unique_r) = (unique(&hashless_l), unique(&hashless_r));
+    let paths = |mods: &'a [ModuleSummary]| mods.iter().map(|m| Some(&m.path));
+    let fingerprints = |mods: &'a [ModuleSummary]| mods.iter().map(|m| m.fingerprint.as_ref());
     let mut used: BTreeSet<usize> = BTreeSet::new();
     let mut matched = vec![None; l.len()];
-    claim_pass(l, r, &mut matched, &mut used, ModuleMatch::ExactPath, |m, x| x.path == m.path);
-    claim_pass(l, r, &mut matched, &mut used, ModuleMatch::Content, |m, x| !m.sha256.is_empty() && x.sha256 == m.sha256);
-    claim_pass(l, r, &mut matched, &mut used, ModuleMatch::HashlessName, |m, x| {
-        without_build_hash(&m.path).filter(|k| unique_l.contains(k) && unique_r.contains(k)).is_some_and(|k| without_build_hash(&x.path).as_ref() == Some(&k))
-    });
-    claim_pass(l, r, &mut matched, &mut used, ModuleMatch::Structure, |m, x| m.fingerprint.is_some() && x.fingerprint == m.fingerprint);
+    claim_pass(paths(l), paths(r), &mut matched, &mut used, ModuleMatch::ExactPath);
+    let hashes = l.iter().map(|m| Some(&m.sha256).filter(|h| !h.is_empty()));
+    claim_pass(hashes, r.iter().map(|x| Some(&x.sha256)), &mut matched, &mut used, ModuleMatch::Content);
+    let names = hashless_l.iter().map(|k| k.as_ref().filter(|k| unique_l.contains(*k) && unique_r.contains(*k)));
+    claim_pass(names, hashless_r.iter().map(Option::as_ref), &mut matched, &mut used, ModuleMatch::HashlessName);
+    claim_pass(fingerprints(l), fingerprints(r), &mut matched, &mut used, ModuleMatch::Structure);
 
     let mut unchanged = 0usize;
     let mut changed = Vec::new();
@@ -174,9 +183,9 @@ fn match_bundle_modules(l: &AppGraph, r: &AppGraph) -> Value {
         r.modules.iter().flat_map(|m| m.bundle_modules.iter().map(move |b| (m.path.as_str(), b))).collect();
     let mut used = BTreeSet::new();
     let mut matched = vec![None; lm.len()];
-    claim_pass(&lm, &rm, &mut matched, &mut used, "content", |(_, b), (_, x)| x.sha256 == b.sha256);
-    claim_pass(&lm, &rm, &mut matched, &mut used, "structure", |(_, b), (_, x)| x.fingerprint == b.fingerprint);
-    claim_pass(&lm, &rm, &mut matched, &mut used, "id", |(_, b), (_, x)| x.id == b.id);
+    claim_pass(lm.iter().map(|(_, b)| Some(&b.sha256)), rm.iter().map(|(_, x)| Some(&x.sha256)), &mut matched, &mut used, "content");
+    claim_pass(lm.iter().map(|(_, b)| Some(&b.fingerprint)), rm.iter().map(|(_, x)| Some(&x.fingerprint)), &mut matched, &mut used, "structure");
+    claim_pass(lm.iter().map(|(_, b)| Some(&b.id)), rm.iter().map(|(_, x)| Some(&x.id)), &mut matched, &mut used, "id");
 
     let mut tiers: BTreeMap<&str, usize> = BTreeMap::new();
     let mut changed = Vec::new();
@@ -361,8 +370,8 @@ pub fn compare_export_outlines(l: &AppGraph, r: &AppGraph) -> Value {
     let rs: Vec<&ModuleSummary> = r.modules.iter().filter(|x| x.kind == "script").collect();
     let mut used = BTreeSet::new();
     let mut matched = vec![None; ls.len()];
-    claim_pass(&ls, &rs, &mut matched, &mut used, (), |m, x| x.path == m.path);
-    claim_pass(&ls, &rs, &mut matched, &mut used, (), |m, x| m.fingerprint.is_some() && x.fingerprint == m.fingerprint);
+    claim_pass(ls.iter().map(|m| Some(&m.path)), rs.iter().map(|x| Some(&x.path)), &mut matched, &mut used, ());
+    claim_pass(ls.iter().map(|m| m.fingerprint.as_ref()), rs.iter().map(|x| x.fingerprint.as_ref()), &mut matched, &mut used, ());
 
     let mut rows = Vec::new();
     let mut changed = 0usize;
@@ -422,6 +431,17 @@ mod tests {
         assert_eq!((changed[0]["was"].as_str(), changed[0]["path"].as_str()), (Some("assets/Doctor-DIpf_I7N.js"), Some("assets/Doctor-DrkWsav4.js")));
         assert_eq!(d["removed"].as_array().unwrap().len(), 2, "two index chunks: ambiguous, left alone");
         assert_eq!(d["added"].as_array().unwrap().len(), 2);
+    }
+
+    /// Repeated paths pair in order, first left with first free right, and each right is used once.
+    #[test]
+    fn repeated_paths_pair_in_order() {
+        let m = |sha: &str| ModuleSummary { path: "index.html#inline".into(), sha256: sha.into(), kind: "script".into(), ..Default::default() };
+        let d = match_modules(&[m("a"), m("b"), m("c")], &[m("a"), m("b")]);
+        assert_eq!(d["unchanged"], 2, "{d}");
+        assert!(d["changed"].as_array().unwrap().is_empty(), "{d}");
+        assert_eq!(d["removed"].as_array().unwrap().len(), 1, "{d}");
+        assert!(d["added"].as_array().unwrap().is_empty(), "{d}");
     }
 
     #[test]

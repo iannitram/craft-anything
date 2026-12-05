@@ -53,23 +53,21 @@ pub fn env_keys(get: impl Fn(&str) -> Option<String>) -> Vec<Detected> {
         reason: if gemini {
             "Found GEMINI_API_KEY in your environment".into()
         } else {
-            "Gemini: paste a free key from Google AI Studio (aistudio.google.com/apikey)".into()
+            "Gemini: paste a free key from Google AI Studio (aistudio.google.com/api-keys)".into()
         },
         needs_key: !gemini,
     });
-    // Kimi K3.1 Pro builds through OpenRouter: with its key found, or one the person pastes.
-    let found = get("OPENROUTER_API_KEY").is_some_and(|v| !v.trim().is_empty());
-    out.push(Detected {
-        suggestion: cfg(KIMI_NAME, BackendKind::Openrouter, crate::openai::KIMI_K3_1),
-        reason: if found {
-            "Kimi K3.1 Pro through OpenRouter, with the OPENROUTER_API_KEY in your environment".into()
-        } else {
-            "Kimi K3.1 Pro through OpenRouter: paste your OpenRouter key (it starts with sk-or-)".into()
-        },
-        needs_key: !found,
-    });
+    // OpenRouter reaches many models with one key: when its key isn't set the card is offered to
+    // paste it (with the key set, the first loop above already offers it).
+    if !get("OPENROUTER_API_KEY").is_some_and(|v| !v.trim().is_empty()) {
+        out.push(Detected {
+            suggestion: cfg("OpenRouter", BackendKind::Openrouter, crate::openai::OPENROUTER_DEFAULT_MODEL),
+            reason: "OpenRouter: paste your key (it starts with sk-or-), then choose any model it offers".into(),
+            needs_key: true,
+        });
+    }
     // OpenCode Go: a paid subscription, so it is offered only when its key is already set. Gemini
-    // and Kimi are offered keyless because they are general model APIs.
+    // and OpenRouter are offered keyless because they are general model APIs.
     let go = ["OPENCODEGO_API_KEY", "OPENCODE_GO_API_KEY"].iter().any(|v| get(v).is_some_and(|k| !k.trim().is_empty()));
     if go {
         out.push(Detected {
@@ -81,8 +79,6 @@ pub fn env_keys(get: impl Fn(&str) -> Option<String>) -> Vec<Detected> {
     out
 }
 
-/// The name Kimi K3.1 Pro is added under.
-pub const KIMI_NAME: &str = "Kimi K3.1 Pro (OpenRouter)";
 /// Name given to a Google AI Studio (Gemini API key) backend.
 pub const GEMINI_NAME: &str = "Gemini (Google AI Studio)";
 
@@ -122,22 +118,31 @@ fn can_chat(model: &str) -> bool {
     !(specialised(name) || generic_gguf && specialised(model_directory))
 }
 
+/// The first model in a list that can chat, for a picker to start on.
+pub fn first_chat_model(models: &[String]) -> Option<String> {
+    chat_model(models)
+}
+
 /// One local server: connect, then list models.
 pub fn probe_local(label: &str, base: &str) -> Option<Detected> {
     if !port_open(base, PROBE) {
         return None;
     }
-    let models = match OpenAi::compatible(label, base, None, "").list_models(Duration::from_millis(700)) {
+    let timeout = Duration::from_millis(700);
+    let server = OpenAi::compatible(label, base, None, "");
+    let catalog = match server.model_catalog(timeout, timeout) {
         Ok(m) => m,
         // Something else listens there (another app's web server on 8080 answering 404): no model
         // server, so chats with it could only fail (#30).
         Err(e) if e.code == ErrorCode::GarbledOutput || e.details.as_ref().is_some_and(|d| d.get("status").is_some()) => return None,
         // No answer in time: it may still be loading a model.
-        Err(_) => Vec::new(),
+        Err(_) => Default::default(),
     };
+    let label = if label == "vLLM" && catalog.rapid_mlx { "Rapid-MLX" } else { label };
+    let models = catalog.ids;
     // A model the server has loaded comes first: LM Studio's list holds every model downloaded,
     // FastFlowLM's every model it can download, and asking for another loads or downloads it (#1434).
-    let loaded = if models.is_empty() { None } else { chat_model(&OpenAi::compatible(label, base, None, "").loaded_models(Duration::from_millis(700))) };
+    let loaded = if models.is_empty() { None } else { chat_model(&server.loaded_models(timeout)) };
     let model = match loaded.or_else(|| chat_model(&models)) {
         Some(model) => model,
         None if models.is_empty() => String::new(),
@@ -153,12 +158,21 @@ pub fn probe_local(label: &str, base: &str) -> Option<Detected> {
     Some(Detected { suggestion: c, reason, needs_key: false })
 }
 
-/// Agent CLIs on PATH.
+/// Agent CLIs on PATH, found with one listing of each folder for all of them.
 pub fn agent_clis() -> Vec<Detected> {
+    detect_agent_clis(|_| true, None)
+}
+
+/// Detect agent CLIs matching `include`; an optional `probe_timeout` bounds multi-candidate
+/// OpenCode version probes during discovery so one slow probe fits inside [`TOTAL`].
+fn detect_agent_clis(include: impl Fn(&str) -> bool, probe_timeout: Option<Duration>) -> Vec<Detected> {
+    let mut lookup = craft_anything_platform::which::Lookup::new(craft_anything_platform::which::search_path());
+    let probe_budget = probe_timeout.unwrap_or(crate::cli_agents::OPENCODE_PROBE_BUDGET);
     crate::cli_agents::KNOWN
         .iter()
+        .filter(|(id, _, _)| include(id))
         .filter_map(|(id, prog, display)| {
-            crate::cli_agents::find_program(prog).map(|p| Detected {
+            crate::cli_agents::find_program_scan(prog, &mut lookup, probe_budget).map(|p| Detected {
                 suggestion: cfg(display, BackendKind::AgentCli, id),
                 reason: format!("Found {display} at {}", p.display()),
                 needs_key: false,
@@ -329,53 +343,171 @@ fn servers_to_probe(lm_port: Option<u16>, opencode: Vec<(String, String)>) -> Ve
     all
 }
 
-/// Everything, bounded by [`TOTAL`].
+/// A part of the scan that runs on a thread of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    /// The search for agent programs on `PATH`, all but OpenCode.
+    AgentSearch,
+    /// The search for OpenCode on `PATH`, with the version probes that pick one.
+    OpenCodeSearch,
+    /// The probe of one local server. For a valid address, `base` has no user name, password or query.
+    LocalServer { label: String, base: String },
+}
+
+impl Part {
+    /// Whether this part looks for coding agents on this computer.
+    pub fn finds_agents(&self) -> bool {
+        matches!(self, Self::AgentSearch | Self::OpenCodeSearch)
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::AgentSearch => "the search for agent programs other than OpenCode".to_string(),
+            Self::OpenCodeSearch => "the search for OpenCode".to_string(),
+            Self::LocalServer { label, .. } => format!("the probe of {label}"),
+        }
+    }
+
+    fn thread_name(&self) -> &'static str {
+        match self {
+            Self::OpenCodeSearch => "ai-detect-opencode",
+            Self::AgentSearch | Self::LocalServer { .. } => "ai-detect",
+        }
+    }
+}
+
+/// Why a part gave no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// It was still running when the wait ended.
+    TimedOut,
+    /// It panicked (see [`run_part`]).
+    Panicked,
+    /// Every part's thread ended, and this one sent nothing. A fallback: [`run_part`] sends even
+    /// after a panic.
+    Ended,
+    /// Its thread couldn't be started.
+    NotStarted,
+}
+
+impl Why {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::TimedOut => "it was still running when the wait ended",
+            Self::Panicked => "it failed with an internal error",
+            Self::Ended => "its thread ended without an answer",
+            Self::NotStarted => "its thread couldn't be started",
+        }
+    }
+}
+
+/// A part whose answer is left out of the scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    pub part: Part,
+    pub why: Why,
+}
+
+impl LeftOut {
+    /// One English sentence, for the log and the CLI.
+    pub fn message(&self) -> String {
+        format!("Detect left out {}: {}.", self.part.describe(), self.why.describe())
+    }
+}
+
+/// What a scan found, and the parts of it that gave no answer: when there are any, `found` may be
+/// missing something.
+#[derive(Debug, Clone, Default)]
+pub struct Detection {
+    pub found: Vec<Detected>,
+    pub left_out: Vec<LeftOut>,
+}
+
+/// `base` as a left-out server is shown: for a valid address, without the `user:password@`, the query
+/// and the fragment that one in a person's OpenCode settings can hold. The app shows it, and can have
+/// it read aloud.
+fn shown_address(base: &str) -> String {
+    let Some((scheme, rest)) = base.split_once("://") else { return base.to_string() };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let shown = format!("{scheme}://{host}{path}");
+    shown.split(['?', '#']).next().unwrap_or_default().to_string()
+}
+
+/// What a part sends: its number and its answer, or `None` when it panicked.
+type PartAnswer = (usize, Option<Vec<Detected>>);
+
+/// Runs one part and always answers, with `None` when it panicked, so a panic isn't taken for a part
+/// that is still running (the receiver only learns that a thread ended when every sender is gone).
+fn run_part(tx: &mpsc::Sender<PartAnswer>, number: usize, work: impl FnOnce() -> Vec<Detected>) {
+    let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).ok();
+    let _ = tx.send((number, answer));
+}
+
+/// The answers of the parts in `waiting` (each by its number), for at most `wait` from `start`; the
+/// parts that gave none are named, not just left out.
+fn gather(rx: &mpsc::Receiver<PartAnswer>, mut waiting: Vec<(usize, Part)>, start: Instant, wait: Duration) -> (Vec<(usize, Vec<Detected>)>, Vec<LeftOut>) {
+    let mut answers = Vec::new();
+    let mut left_out = Vec::new();
+    while !waiting.is_empty() {
+        match rx.recv_timeout(wait.saturating_sub(start.elapsed())) {
+            Ok((number, answer)) => {
+                let part = waiting.iter().position(|(n, _)| *n == number).map(|i| waiting.remove(i).1);
+                match (answer, part) {
+                    (Some(found), _) => answers.push((number, found)),
+                    (None, Some(part)) => left_out.push(LeftOut { part, why: Why::Panicked }),
+                    (None, None) => {}
+                }
+            }
+            Err(e) => {
+                let why = if matches!(e, mpsc::RecvTimeoutError::Timeout) { Why::TimedOut } else { Why::Ended };
+                left_out.extend(waiting.drain(..).map(|(_, part)| LeftOut { part, why }));
+            }
+        }
+    }
+    (answers, left_out)
+}
+
+/// Everything, bounded by [`TOTAL`]. [`detect_report`] also says which parts gave no answer.
 pub fn detect_all() -> Vec<Detected> {
+    detect_report().found
+}
+
+/// [`detect_all`], with the parts it left out. Each of those is also named in the log.
+pub fn detect_report() -> Detection {
     let start = Instant::now();
-    let (tx, rx) = mpsc::channel::<(usize, Vec<Detected>)>();
-    let mut jobs = 0usize;
+    let (tx, rx) = mpsc::channel::<PartAnswer>();
+    let mut waiting: Vec<(usize, Part)> = Vec::new();
+    let mut left_out: Vec<LeftOut> = Vec::new();
+    let mut spawn = |number: usize, part: Part, work: Box<dyn FnOnce() -> Vec<Detected> + Send>| {
+        let tx = tx.clone();
+        match std::thread::Builder::new().name(part.thread_name().into()).spawn(move || run_part(&tx, number, work)) {
+            Ok(_) => waiting.push((number, part)),
+            Err(_) => left_out.push(LeftOut { part, why: Why::NotStarted }),
+        }
+    };
     for (i, (label, base)) in local_servers().into_iter().enumerate() {
-        let tx = tx.clone();
-        if std::thread::Builder::new()
-            .name("ai-detect".into())
-            .spawn(move || {
-                let _ = tx.send((i + 10, probe_local(&label, &base).into_iter().collect()));
-            })
-            .is_ok()
-        {
-            jobs += 1;
-        }
+        let part = Part::LocalServer { label: label.clone(), base: shown_address(&base) };
+        spawn(i + 10, part, Box::new(move || probe_local(&label, &base).into_iter().collect()));
     }
-    {
-        let tx = tx.clone();
-        if std::thread::Builder::new()
-            .name("ai-detect".into())
-            .spawn(move || {
-                let _ = tx.send((5, agent_clis()));
-            })
-            .is_ok()
-        {
-            jobs += 1;
-        }
-    }
+    // Keep pure filesystem CLI lookups separate from OpenCode's version probe (#1111) so a slow
+    // OpenCode probe can never starve the rest of the CLI list.
+    spawn(5, Part::AgentSearch, Box::new(|| detect_agent_clis(|id| id != "opencode", None)));
+    spawn(6, Part::OpenCodeSearch, Box::new(|| detect_agent_clis(|id| id == "opencode", Some(Duration::from_millis(900)))));
     drop(tx);
     let mut parts: Vec<(usize, Vec<Detected>)> = vec![(0, env_keys(|v| std::env::var(v).ok()))];
-    while jobs > 0 {
-        let left = TOTAL.saturating_sub(start.elapsed());
-        match rx.recv_timeout(left) {
-            Ok(p) => {
-                parts.push(p);
-                jobs -= 1;
-            }
-            Err(_) => break,
-        }
+    let (answers, late) = gather(&rx, waiting, start, TOTAL);
+    parts.extend(answers);
+    left_out.extend(late);
+    for d in &left_out {
+        log::warn!("{}", d.message());
     }
     let mut hosts = crate::ssh::ssh_hosts();
     hosts.truncate(5);
     let ssh: Vec<Detected> = hosts.into_iter().flat_map(remote_agents).collect();
     parts.push((100, ssh));
     parts.sort_by_key(|(i, _)| *i);
-    parts.into_iter().flat_map(|(_, v)| v).collect()
+    Detection { found: parts.into_iter().flat_map(|(_, v)| v).collect(), left_out }
 }
 
 /// SSH aliases are suggestions, not proof that an agent is installed there.
@@ -385,7 +517,11 @@ fn remote_agents(host: String) -> Vec<Detected> {
         .map(|(id, label)| {
             let mut c = cfg(&format!("{label} on {host}"), BackendKind::AgentCli, id);
             c.ssh_host = Some(host.clone());
-            Detected { suggestion: c, reason: format!("SSH host {host} from ~/.ssh/config (check that {label} is installed there)"), needs_key: false }
+            Detected {
+                suggestion: c,
+                reason: format!("SSH host {host} from ~/.ssh/config (adding it checks that {label} is installed there)"),
+                needs_key: false,
+            }
         })
         .collect()
 }
@@ -447,16 +583,20 @@ mod tests {
         assert!(find("OpenRouter").reason.contains("OPENROUTER_API_KEY"));
         // Gemini is always offered; without its key it asks for one.
         assert!(find(GEMINI_NAME).needs_key);
-        // Kimi K3.1 Pro rides on the OpenRouter key, so it needs none of its own.
-        assert!(!find(KIMI_NAME).needs_key);
+        // With its key found, OpenRouter is offered once, as ready.
+        assert!(!find("OpenRouter").needs_key);
+        assert_eq!(d.iter().filter(|x| x.suggestion.name == "OpenRouter").count(), 1);
         // A paid subscription is not advertised to someone who has no key for it.
         assert!(d.iter().all(|x| x.suggestion.name != OPENCODE_GO_NAME));
         // Without any key, everything that can be pasted is still offered.
         let none = env_keys(|_| Some("  ".into()));
         assert!(none.iter().all(|x| x.needs_key));
-        for name in [GEMINI_NAME, KIMI_NAME] {
+        for name in [GEMINI_NAME, "OpenRouter"] {
             assert!(none.iter().any(|x| x.suggestion.name == name), "{name} offered");
         }
+        let card = none.iter().find(|x| x.suggestion.name == "OpenRouter").expect("OpenRouter card");
+        assert_eq!((card.suggestion.kind, card.suggestion.model.as_str()), (BackendKind::Openrouter, crate::openai::OPENROUTER_DEFAULT_MODEL));
+        assert_eq!(none.iter().filter(|x| x.suggestion.name == "OpenRouter").count(), 1);
     }
 
     /// OpenCode Go is offered when its key is set, under either of its environment names.
@@ -510,6 +650,23 @@ mod tests {
         let found = probe_local("llama.cpp server", &serve("200 OK", r#"{"object":"list","data":[{"id":"qwen3-8b"}]}"#)).unwrap();
         assert_eq!((found.suggestion.name.as_str(), found.suggestion.model.as_str()), ("llama.cpp server (local)", "qwen3-8b"));
         assert!(probe_local("Ollama", &serve("200 OK", r#"{"object":"list","data":[]}"#)).is_some(), "running with no model yet");
+    }
+
+    #[test]
+    fn local_model_detection_identifies_rapid_mlx_on_the_vllm_port() {
+        use crate::tests::serve;
+        for (body, label) in [
+            (r#"{"data":[{"id":"qwen3-8b","owned_by":"rapid-mlx"}]}"#, "Rapid-MLX"),
+            (r#"{"data":[{"id":"qwen3-8b","owned_by":"vllm"}]}"#, "vLLM"),
+            (r#"{"data":[{"id":"qwen3-8b"}]}"#, "vLLM"),
+        ] {
+            let url = serve("200 OK", body);
+            let found = probe_local("vLLM", &url).unwrap();
+            assert_eq!(found.suggestion.name, format!("{label} (local)"));
+            assert_eq!(found.reason, format!("Found {label} running with 1 model"));
+            assert_eq!(found.suggestion.model, "qwen3-8b");
+            assert_eq!(found.suggestion.base_url.as_deref(), Some(url.as_str()));
+        }
     }
 
     /// #127: an embedding model listed first isn't the one chatted with.
@@ -688,5 +845,46 @@ mod tests {
         let t = Instant::now();
         let _ = detect_all();
         assert!(t.elapsed() < TOTAL + Duration::from_millis(1500));
+    }
+
+    /// A part that panicked answers with `None`, so it is named as failed, not as slow; a part still
+    /// running when the wait ends is named as timed out; and when every sender is gone the rest ended.
+    #[test]
+    fn a_part_that_gives_no_answer_is_named_with_why() {
+        let wait = Duration::from_millis(50);
+        let (tx, rx) = mpsc::channel::<PartAnswer>();
+        tx.send((10, Some(Vec::new()))).unwrap();
+        tx.send((5, None)).unwrap();
+        let server = |label: &str| Part::LocalServer { label: label.into(), base: format!("http://{label}") };
+        let waiting = vec![(10, server("a")), (5, Part::AgentSearch), (11, server("b"))];
+        let (answers, left_out) = gather(&rx, waiting, Instant::now(), wait);
+        assert_eq!(answers.len(), 1, "the part that answered is kept");
+        assert_eq!(
+            left_out,
+            [LeftOut { part: Part::AgentSearch, why: Why::Panicked }, LeftOut { part: server("b"), why: Why::TimedOut }],
+            "the panicked part is not called slow although another part is still running"
+        );
+        drop(tx);
+
+        let (tx, rx) = mpsc::channel::<PartAnswer>();
+        drop(tx);
+        let (answers, left_out) = gather(&rx, vec![(5, Part::AgentSearch)], Instant::now(), wait);
+        assert!(answers.is_empty());
+        assert_eq!(left_out, [LeftOut { part: Part::AgentSearch, why: Why::Ended }]);
+    }
+
+    /// A left-out server's address is shown on screen, so it carries no secret.
+    #[test]
+    fn a_shown_address_holds_no_password_or_query() {
+        assert_eq!(shown_address("http://u:p@ss@ollama:11434/v1"), "http://ollama:11434/v1");
+        assert_eq!(shown_address("http://u:p?w@gpu.lan/v1?key=k#f"), "http://gpu.lan/v1");
+        assert_eq!(shown_address("http://[::1]:8080/a@b"), "http://[::1]:8080/a@b", "an @ in the path stays");
+    }
+
+    #[test]
+    fn a_part_that_panics_still_answers() {
+        let (tx, rx) = mpsc::channel::<PartAnswer>();
+        run_part(&tx, 5, || panic!("a probe failed"));
+        assert!(matches!(rx.try_recv(), Ok((5, None))));
     }
 }

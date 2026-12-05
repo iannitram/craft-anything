@@ -247,13 +247,23 @@ fn parse_dir(
                     walk(data, sb, inodes, dirs, child_ref, &path, limits, img, depth + 1, seen);
                 }
                 2 | 9 => {
+                    let declared = inodes.at(child_ref).and_then(|p| inode_file_size(&inodes.data, p));
                     let bytes = inodes.at(child_ref).and_then(|p| file_bytes(data, sb, &inodes.data, p, limits, img));
-                    let size = bytes.as_ref().map(|b| b.len() as u64).unwrap_or(0);
+                    let size = declared.unwrap_or_else(|| bytes.as_ref().map(|b| b.len() as u64).unwrap_or(0));
                     img.entries.push(FsEntry::file(path, size, bytes));
                 }
                 3 | 10 => {
-                    let target = inodes.at(child_ref).and_then(|p| symlink_target(&inodes.data, p)).unwrap_or_default();
-                    img.entries.push(FsEntry::symlink(path, target));
+                    let (target, size) = match inodes.at(child_ref) {
+                        Some(p) => {
+                            let declared_len = Reader::new(&inodes.data).u32_le(p + 20).map(u64::from).unwrap_or(0);
+                            let target = symlink_target(&inodes.data, p).unwrap_or_default();
+                            let size = if target.is_empty() && declared_len > 0 { declared_len } else { target.len() as u64 };
+                            (target, size)
+                        }
+                        None => (String::new(), 0),
+                    };
+                    let symlink_target = if target.is_empty() { None } else { Some(target) };
+                    img.entries.push(FsEntry { path, kind: FsKind::Symlink, size, symlink_target, data: None });
                 }
                 _ => img.entries.push(FsEntry { path, kind: FsKind::Other, size: 0, symlink_target: None, data: None }),
             }
@@ -265,6 +275,15 @@ fn symlink_target(idata: &[u8], pos: usize) -> Option<String> {
     let r = Reader::new(idata);
     let len = r.u32_le(pos + 20)? as usize;
     idata.get(pos + 24..pos + 24 + len.min(4096)).map(|b| String::from_utf8_lossy(b).into_owned())
+}
+
+fn inode_file_size(idata: &[u8], pos: usize) -> Option<u64> {
+    let r = Reader::new(idata);
+    match r.u16_le(pos)? {
+        2 => r.u32_le(pos + 28).map(u64::from),
+        9 => r.u64_le(pos + 24),
+        _ => None,
+    }
 }
 
 /// Read a regular file's bytes: its data blocks (from the archive body) plus any tail fragment.

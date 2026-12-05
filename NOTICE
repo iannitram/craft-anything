@@ -15,6 +15,7 @@ list (author, source, license) is in ATTRIBUTION.md.
 - Inter (assets/fonts/) — SIL Open Font License 1.1. See assets/fonts/OFL-Inter.txt.
 - JetBrains Mono (assets/fonts/) — SIL Open Font License 1.1. See assets/fonts/OFL-JetBrainsMono.txt.
 - Archivo (assets/fonts/) — SIL Open Font License 1.1. See assets/fonts/OFL-Archivo.txt.
+- DM Sans (assets/fonts/) — SIL Open Font License 1.1. See assets/fonts/OFL-DMSans.txt.
 - Geist Mono (assets/fonts/) — SIL Open Font License 1.1. See assets/fonts/OFL-GeistMono.txt.
 - Lucide icons (assets/icons/) — ISC License. See assets/icons/LICENSE-lucide.txt.
 - egui default fonts (embedded by the epaint_default_fonts crate):
@@ -27,5 +28,9 @@ list (author, source, license) is in ATTRIBUTION.md.
 
 Rust crates are listed with their licences in the third-party licence bundle shipped with each
 release (see docs/licences.md).
+
+The website-language parser uses icu_locale_core 2.3.0 (Unicode ICU4X), unmodified, under
+Unicode-3.0. Copyright © 2020-2024 Unicode, Inc. Its complete license and notices ship in the
+third-party licence bundle; the source and exact version are recorded in ATTRIBUTION.md.
 
 Builds made with craft-fonts (CRAFT_FONTS_DIR) also embed the fonts listed in ATTRIBUTION.md.

@@ -1,8 +1,9 @@
-//! `chat` and `ai list|detect|add|test`.
+//! `chat` and `ai list|detect|add|models|test`.
 
 use crate::output::Format;
 use crate::{Cli, INTERRUPTED, emit, fail, make_engine, out};
 use clap::{Args, Subcommand};
+use craft_anything_ai::raw::RawLog;
 use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendKind, BackendOptions, Effort};
 use craft_anything_evidence::ToolError;
 use serde_json::{Value, json};
@@ -23,6 +24,10 @@ pub struct ChatArgs {
     /// Plain-words answers.
     #[arg(long)]
     pub beginner: bool,
+    /// Print the raw stream instead of the answer: one JSON line per message, tool call, tool
+    /// result, summary or note, in order, with secrets hidden and long texts cut.
+    #[arg(long)]
+    pub raw: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -43,6 +48,10 @@ pub enum AiCommand {
         base_url: Option<String>,
         #[arg(long)]
         ssh_host: Option<String>,
+        /// The agent's program or path (on that SSH host, or on this computer), instead of its
+        /// usual name. It is checked before the backend is saved.
+        #[arg(long)]
+        program: Option<String>,
         /// Read the API key from this environment variable (keys are never taken on the command line).
         #[arg(long)]
         key_env: Option<String>,
@@ -97,18 +106,48 @@ pub enum AiCommand {
     /// to high), which is sent no
     /// level until one is set. `default` goes back to the usual; leave it out to see the choices.
     Effort { name: String, level: Option<String> },
+    /// List the models a service or server offers, without adding it.
+    Models {
+        /// anthropic, openai, openrouter, gemini, openai_compatible
+        #[arg(long)]
+        kind: String,
+        /// The server's address (needed for openai_compatible).
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Read the API key from this environment variable.
+        #[arg(long)]
+        key_env: Option<String>,
+        /// Read the API key from stdin.
+        #[arg(long)]
+        key_stdin: bool,
+    },
     /// Show or change an API backend's requests per minute. Zero removes the limit.
     RequestRate { name: String, requests_per_minute: Option<u32> },
     /// Show or choose the tools a builder on an API backend is offered: auto, lean (building only)
     /// or full (every tool). Auto gives a local model the lean list below a 64k window and every
     /// tool from there; a paid service always gets every tool.
     Tools { name: String, list: Option<String> },
-    /// Send a tiny request and report latency.
-    Test { name: String },
+    /// Send a tiny request and report latency. With a name it tests that saved backend; without
+    /// one, `--kind` (and `--base-url` for openai_compatible) tests a service that isn't added.
+    Test {
+        name: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// Read the API key from this environment variable.
+        #[arg(long)]
+        key_env: Option<String>,
+        /// Read the API key from stdin.
+        #[arg(long)]
+        key_stdin: bool,
+    },
     /// Choose the backend that builds (leave the name out to go back to automatic).
     Builder { name: Option<String> },
     /// Choose the backend that takes a game's own files out after the study, in Deep mode (an API
-    /// backend such as Kimi K3 through OpenRouter; leave the name out to turn it off).
+    /// backend such as one through OpenRouter; leave the name out to turn it off).
     Extractor { name: Option<String> },
 }
 
@@ -146,7 +185,10 @@ pub fn chat(cli: &Cli, a: &ChatArgs) -> u8 {
         Err(e) => return fail(&e, cli.format()),
     };
     conv.send(&a.question);
-    let jsonl = cli.format() == Format::Jsonl;
+    let mut raw = a.raw.then(|| RawOut::new(a.backend.as_deref().unwrap_or("agent"), &a.question));
+    // The raw stream is the output: nothing else goes to stdout.
+    let jsonl = cli.format() == Format::Jsonl && raw.is_none();
+    let quiet = raw.is_some();
     let mut code = 0u8;
     let mut stopped = false;
     loop {
@@ -162,8 +204,20 @@ pub fn chat(cli: &Cli, a: &ChatArgs) -> u8 {
             std::thread::sleep(Duration::from_millis(15));
             continue;
         }
+        if let Some(r) = raw.as_mut() {
+            r.record(&events);
+        }
         let mut done = false;
         for ev in events {
+            if quiet {
+                match &ev {
+                    AgentEvent::ConsentNeeded { call_id, .. } => conv.answer_consent(call_id, cli.allow_run),
+                    AgentEvent::Error { .. } => code = 1,
+                    AgentEvent::TurnDone { .. } => done = true,
+                    _ => {}
+                }
+                continue;
+            }
             if jsonl {
                 out(&serde_json::to_string(&ev).unwrap_or_default());
             }
@@ -214,7 +268,51 @@ pub fn chat(cli: &Cli, a: &ChatArgs) -> u8 {
             break;
         }
     }
+    if let Some(r) = raw.as_mut() {
+        r.finish();
+    }
     if stopped { 130 } else { code }
+}
+
+/// `chat --raw`: the agent's raw record, printed one settled entry at a time.
+struct RawOut {
+    log: RawLog,
+    /// The first entry not printed yet.
+    next: u64,
+}
+
+impl RawOut {
+    fn new(agent: &str, question: &str) -> Self {
+        let mut log = RawLog::new(agent);
+        log.record_sent(question);
+        let mut r = Self { log, next: 0 };
+        r.print(false);
+        r
+    }
+
+    fn record(&mut self, events: &[AgentEvent]) {
+        self.log.record(events);
+        self.print(false);
+    }
+
+    /// Print what's left, the reply still open included.
+    fn finish(&mut self) {
+        self.print(true);
+    }
+
+    fn print(&mut self, all: bool) {
+        let open = if all { None } else { self.log.open() };
+        // Entries let go to stay within the caps before they were printed are skipped.
+        let mut next = self.next;
+        for e in self.log.entries().filter(|e| e.seq >= self.next) {
+            if Some(e.seq) == open {
+                break;
+            }
+            out(&serde_json::to_string(e).unwrap_or_default());
+            next = e.seq.saturating_add(1);
+        }
+        self.next = next;
+    }
 }
 
 fn read_key(key_env: &Option<String>, key_stdin: bool) -> Result<Option<String>, String> {
@@ -229,6 +327,12 @@ fn read_key(key_env: &Option<String>, key_stdin: bool) -> Result<Option<String>,
     }
     Ok(None)
 }
+
+fn parse_kind(kind: &str) -> Option<BackendKind> {
+    serde_json::from_value(json!(kind)).ok()
+}
+
+const KINDS: &str = "--kind must be one of anthropic, openai, openrouter, gemini, openai_compatible";
 
 /// Dispatch AI configuration, discovery and model-selection commands through the shared hub.
 /// Render results in the requested format and return an exit status for success or failure.
@@ -255,14 +359,18 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
             0
         }
         AiCommand::Detect => {
-            emit(&serde_json::to_value(hub.detect()).unwrap_or(Value::Null), f);
+            let report = hub.detect_report();
+            emit(&serde_json::to_value(report.found).unwrap_or(Value::Null), f);
             // On stderr, so the list on stdout stays what scripts read.
             for hint in hub.detect_hints() {
                 eprintln!("note: {} {}", hint.message(), hint.remediation());
             }
+            for left_out in report.left_out {
+                eprintln!("note: {} The list may be incomplete. Run the command again.", left_out.message());
+            }
             0
         }
-        AiCommand::Add { name, kind, model, base_url, ssh_host, key_env, key_stdin, acp } => {
+        AiCommand::Add { name, kind, model, base_url, ssh_host, program, key_env, key_stdin, acp } => {
             let kind: BackendKind = match serde_json::from_value(json!(kind)) {
                 Ok(k) => k,
                 Err(_) => return crate::usage_error("--kind must be one of anthropic, openai, openrouter, openai_compatible, agent_cli"),
@@ -283,7 +391,8 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
             }
             let model = model.clone().or_else(|| kind.suggested_models().first().map(|m| m.to_string())).unwrap_or_default();
             let cfg = BackendConfig { name: name.clone(), kind, model, base_url: base_url.clone(), ssh_host: ssh_host.clone(), enabled: true };
-            let entry = BackendEntry { config: cfg.clone(), options: BackendOptions { acp: acp.then_some(true), ..Default::default() } };
+            let entry =
+                BackendEntry { config: cfg.clone(), options: BackendOptions { acp: acp.then_some(true), command: program.clone(), ..Default::default() } };
             match hub.add_backend_with(entry, key) {
                 Ok(()) => {
                     emit(&json!({"added": cfg}), f);
@@ -492,13 +601,51 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
             }
             Err(e) => fail(&e, f),
         },
-        AiCommand::Test { name } => match hub.test_backend(name) {
+        AiCommand::Models { kind, base_url, key_env, key_stdin } => {
+            let Some(kind) = parse_kind(kind) else { return crate::usage_error(KINDS) };
+            let key = match read_key(key_env, *key_stdin) {
+                Ok(k) => k,
+                Err(m) => return crate::usage_error(&m),
+            };
+            match hub.list_model_details_at(kind, base_url.as_deref(), key) {
+                Ok(details) => {
+                    // `models` stays the plain ids; `details` adds what the service said about
+                    // each (OpenRouter: free, tool calls, context window).
+                    let models: Vec<&str> = details.iter().map(|m| m.id.as_str()).collect();
+                    emit(&json!({"kind": kind, "models": models, "details": details}), f);
+                    0
+                }
+                Err(e) => fail(&e, f),
+            }
+        }
+        AiCommand::Test { name: Some(name), .. } => match hub.test_backend(name) {
             Ok(r) => {
                 emit(&serde_json::to_value(r).unwrap_or(Value::Null), f);
                 0
             }
             Err(e) => fail(&e, f),
         },
+        AiCommand::Test { name: None, kind, base_url, model, key_env, key_stdin } => {
+            let Some(kind) = kind.as_deref().and_then(parse_kind) else {
+                return crate::usage_error("give a backend name, or --kind (and --base-url for openai_compatible)");
+            };
+            if kind == BackendKind::OpenaiCompatible && base_url.is_none() {
+                return crate::usage_error("--base-url is needed for openai_compatible");
+            }
+            let key = match read_key(key_env, *key_stdin) {
+                Ok(k) => k,
+                Err(m) => return crate::usage_error(&m),
+            };
+            let model = model.clone().or_else(|| kind.suggested_models().first().map(|m| m.to_string())).unwrap_or_default();
+            let cfg = BackendConfig { name: "Untitled".into(), kind, model, base_url: base_url.clone(), ssh_host: None, enabled: true };
+            match hub.test_config(&cfg, key) {
+                Ok(r) => {
+                    emit(&serde_json::to_value(r).unwrap_or(Value::Null), f);
+                    0
+                }
+                Err(e) => fail(&e, f),
+            }
+        }
     }
 }
 

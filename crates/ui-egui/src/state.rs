@@ -178,6 +178,26 @@ pub enum ChatItem {
     AddBrain,
 }
 
+/// A saved item attached to the next chat message: the record it's in and, when one was picked,
+/// the row within it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAttachment {
+    pub evidence_id: String,
+    pub operation: String,
+    /// What the person sees on the chip (the item's name, or the record's summary).
+    pub label: String,
+    /// The row within the record (a function, a string), when the item is one.
+    #[serde(default)]
+    pub item: Option<String>,
+}
+
+impl ChatAttachment {
+    /// What the AI is sent with the message.
+    pub fn for_ai(&self) -> String {
+        craft_anything_engine::tools::evidence_groups::attachment_text(&self.evidence_id, &self.operation, self.item.as_deref())
+    }
+}
+
 /// Left-rail sections in Experienced mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 pub enum RailKind {
@@ -190,10 +210,12 @@ pub enum RailKind {
     Classes,
     Modules,
     Resources,
+    /// What studies already found, from the saved evidence (`core_evidence_groups_list`).
+    Saved,
 }
 
 impl RailKind {
-    pub const ALL: [RailKind; 8] = [
+    pub const ALL: [RailKind; 9] = [
         RailKind::Targets,
         RailKind::Functions,
         RailKind::Strings,
@@ -202,6 +224,7 @@ impl RailKind {
         RailKind::Classes,
         RailKind::Modules,
         RailKind::Resources,
+        RailKind::Saved,
     ];
 
     pub fn title(self) -> &'static str {
@@ -214,6 +237,7 @@ impl RailKind {
             RailKind::Classes => "Classes",
             RailKind::Modules => "Modules",
             RailKind::Resources => "Resources",
+            RailKind::Saved => "Saved findings",
         }
     }
 
@@ -227,6 +251,7 @@ impl RailKind {
             RailKind::Classes => "boxes",
             RailKind::Modules => "package",
             RailKind::Resources => "folder-open",
+            RailKind::Saved => "history",
         }
     }
 
@@ -247,6 +272,7 @@ impl RailKind {
             },
             RailKind::Modules => &["js_app_map"],
             RailKind::Resources => &["native_pe_resources_list"],
+            RailKind::Saved => &[craft_anything_engine::tools::evidence_groups::GROUPS_TOOL],
         }
     }
 }
@@ -320,6 +346,8 @@ pub enum BottomTab {
     Agent,
     Jobs,
     Log,
+    /// Each agent's raw stream (#547), when Settings shows it.
+    Raw,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -429,6 +457,18 @@ pub struct UiState {
     /// The row picked in a rail list (JSON of the row).
     pub selection: Option<Value>,
     pub selected_evidence: Option<String>,
+    /// Which kind of saved findings the Saved findings list shows.
+    #[serde(default)]
+    pub saved_group: craft_anything_engine::tools::evidence_groups::Group,
+    /// The saved item the next message to the AI is about (from "Ask about this").
+    #[serde(default)]
+    pub chat_attachment: Option<ChatAttachment>,
+    /// Put the keyboard in the agent's prompt box on the next frame.
+    #[serde(skip)]
+    pub focus_composer: bool,
+    /// The ledger size the Saved findings list was last read at; it reads again when it changes.
+    #[serde(skip)]
+    pub saved_seen: Option<usize>,
     pub palette: PaletteState,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
@@ -473,9 +513,21 @@ pub struct UiState {
     /// Settings → Plugins: the plugin being added.
     #[serde(default)]
     pub plugin_form: PluginForm,
+    /// The remote command being typed for an SSH agent suggestion, by suggestion name.
+    #[serde(default)]
+    pub remote_commands: BTreeMap<String, String>,
     /// The Game files screen.
     #[serde(default)]
     pub game: GameFiles,
+    /// The console has a Raw tab with each agent's raw stream (#547). Off until turned on.
+    #[serde(default)]
+    pub show_raw: bool,
+    /// The Raw tab's kinds of entry the person turned off.
+    #[serde(default)]
+    pub raw_hidden: std::collections::BTreeSet<craft_anything_ai::raw::RawFilter>,
+    /// The agent whose raw stream is showing; `None`: the newest.
+    #[serde(skip)]
+    pub raw_agent: Option<String>,
 }
 
 /// The Game files screen: a game's folder, its archives, the one open and its rows.
@@ -606,6 +658,12 @@ impl PluginForm {
         self.is_command() && plugin_args(&self.args) == PluginArgs::BadList
     }
 
+    /// The plugins_test params: those of plugins_add for an MCP server (a .wasm file has no
+    /// server to start).
+    pub fn test_params(&self) -> Option<serde_json::Value> {
+        self.params().filter(|p| p.get("wasm").is_none())
+    }
+
     /// The plugins_add params, or None while it's incomplete or its arguments are refused.
     pub fn params(&self) -> Option<serde_json::Value> {
         let (id, place) = (self.id.trim(), self.place.trim());
@@ -650,6 +708,10 @@ impl Default for UiState {
             bottom_open: true,
             selection: None,
             selected_evidence: None,
+            saved_group: Default::default(),
+            chat_attachment: None,
+            focus_composer: false,
+            saved_seen: None,
             palette: PaletteState::default(),
             settings_open: false,
             settings_tab: SettingsTab::General,
@@ -669,7 +731,11 @@ impl Default for UiState {
             pin_draft: Default::default(),
             answers: BTreeMap::new(),
             plugin_form: PluginForm::default(),
+            remote_commands: BTreeMap::new(),
             game: GameFiles::default(),
+            show_raw: false,
+            raw_hidden: Default::default(),
+            raw_agent: None,
         }
     }
 }
@@ -705,6 +771,15 @@ mod tests {
         assert_eq!(f("ls", "server", "[1, 2] --x"), Some(serde_json::json!({"id": "ls", "command": "server", "args": ["[1,", "2]", "--x"]})));
         assert_eq!(f("", "npx", ""), None);
         assert_eq!(f("x", "  ", ""), None);
+    }
+
+    #[test]
+    fn only_a_plugin_server_is_tested() {
+        let form = |place: &str| PluginForm { id: "docs".into(), place: place.into(), args: String::new() };
+        assert_eq!(form("npx").test_params(), form("npx").params());
+        assert!(form("https://mcp.example.com/mcp").test_params().is_some());
+        assert_eq!(form("/plugins/words.wasm").test_params(), None);
+        assert_eq!(form("").test_params(), None);
     }
 
     #[test]

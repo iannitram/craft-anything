@@ -138,7 +138,7 @@ pub fn hero(app: &mut CraftApp, ui: &mut Ui, w: f32) {
         step_title(ui, 2, "Say what you want");
         ui.add_space(theme::space::MD);
         // The example matches the tile picked above (a "recreate this website" hint under
-        // "Nothing — start fresh" contradicts the choice).
+        // "Start fresh" contradicts the choice).
         let d = &app.state.make;
         let hint = match &d.target {
             TargetRef::Local { .. } if d.game => "For example: the same game, with a high-score table",
@@ -210,7 +210,7 @@ fn mine(app: &mut CraftApp, ui: &mut Ui, w: f32) {
                     ui.add_space(theme::space::XL);
                     ui.label(RichText::new(tr("your files there are the app, edited in place")).size(theme::SMALL).color(t.text_dim));
                     ui.label(RichText::new("·").size(theme::SMALL).color(t.text_faint));
-                    if widgets::link(ui, "Pick another folder…").clicked() {
+                    if widgets::link_sized(ui, "Pick another folder…", theme::SMALL).clicked() {
                         app.pick(Pick::OwnProject);
                     }
                 });
@@ -253,7 +253,9 @@ fn request_box(app: &mut CraftApp, ui: &mut Ui, hint: &str, attach: Option<&str>
         crate::prompt_box::PromptBox {
             name: "Say what you want",
             hint: tr(hint),
-            rows: (3, 10),
+            min_rows: 3,
+            viewport_height: crate::prompt_box::ViewportHeight::PaneWithRowFloor(10),
+            text_height_limit: None,
             attach,
             previews: &previews,
             stop_button: None,
@@ -284,6 +286,63 @@ fn engine_choices(app: &mut CraftApp, ui: &mut Ui) {
         ui.add_space(theme::space::LG);
         let on = app.state.make.generate_assets;
         crate::engine_ui::assets_toggle(app, ui, on);
+        extracted_by(app, ui);
+    }
+}
+
+/// "Extracted by": the AI that takes a game's own files out after the study, before the build
+/// (`Role::Extractor`). Shown only where a run uses it: an original game on this computer, in Deep
+/// mode. The choices are the AIs reached over their API that are on and can start: a hosted one
+/// needs its key (`missing_key`, read with the backends off the UI thread), a local server needs
+/// none, and coding agents can't take this job. While one is chosen the row stays, so it can be
+/// cleared even when nothing else qualifies. It's the app's one setting, as "Extract with this" in
+/// Settings → AI is, and says so.
+fn extracted_by(app: &mut CraftApp, ui: &mut Ui) {
+    let choices: Vec<String> = app
+        .backends
+        .iter()
+        .filter(|b| b.enabled && b.kind != craft_anything_ai::BackendKind::AgentCli && !app.missing_key.contains(&b.name))
+        .map(|b| b.name.clone())
+        .collect();
+    if !app.settings.deep_mode || !matches!(app.state.make.target, TargetRef::Local { .. }) || (choices.is_empty() && app.extractor.is_none()) {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let none = tr("No separate AI");
+    let mut pick = None;
+    ui.add_space(theme::space::LG);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tr("Extracted by")).size(theme::BODY).color(t.text_dim));
+        let shown = app.extractor.clone().unwrap_or_else(|| none.clone());
+        // As wide as its longest choice, and never past the row (`widgets::combo` bounds it).
+        let spacing = ui.spacing();
+        let chrome = 2.0 * spacing.button_padding.x + spacing.icon_width + spacing.icon_spacing;
+        let widest = std::iter::once(&none)
+            .chain(&choices)
+            .chain(app.extractor.as_ref())
+            .map(|s| widgets::label_galley(ui, s, widgets::CONTROL_TEXT, t.text).size().x)
+            .fold(0.0_f32, f32::max);
+        let width = (widest + chrome).ceil();
+        let r = widgets::combo(ui, widgets::dropdown("extracted-by"), width, shown, |ui| {
+            if widgets::menu_item(ui, app.extractor.is_none(), none.clone()).on_hover_text(tr("The builder takes what it needs itself.")).clicked() {
+                pick = Some(None);
+            }
+            for name in &choices {
+                if widgets::menu_item(ui, app.extractor.as_ref() == Some(name), name).clicked() {
+                    pick = Some(Some(name.clone()));
+                }
+            }
+        });
+        widgets::named(r.response, "Extracted by");
+    });
+    ui.add_space(theme::space::XS);
+    ui.label(
+        RichText::new(tr("After the study, this AI takes the game's own files out for the builder. For everything you make, like Extracts in Settings → AI."))
+            .size(theme::SMALL)
+            .color(t.text_faint),
+    );
+    if let Some(p) = pick {
+        app.set_role(craft_anything_ai::Role::Extractor, p);
     }
 }
 
@@ -301,20 +360,17 @@ fn look(app: &mut CraftApp, ui: &mut Ui, w: f32) {
             crate::engine_ui::deep_needed(app, ui);
             return;
         }
-        let size = Vec2::new(ui.available_width(), 72.0);
-        ui.spacing_mut().item_spacing.y = theme::space::SM;
-        if widgets::choice_tile(ui, size, "app-window", "An app or a file", "See how a program works: what it does, what it talks to, what's inside.", false)
-            .clicked()
-        {
-            app.pick(Pick::OpenFile);
-        }
-        if widgets::choice_tile(ui, size, "globe", "A website", "See how a page is built: its layout, styles, scripts and the requests it makes.", false)
-            .clicked()
-        {
-            app.state.modal = Some(crate::state::Modal::Website);
-        }
-        if widgets::choice_tile(ui, size, "package", "A game's files", "See what a game packs, and save its pictures as PNG files.", false).clicked() {
-            app.state.screen = crate::state::Screen::GameFiles;
+        let tile = |icon, label, blurb| widgets::Tile { icon, label, blurb, on: false };
+        let tiles = [
+            tile("app-window", "An app or a file", "See how a program works: what it does, what it talks to, what's inside."),
+            tile("globe", "A website", "See how a page is built: its layout, styles, scripts and the requests it makes."),
+            tile("package", "A game's files", "See what a game packs, and save its pictures as PNG files."),
+        ];
+        match widgets::choice_tiles(ui, &tiles, 1, 72.0) {
+            Some(0) => app.pick(Pick::OpenFile),
+            Some(1) => app.state.modal = Some(crate::state::Modal::Website),
+            Some(_) => app.state.screen = crate::state::Screen::GameFiles,
+            None => {}
         }
     });
 }
@@ -338,27 +394,14 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
     let local = matches!(d.target, TargetRef::Local { .. }).then_some(d.game);
     let website = local.is_none() && (d.editing_url || !d.url.is_empty());
     let scratch = local.is_none() && !website;
-    let gap = theme::space::MD;
-    let cols = if ui.available_width() > 760.0 { 4 } else { 2 };
-    let tile_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-    let size = Vec2::new(tile_w, 60.0);
-    let mut pick = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::splat(gap);
-        for (i, (icon, label, on)) in [
-            ("globe", "A website", website),
-            ("app-window", "An app", local == Some(false)),
-            ("puzzle", "A game", local == Some(true)),
-            ("sparkles", "Nothing — start fresh", scratch),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if widgets::choice_tile(ui, size, icon, label, "", on).clicked() {
-                pick = Some(i);
-            }
-        }
-    });
+    let tile = |icon, label, on| widgets::Tile { icon, label, blurb: "", on };
+    let tiles = [
+        tile("globe", "A website", website),
+        tile("app-window", "An app", local == Some(false)),
+        tile("puzzle", "A game", local == Some(true)),
+        tile("sparkles", "Start fresh", scratch),
+    ];
+    let pick = widgets::choice_tiles(ui, &tiles, 4, 60.0);
     let m = &mut app.state.make;
     if matches!(pick, Some(0) | Some(3)) {
         // A different kind of start: forget the last game's engine and the engine picked for it.
@@ -415,16 +458,21 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
         }
     }
     let m = &app.state.make;
-    let url = (website && !m.url.trim().is_empty() && url_problem(&m.url).is_none()).then(|| normalize_url(&m.url));
+    // Nothing typed or picked: Start studies the address in the request (`resolve_target`), so
+    // that one can be signed in to as well.
+    let from_request = m.url.trim().is_empty() && m.target == TargetRef::None;
+    let url = if from_request { find_url(&m.request) } else { website.then(|| normalize_url(&m.url)) };
+    let url = url.filter(|u| url_problem(u).is_none());
     // A window already open stays in view (with its way out) whatever is picked meanwhile.
     if url.is_some() || app.signing_in.is_some() {
-        sign_in(app, ui, url.as_deref());
+        sign_in(app, ui, url.as_deref(), from_request);
     }
 }
 
 /// A site that shows more to someone signed in: the person signs in to it in a browser window
-/// of its own, and studies of the site then see what they see (`web_site_sign_in`).
-fn sign_in(app: &mut CraftApp, ui: &mut Ui, url: Option<&str>) {
+/// of its own, and studies of the site then see what they see (`web_site_sign_in`). One saved
+/// already is said, with a way to forget it (`web_site_sign_out`).
+fn sign_in(app: &mut CraftApp, ui: &mut Ui, url: Option<&str>, from_request: bool) {
     let t = Tokens::get(ui.ctx());
     ui.add_space(theme::space::SM);
     ui.horizontal_wrapped(|ui| {
@@ -435,13 +483,32 @@ fn sign_in(app: &mut CraftApp, ui: &mut Ui, url: Option<&str>) {
                 app.jobs.cancel(job);
             }
         } else if let Some(url) = url {
-            ui.label(RichText::new(tr("Does the site show more once you're signed in?")).size(theme::SMALL).color(t.text_dim));
-            let hint = tr("A browser window opens: sign in there yourself, then close it. Craft Anything never sees your password. The sign-in is kept on this computer and used when this site is studied.");
+            // The address isn't in view up here: name the site it's for.
+            if from_request {
+                let (from, site) = (tr("From your request:"), site_name(&serde_json::json!({ "url": url })));
+                ui.label(RichText::new(format!("{from} {site}")).size(theme::SMALL).color(t.text));
+            }
+            let saved = app.sign_in_saved(url);
+            let question = tr(if saved { "A sign-in is saved for this site, and studies of it use it." } else { "Does the site show more once you're signed in?" });
+            ui.label(RichText::new(question).size(theme::SMALL).color(t.text_dim));
+            let hint = tr(if saved {
+                "The window opens with the saved sign-in; what you leave when you close it replaces it. To use another account, sign out on the site there first."
+            } else {
+                "A browser window opens: sign in there yourself, then close it. Craft Anything never sees your password. The sign-in is kept on this computer and used when this site is studied."
+            });
             let free = app.creating.is_none();
+            let busy = tr("Wait until the new project is made.");
             let button = ui.add(widgets::Button::new(widgets::ButtonKind::Secondary, "Sign in to this site").enabled(free));
-            let button = if free { button.on_hover_text(hint) } else { button.on_disabled_hover_text(tr("Wait until the new project is made.")) };
+            let button = if free { button.on_hover_text(hint) } else { button.on_disabled_hover_text(busy.as_str()) };
             if button.clicked() && free {
                 app.sign_in_to_site(url);
+            }
+            if saved {
+                let forget = ui.add(widgets::Button::new(widgets::ButtonKind::Secondary, "Forget the saved sign-in").enabled(free));
+                let forget = if free { forget.on_hover_text(tr("Studies of this site start signed out again.")) } else { forget.on_disabled_hover_text(busy.as_str()) };
+                if forget.clicked() && free {
+                    app.forget_site_sign_in(url);
+                }
             }
         }
     });
@@ -483,20 +550,21 @@ fn look_inside(app: &mut CraftApp, ui: &mut Ui) {
     });
     ui.add_space(theme::space::SM);
     let deep = app.settings.deep_mode;
-    let gap = theme::space::MD;
-    let size = Vec2::new(((ui.available_width() - gap) / 2.0).floor(), 72.0);
-    let mut pick = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for (on, icon, label, blurb) in [
-            (false, "shield-check", "Clean room", "Nothing inside it is read; Craft Anything works from what you can see. Your version gets its own art."),
-            (true, "microscope", "Deep", "Craft Anything reads its code and files with every tool it has. For your private use."),
-        ] {
-            if widgets::choice_tile(ui, size, icon, label, blurb, deep == on).clicked() {
-                pick = Some(on);
-            }
-        }
-    });
+    let tiles = [
+        widgets::Tile {
+            icon: "shield-check",
+            label: "Clean room",
+            blurb: "Nothing inside it is read; Craft Anything works from what you can see. Your version gets its own art.",
+            on: !deep,
+        },
+        widgets::Tile {
+            icon: "microscope",
+            label: "Deep",
+            blurb: "Craft Anything reads its code and files with every tool it has. For your private use.",
+            on: deep,
+        },
+    ];
+    let pick = widgets::choice_tiles(ui, &tiles, 2, 72.0).map(|i| i == 1);
     if let Some(on) = pick {
         app.set_deep(on);
     }
@@ -510,7 +578,7 @@ fn look_inside(app: &mut CraftApp, ui: &mut Ui) {
             icons::show(ui, "cpu", theme::icon::MD, t.icon);
             let line = format!("{} {}", crate::engine_ui::ghidra_memory_words(app), tr("More makes a big program's first look faster."));
             ui.label(RichText::new(line).size(theme::SMALL).color(t.text_dim)).on_hover_text(crate::engine_ui::ghidra_memory_guide());
-            if widgets::link(ui, "Change").clicked() {
+            if widgets::link_sized(ui, "Change", theme::SMALL).clicked() {
                 app.state.settings_open = true;
                 app.state.settings_tab = crate::state::SettingsTab::Engines;
             }

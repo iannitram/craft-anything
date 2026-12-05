@@ -191,7 +191,11 @@ fn main() {
             },
             |harness| {
                 use egui_kittest::kittest::Queryable as _;
-                harness.get_by_value("English").click();
+                let current = craft_anything_ui_egui::i18n::LANGUAGES
+                    .iter()
+                    .find(|lang| lang.code == craft_anything_ui_egui::i18n::language())
+                    .map_or("English", |lang| lang.name);
+                harness.get_by_value(current).click();
                 harness.step();
                 // The list fades in on the clock.
                 std::thread::sleep(std::time::Duration::from_millis(200));
@@ -216,7 +220,7 @@ fn main() {
             },
             |harness| {
                 use egui_kittest::kittest::Queryable as _;
-                harness.get_by_label("Help").click();
+                harness.get_by_label(&craft_anything_ui_egui::i18n::tr("Help")).click();
                 harness.step();
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 for _ in 0..12 {
@@ -403,6 +407,9 @@ fn main() {
     if want("make-deep-ready") {
         render(&out, "make-deep-ready", w, h, scale, move || {
             let mut a = engine_app(None, false);
+            let support = a.settings.engine_store_dir().join(craft_anything_engines::ghidra::get::ID).join("standin").join("support");
+            let launcher = if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" };
+            let _ = std::fs::create_dir_all(&support).and_then(|_| std::fs::write(support.join(launcher), b""));
             a.settings.deep_mode = true;
             a
         });
@@ -424,6 +431,42 @@ fn main() {
             a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Engines;
             a
         });
+    }
+    for (name, tab) in [
+        ("settings-builds", craft_anything_ui_egui::state::SettingsTab::Builds),
+        ("settings-plugins", craft_anything_ui_egui::state::SettingsTab::Plugins),
+        ("settings-safety", craft_anything_ui_egui::state::SettingsTab::Safety),
+    ] {
+        if want(name) {
+            render(&out, name, w, h, scale, move || {
+                let mut a = engine_app(None, false);
+                a.state.settings_open = true;
+                a.state.settings_tab = tab;
+                a
+            });
+        }
+    }
+    // Every settings tab in Advanced mode, the denser type the people who live in Settings see.
+    {
+        use craft_anything_ui_egui::state::SettingsTab as T;
+        for (name, tab) in [
+            ("advanced-settings", T::General),
+            ("advanced-settings-engines", T::Engines),
+            ("advanced-settings-ai", T::Ai),
+            ("advanced-settings-builds", T::Builds),
+            ("advanced-settings-plugins", T::Plugins),
+            ("advanced-settings-safety", T::Safety),
+        ] {
+            if want(name) {
+                render(&out, name, w, h, scale, move || {
+                    let mut a = demo::app(demo::engine(Mode::Experienced, true));
+                    demo::fill_projects(&mut a);
+                    a.state.settings_open = true;
+                    a.state.settings_tab = tab;
+                    a
+                });
+            }
+        }
     }
     // Settings → AI: each asset provider's key (none saved yet), and three AIs: one in use, one
     // building, one extracting a game's files; settings-ai-error adds a save that failed.

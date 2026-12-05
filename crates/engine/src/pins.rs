@@ -15,16 +15,28 @@
 //! those take no more space. A rebuild replaces or deletes files, which leaves the pin's as they
 //! were; only a file rewritten in place changes in both. Programs a pin or Play started are kept
 //! in [`Runs`], one at a time per folder unless another is asked for.
+//!
+//! Where copies clone (APFS on macOS, Btrfs or XFS on Linux, ReFS on Windows), a media file with
+//! the same bytes as one in an earlier frozen pin is copied from that pin's file rather than from
+//! the project's, so the two share their blocks until one is written to; each pin still keeps a
+//! file of its own, so writing to one never changes another. Elsewhere (NTFS, ext4) the match
+//! would only read each file again and save nothing, so it isn't made.
+//!
+//! A pin of a **website** copies the built site (`dist/`, `build/`, `out/` or the app itself) into
+//! `app/`, and opening it serves that copy on a loopback port of its own ([`Sites`]).
 
 use crate::inbox::now_ms;
+use crate::outputs::CargoEnv;
 use crate::versioned;
 use crate::workspace::{self, Workspace};
 use craft_anything_evidence::{ErrorCode, ToolError};
+use craft_anything_platform::serve::StaticServer;
 use craft_anything_platform::sync::Mutex;
 use craft_anything_platform::{Ended, Launch, Launched};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
@@ -36,13 +48,21 @@ pub const PIN_FILE: &str = "pin.json";
 /// Where a pin keeps a program it copied from outside the app (a moved Cargo target directory).
 const PIN_PROGRAM: &str = "pin-program";
 /// The current `pin.json` format version.
-pub const PIN_VERSION: u32 = 2;
+pub const PIN_VERSION: u32 = 3;
 /// Version 2 remembers the program selected for an argument-free launch inside the copied app.
-const PIN_STEPS: &[versioned::Step<Value>] = &[pin_v1_to_v2];
+/// Version 3 marks a website's pin (`site`): a build that doesn't know it would take the pin for
+/// a program and save it as one.
+const PIN_STEPS: &[versioned::Step<Value>] = &[pin_v1_to_v2, pin_v2_to_v3];
 
 fn pin_v1_to_v2(doc: &mut Value) -> Result<(), String> {
     let object = doc.as_object_mut().ok_or_else(|| "a pin must be an object".to_string())?;
     object.insert("program".into(), Value::Null);
+    Ok(())
+}
+
+fn pin_v2_to_v3(doc: &mut Value) -> Result<(), String> {
+    let object = doc.as_object_mut().ok_or_else(|| "a pin must be an object".to_string())?;
+    object.insert("site".into(), Value::Bool(false));
     Ok(())
 }
 const _: () = assert!(PIN_STEPS.len() as u32 + 1 == PIN_VERSION, "one step per pin.json version after the first");
@@ -116,6 +136,9 @@ pub struct Pin {
     /// Older pins and launches through an external runtime keep the existing discovery path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<PathBuf>,
+    /// A website: its copy is the built site, served rather than started.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub site: bool,
 }
 
 impl Pin {
@@ -124,6 +147,7 @@ impl Pin {
     }
 
     /// The folder its program runs from: its copy, or the project's app for a live pin.
+    /// For a website, the folder that is served.
     pub fn app_dir(&self, ws: &Workspace) -> PathBuf {
         match self.mode {
             PinMode::Frozen | PinMode::Light => self.dir(ws).join("app"),
@@ -135,8 +159,9 @@ impl Pin {
         self.dir(ws).join("last-run.log")
     }
 
-    /// Resolve the recorded program within the copy; old pins retain their discovery behavior.
-    pub(crate) fn launch(&self, ws: &Workspace, godot: Option<&Path>) -> Result<(PathBuf, Vec<String>), ToolError> {
+    /// Resolve the recorded program within the copy; old pins retain their discovery behavior. A
+    /// saved Live pin finds the project's build where `cargo` says Cargo puts it.
+    pub(crate) fn launch(&self, ws: &Workspace, godot: Option<&Path>, cargo: &CargoEnv) -> Result<(PathBuf, Vec<String>), ToolError> {
         let app = self.app_dir(ws);
         if self.mode.keeps_copy()
             && let Some(relative) = &self.program
@@ -159,7 +184,7 @@ impl Pin {
         // A pin from before programs were recorded: its own copy decides, not where Cargo builds
         // the project now (a global target-dir would point at the latest build). A saved Live pin
         // has no copy: it starts the project's app, whose build may be wherever Cargo put it.
-        let found = if self.mode.keeps_copy() { crate::outputs::launch_inside(&app, godot) } else { crate::outputs::launch(&app, godot) };
+        let found = if self.mode.keeps_copy() { crate::outputs::launch_inside(&app, godot) } else { crate::outputs::launch_in(&app, godot, cargo) };
         found.ok_or_else(|| {
             ToolError::new(ErrorCode::NotFound, "There's nothing to start: no built program in this pin.")
                 .with_remediation("Pin a working build or open the folder to look.")
@@ -177,10 +202,13 @@ pub fn play_log(ws: &Workspace) -> PathBuf {
 }
 
 /// Read a `pin.json` of any version this build understands; a newer one is read as far as its
-/// fields are known.
+/// fields are known. Only a missing version means version 1.
 pub fn read_pin(bytes: &[u8]) -> Result<Pin, ToolError> {
     let mut doc: Value = serde_json::from_slice(bytes).map_err(|e| ToolError::invalid(format!("it isn't valid JSON: {e}")))?;
-    let found = doc.get("version").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
+    let found = match doc.get("version") {
+        None => 1,
+        Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| ToolError::invalid(format!("its version ({v}) isn't a whole number")))?,
+    };
     if found <= PIN_VERSION {
         let reached = versioned::upgrade(&mut doc, found, 1, PIN_STEPS).map_err(|e| ToolError::invalid(format!("it couldn't be brought up to date: {e}")))?;
         if let Some(obj) = doc.as_object_mut() {
@@ -234,6 +262,8 @@ struct Planned {
     len: u64,
     /// A light pin may share it with the project.
     shared: bool,
+    /// Made as a link to this path, relative to where it goes, when a link can be made.
+    link: Option<PathBuf>,
 }
 
 /// What a copy of `app` keeps of the folders a copy normally leaves out, for its start.
@@ -303,9 +333,7 @@ impl Plan {
     /// Every (file, where it goes under `to`) the copy makes, in order.
     fn files(&self, ws: &Workspace, to: &Path) -> Result<Vec<Planned>, ToolError> {
         let (mut own, mut dependencies) = (Vec::new(), Vec::new());
-        let skip = |p: &Path| {
-            workspace::rebuilt(p) || ws.is_own_record(p) || p.file_name().and_then(|n| n.to_str()).is_some_and(|n| NEVER_COPIED.contains(&n)) || stray_copy(p)
-        };
+        let skip = |p: &Path| workspace::rebuilt(p) || ws.is_own_record(p) || never_copied(p) || stray_copy(p);
         walk(&self.app, to, &skip, 0, &mut own)?;
         for k in &self.keep {
             let (from, whole) = match k {
@@ -314,13 +342,7 @@ impl Plan {
             };
             let rel = from.strip_prefix(&self.app).map_err(|_| ToolError::internal("a kept folder isn't inside the app"))?;
             if whole {
-                walk(
-                    from,
-                    &to.join(rel),
-                    &|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| NEVER_COPIED.contains(&n)) || stray_copy(p),
-                    0,
-                    &mut dependencies,
-                )?;
+                walk(from, &to.join(rel), &|p| never_copied(p) || stray_copy(p), 0, &mut dependencies)?;
             } else {
                 for e in std::fs::read_dir(from).map_err(|e| ToolError::io(from.display(), e))?.flatten() {
                     if let Ok(m) = e.metadata()
@@ -352,17 +374,36 @@ impl Plan {
             }
         }
         let beside_program = |p: &Path| p.parent() == self.program_dir.as_deref();
-        let media = |p: &Path| p.extension().and_then(|e| e.to_str()).is_some_and(|e| SHARED_KINDS.contains(&e.to_ascii_lowercase().as_str()));
         let own = own.into_iter().map(|f| (f, true));
         let dependencies = dependencies.into_iter().map(|f| (f, false));
         Ok(own
             .chain(dependencies)
             .map(|((from, to, len), is_own)| {
                 let shared = !beside_program(&from) && (!is_own || media(&from));
-                Planned { from, to, len, shared }
+                Planned { from, to, len, shared, link: None }
             })
             .collect())
     }
+}
+
+fn media(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| SHARED_KINDS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+fn never_copied(p: &Path) -> bool {
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| NEVER_COPIED.contains(&n))
+}
+
+/// Every file of a built website under `to`: all of it is the site's, so nothing in it is left out
+/// as compiler output. A light pin shares its media.
+fn site_files(ws: &Workspace, site: &Path, to: &Path) -> Result<Vec<Planned>, ToolError> {
+    let mut found = Vec::new();
+    // The preview server serves a link that stays inside the site as what it points to; the pin
+    // must too, so those are copied as their targets.
+    let root = std::fs::canonicalize(site).map_err(|e| ToolError::io(site.display(), e))?;
+    let mut within = Within { chain: vec![root.clone()], root, to: to.to_path_buf(), entries: 0, links: HashMap::new() };
+    walk_in(site, to, &|p| ws.is_own_record(p) || never_copied(p), Some(&mut within), 0, &mut found)?;
+    Ok(found.into_iter().map(|(from, to, len)| Planned { shared: media(&from), link: within.links.remove(&to), from, to, len }).collect())
 }
 
 fn compiler_leftover(p: &Path) -> bool {
@@ -391,43 +432,131 @@ fn stray_copy(p: &Path) -> bool {
 
 /// How deep a copy goes.
 const WALK_DEPTH: usize = 64;
+/// Most files and folders a website's copy walks, counting each time a link leads to one again:
+/// a folder linked from each of 24 folders nested in one another is walked 2^24 times.
+const WALK_ENTRIES: usize = 100_000;
 
 fn walk(from: &Path, to: &Path, skip: &dyn Fn(&Path) -> bool, depth: usize, out: &mut Vec<(PathBuf, PathBuf, u64)>) -> Result<(), ToolError> {
+    walk_in(from, to, skip, None, depth, out)
+}
+
+/// The canonical folder whose links [`walk_in`] follows, and the real folders it is walking into.
+struct Within {
+    root: PathBuf,
+    chain: Vec<PathBuf>,
+    /// Where `root` is copied to.
+    to: PathBuf,
+    /// Files and folders walked so far, up to [`WALK_ENTRIES`].
+    entries: usize,
+    /// Each copy of a linked file named unlike it (`main -> build/app.js`), and the way from that
+    /// copy's folder to the file's own copy: the server picks a file's kind by its name, so the
+    /// copy stays a link to it, as the preview serves it.
+    links: HashMap<PathBuf, PathBuf>,
+}
+
+/// [`walk`], also following each link whose target is inside `within`'s root, from that target;
+/// other links are left out, and so are links to what `skip` leaves out or to a folder being walked.
+fn walk_in(
+    from: &Path,
+    to: &Path,
+    skip: &dyn Fn(&Path) -> bool,
+    mut within: Option<&mut Within>,
+    depth: usize,
+    out: &mut Vec<(PathBuf, PathBuf, u64)>,
+) -> Result<(), ToolError> {
     if depth > WALK_DEPTH {
         return Err(ToolError::new(ErrorCode::OverLimit, format!("{} is nested more than {WALK_DEPTH} folders deep.", from.display())));
     }
     for entry in std::fs::read_dir(from).map_err(|e| ToolError::io(from.display(), e))? {
         let entry = entry.map_err(|e| ToolError::io(from.display(), e))?;
-        let (path, kind) = (entry.path(), entry.file_type().map_err(|e| ToolError::io(entry.path().display(), e))?);
-        if skip(&path) || kind.is_symlink() {
+        let (mut path, mut kind) = (entry.path(), entry.file_type().map_err(|e| ToolError::io(entry.path().display(), e))?);
+        if skip(&path) {
             continue;
+        }
+        if let Some(w) = within.as_deref_mut() {
+            w.entries += 1;
+            if w.entries > WALK_ENTRIES {
+                return Err(ToolError::new(
+                    ErrorCode::OverLimit,
+                    format!("{} holds more than {WALK_ENTRIES} files and folders, counting each one its links lead to.", w.root.display()),
+                )
+                .with_remediation("Remove the links that lead to the same folders again, then pin it."));
+            }
+        }
+        let linked = kind.is_symlink();
+        if linked {
+            let Some(w) = within.as_deref() else { continue };
+            let Some(target) = std::fs::canonicalize(&path).ok().filter(|t| t.starts_with(&w.root)) else { continue };
+            // A link into `.git` or the project's records, or back up to a folder being walked
+            // (`self -> .`, which would never end), isn't followed.
+            if target.ancestors().take_while(|a| *a != w.root).any(skip) || w.chain.contains(&target) {
+                continue;
+            }
+            kind = std::fs::metadata(&target).map_err(|e| ToolError::io(target.display(), e))?.file_type();
+            path = target;
         }
         let dest = to.join(entry.file_name());
         if kind.is_dir() {
-            walk(&path, &dest, skip, depth + 1, out)?;
+            match within.as_deref_mut() {
+                Some(w) => {
+                    let real = if linked { path.clone() } else { w.chain.last().map_or_else(|| path.clone(), |r| r.join(entry.file_name())) };
+                    w.chain.push(real);
+                    let walked = walk_in(&path, &dest, skip, Some(&mut *w), depth + 1, out);
+                    w.chain.pop();
+                    walked?;
+                }
+                None => walk_in(&path, &dest, skip, None, depth + 1, out)?,
+            }
         } else if kind.is_file() {
-            out.push((path, dest, entry.metadata().map(|m| m.len()).unwrap_or(0)));
+            if linked
+                && let Some(w) = within.as_deref_mut()
+                && !same_extension(Path::new(&entry.file_name()), &path)
+                && let (Ok(real), Ok(here)) = (path.strip_prefix(&w.root), to.strip_prefix(&w.to))
+            {
+                let up: PathBuf = here.components().map(|_| "..").collect();
+                w.links.insert(dest.clone(), up.join(real));
+            }
+            let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            out.push((path, dest, len));
         }
     }
     Ok(())
 }
 
-/// What there is to start in `app`: the program and its arguments (see `outputs::launch_now`). A
-/// website isn't pinned yet.
-fn start_of(app: &Path, godot: Option<&Path>) -> Result<(PathBuf, Vec<String>), ToolError> {
-    if crate::outputs::site_dir(app).is_some() {
-        return Err(ToolError::unsupported("This project made a website, and websites can't be pinned yet.").with_remediation("Use project_preview to see it."));
+fn same_extension(a: &Path, b: &Path) -> bool {
+    let extension = |p: &Path| p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+    extension(a) == extension(b)
+}
+
+/// What a build in `app` is: a website's folder, or a program and its arguments (see
+/// `outputs::launch_now`).
+enum Built {
+    Site(PathBuf),
+    Program(PathBuf, Vec<String>),
+}
+
+fn built_in(app: &Path, godot: Option<&Path>) -> Result<Built, ToolError> {
+    if let Some(site) = crate::outputs::site_dir(app) {
+        return Ok(Built::Site(site));
     }
-    crate::outputs::launch_now(app, godot).ok_or_else(|| {
+    let (program, args) = crate::outputs::launch_now(app, godot).ok_or_else(|| {
         ToolError::new(ErrorCode::NotFound, "There's nothing to pin yet: no built program in this project.")
             .with_remediation("Finish a build first (rebuild), then pin it.")
-    })
+    })?;
+    Ok(Built::Program(program, args))
+}
+
+/// The files a pin of `built` copies, under `to`.
+fn planned(ws: &Workspace, built: &Built, to: &Path) -> Result<Vec<Planned>, ToolError> {
+    match built {
+        Built::Site(site) => site_files(ws, site, to),
+        Built::Program(program, args) => Plan::new(ws, program, args.is_empty()).files(ws, to),
+    }
 }
 
 /// What a pin of the project's current build would take on disk.
 pub fn estimate(ws: &Workspace, godot: Option<&Path>) -> Result<Size, ToolError> {
-    let (program, args) = start_of(&ws.app_dir(), godot)?;
-    let files = Plan::new(ws, &program, args.is_empty()).files(ws, Path::new(""))?;
+    let files = planned(ws, &built_in(&ws.app_dir(), godot)?, Path::new(""))?;
     let bytes = |only_copied: bool| files.iter().filter(|f| !(only_copied && f.shared)).fold(0u64, |n, f| n.saturating_add(f.len));
     Ok(Size { bytes: bytes(false), files: files.len() as u64, light_bytes: bytes(true) })
 }
@@ -439,8 +568,12 @@ pub fn create(ws: &Workspace, mode: PinMode, name: Option<&str>, godot: Option<&
         return Err(ToolError::invalid("Live pins aren't made any more: one only opened the latest build, as Play does.")
             .with_remediation("Pin it as frozen or light."));
     }
-    let (program, args) = start_of(&ws.app_dir(), godot)?;
-    let recorded_program = if args.is_empty() { pin_program(&ws.app_dir(), &program) } else { None };
+    let built = built_in(&ws.app_dir(), godot)?;
+    let recorded_program = match &built {
+        Built::Program(program, args) if args.is_empty() => pin_program(&ws.app_dir(), program),
+        _ => None,
+    };
+    let site = matches!(built, Built::Site(_));
     let parent = ws.root.join(PINNED);
     std::fs::create_dir_all(&parent).map_err(|e| ToolError::io(parent.display(), e))?;
     let mut id = list(ws).iter().map(|p| p.id).max().unwrap_or(0).saturating_add(1);
@@ -460,11 +593,32 @@ pub fn create(ws: &Workspace, mode: PinMode, name: Option<&str>, godot: Option<&
         (None, Some(r)) => format!("{project} · round {r}"),
         (None, None) => format!("{project} · pin {id}"),
     };
-    let mut pin =
-        Pin { version: PIN_VERSION, id, name, mode, created_ms: now_ms(), round, bytes: 0, shared_bytes: 0, copied_shared_bytes: 0, program: recorded_program };
+    let mut pin = Pin {
+        version: PIN_VERSION,
+        id,
+        name,
+        mode,
+        created_ms: now_ms(),
+        round,
+        bytes: 0,
+        shared_bytes: 0,
+        copied_shared_bytes: 0,
+        program: recorded_program,
+        site,
+    };
     let made = (|| {
-        (pin.bytes, pin.shared_bytes, pin.copied_shared_bytes) = copy(ws, &program, args.is_empty(), &pin.app_dir(ws), mode, progress)?;
-        pin.launch(ws, godot)?;
+        let files = planned(ws, &built, &pin.app_dir(ws))?;
+        let pinned = if craft_anything_platform::fs::clones_in(&ws.root.join(PINNED)) { PinnedMedia::of(ws) } else { PinnedMedia::default() };
+        (pin.bytes, pin.shared_bytes, pin.copied_shared_bytes) = copy_files(&files, mode, &pinned, progress, &|from, to| std::fs::hard_link(from, to))?;
+        // Only copies are made here, and a copy's program is looked for inside it, where no
+        // Cargo environment applies.
+        if !site {
+            pin.launch(ws, godot, &CargoEnv::default())?;
+        } else if !pin.app_dir(ws).join("index.html").is_file() {
+            // The site was found by an index.html that leads out of it, which the copy leaves out.
+            return Err(ToolError::new(ErrorCode::NotFound, "There's nothing to serve in this pin: the website's index.html isn't part of the site.")
+                .with_remediation("Make index.html a file inside the built site (not a link out of it), then pin it."));
+        }
         save(ws, &pin)
     })();
     if let Err(e) = made {
@@ -477,21 +631,9 @@ pub fn create(ws: &Workspace, mode: PinMode, name: Option<&str>, godot: Option<&
     Ok(pin)
 }
 
-/// Make a pin's copy; what it took and what it shares. A file that can't be linked (a drive
-/// without hard links, a file with as many as it can have) is copied.
-fn copy(
-    ws: &Workspace,
-    program: &Path,
-    copy_external: bool,
-    to: &Path,
-    mode: PinMode,
-    progress: &mut dyn FnMut(u64, u64) -> bool,
-) -> Result<(u64, u64, u64), ToolError> {
-    copy_linking(ws, program, copy_external, to, mode, progress, &|from, to| std::fs::hard_link(from, to))
-}
-
-/// `copy`, with the way a file is linked given as a parameter, so a test can make linking fail
-/// without needing a drive that can't link.
+/// Make a pin's copy of a program's build, with the way a file is linked given as a parameter, so
+/// a test can make linking fail without needing a drive that can't link.
+#[cfg(test)]
 fn copy_linking(
     ws: &Workspace,
     program: &Path,
@@ -501,23 +643,92 @@ fn copy_linking(
     progress: &mut dyn FnMut(u64, u64) -> bool,
     link: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(u64, u64, u64), ToolError> {
-    let files = Plan::new(ws, program, copy_external).files(ws, to)?;
+    copy_files(&Plan::new(ws, program, copy_external).files(ws, to)?, mode, &PinnedMedia::of(ws), progress, link)
+}
+
+/// Media already in the project's frozen pins, by size, so a new pin copies a file with the same
+/// bytes from there where copies clone (see the module docs). Only frozen pins: a light pin's media are the project's
+/// own files, which a rebuild may rewrite.
+#[derive(Default)]
+struct PinnedMedia(HashMap<u64, Vec<(PathBuf, LazyDigest)>>);
+
+/// A file's SHA-256, read when first asked for; `None` when it can't be read.
+type LazyDigest = OnceCell<Option<[u8; 32]>>;
+
+impl PinnedMedia {
+    fn of(ws: &Workspace) -> PinnedMedia {
+        let mut found = Vec::new();
+        for pin in list(ws).iter().filter(|p| p.mode == PinMode::Frozen) {
+            let app = pin.app_dir(ws);
+            // A pin that can't be read through only shares what was read of it.
+            if let Err(e) = walk(&app, &app, &|_| false, 0, &mut found) {
+                log::debug!("pin {} is only partly shared with: {}", pin.id, e.message);
+            }
+        }
+        let mut by_len: HashMap<u64, Vec<_>> = HashMap::new();
+        for (path, _, len) in found {
+            if len > 0 && media(&path) {
+                by_len.entry(len).or_default().push((path, OnceCell::new()));
+            }
+        }
+        PinnedMedia(by_len)
+    }
+
+    /// A pinned file with the same bytes as `from`, and their digest; each pinned file is read for
+    /// its digest once at most.
+    fn same_as(&self, from: &Path, len: u64) -> Option<(&Path, [u8; 32])> {
+        let candidates = self.0.get(&len)?;
+        let wanted = digest(from)?;
+        candidates.iter().find(|(path, d)| *d.get_or_init(|| digest(path)) == Some(wanted)).map(|(path, _)| (path.as_path(), wanted))
+    }
+}
+
+fn digest(p: &Path) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(p).ok()?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).ok()?;
+    Some(hash.finalize().into())
+}
+
+/// Copy `files`; what it took and what a light pin shares with the project. A file that can't be
+/// linked (a drive without hard links, a file with as many as it can have) is copied. A media file
+/// equal to one in `pinned` is copied from there, with the project file's permissions, and again
+/// from the project when the copy turns out to hold other bytes (that file changed after it was
+/// read).
+fn copy_files(
+    files: &[Planned],
+    mode: PinMode,
+    pinned: &PinnedMedia,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+    link: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(u64, u64, u64), ToolError> {
     let total = files.iter().fold(0u64, |n, f| n.saturating_add(f.len));
     let (mut done, mut shared, mut copied_shared) = (0u64, 0u64, 0u64);
-    for f in &files {
+    for f in files {
         if !progress(done, total) {
             return Err(ToolError::new(ErrorCode::Cancelled, "Pinning was stopped; nothing was kept."));
         }
         if let Some(d) = f.to.parent() {
             std::fs::create_dir_all(d).map_err(|e| ToolError::io(d.display(), e))?;
         }
+        // A drive or system that can't make the link gets a copy instead.
+        if f.link.as_deref().is_some_and(|target| symlink_file(target, &f.to).is_ok()) {
+            done = done.saturating_add(f.len);
+            continue;
+        }
         if mode == PinMode::Light && f.shared && link(&f.from, &f.to).is_ok() {
             shared = shared.saturating_add(f.len);
         } else {
-            std::fs::copy(&f.from, &f.to).map_err(|e| {
-                ToolError::io(f.from.display(), e)
-                    .with_remediation("Check there's room on the drive for the copy, or pin it as a light copy, which takes less.")
-            })?;
+            // Never a link to another pin's file: a frozen pin's copy is its own.
+            let same = if f.shared && media(&f.from) { pinned.same_as(&f.from, f.len) } else { None };
+            let from_pin = same.is_some_and(|(pinned, wanted)| copy_from_pin(pinned, &f.from, &f.to, wanted));
+            if !from_pin {
+                std::fs::copy(&f.from, &f.to).map_err(|e| {
+                    ToolError::io(f.from.display(), e)
+                        .with_remediation("Check there's room on the drive for the copy, or pin it as a light copy, which takes less.")
+                })?;
+            }
             if mode == PinMode::Light && f.shared {
                 copied_shared = copied_shared.saturating_add(f.len);
             }
@@ -528,6 +739,37 @@ fn copy_linking(
     Ok((total.saturating_sub(shared), shared, copied_shared))
 }
 
+#[cfg(unix)]
+fn symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+/// Windows makes one only in Developer Mode or for an admin.
+#[cfg(windows)]
+fn symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(target, link)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn symlink_file(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Copy `pinned` to `to` with the permissions of `from`, the project's file, if the copy holds
+/// `wanted`; otherwise nothing is left at `to`, so the project's file can be copied there instead.
+fn copy_from_pin(pinned: &Path, from: &Path, to: &Path, wanted: [u8; 32]) -> bool {
+    let copied = craft_anything_platform::fs::clone_or_copy(pinned, to).is_ok()
+        && digest(to) == Some(wanted)
+        && std::fs::metadata(from).and_then(|m| std::fs::set_permissions(to, m.permissions())).is_ok();
+    if !copied
+        && let Err(e) = std::fs::remove_file(to)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::debug!("couldn't remove {}: {e}", to.display());
+    }
+    copied
+}
+
 /// Give a pin a new name.
 pub fn rename(ws: &Workspace, id: u32, name: &str) -> Result<Pin, ToolError> {
     let name = name.trim();
@@ -535,6 +777,11 @@ pub fn rename(ws: &Workspace, id: u32, name: &str) -> Result<Pin, ToolError> {
         return Err(ToolError::invalid("A pin needs a name."));
     }
     let mut pin = get(ws, id)?;
+    // Saving would drop the fields this build doesn't know (docs/file-formats.md).
+    if pin.version > PIN_VERSION {
+        return Err(ToolError::unsupported("This pin was saved by a newer Craft Anything, so it isn't changed.")
+            .with_remediation("Update Craft Anything to rename it."));
+    }
     pin.name = name.to_string();
     save(ws, &pin)?;
     Ok(pin)
@@ -582,9 +829,30 @@ pub enum Opened {
 pub struct Runs(Mutex<HashMap<String, Vec<Launched>>>);
 
 /// One key per folder (case and slashes don't matter on Windows).
+/// One folder, however its path was written (relative, with `..`, through a link), is one key.
 fn key(dir: &Path) -> String {
+    let dir = followed(dir);
     let s = dir.to_string_lossy();
     if cfg!(windows) { s.to_lowercase().replace('\\', "/").trim_end_matches('/').to_string() } else { s.trim_end_matches('/').to_string() }
+}
+
+/// `dir` made absolute, its deepest part that exists with links followed and the rest with `..`
+/// resolved as written, so `/a/link/../pin` is where the link leads and a removed folder keeps
+/// the path it had.
+fn followed(dir: &Path) -> PathBuf {
+    let dir = workspace::absolute(dir);
+    let mut rest = Vec::new();
+    let mut at = dir.as_path();
+    let mut real = loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            break real;
+        }
+        let (Some(parent), Some(last)) = (at.parent(), at.components().next_back()) else { break at.to_path_buf() };
+        rest.push(last);
+        at = parent;
+    };
+    real.extend(rest.iter().rev());
+    workspace::normalized(&real)
 }
 
 impl Runs {
@@ -623,6 +891,36 @@ impl Runs {
     pub fn stop(&self, dir: &Path) -> usize {
         let list = self.0.lock().unwrap_or_else(PoisonError::into_inner).remove(&key(dir)).unwrap_or_default();
         list.iter().filter(|l| l.is_running()).filter(|l| l.stop()).count()
+    }
+}
+
+/// Pinned websites served in this session, by the folder they're served from: each on a loopback
+/// port of its own, until it's stopped or the session ends.
+#[derive(Default)]
+pub struct Sites(Mutex<HashMap<String, StaticServer>>);
+
+impl Sites {
+    /// The address `dir` is served at, if it is.
+    pub fn url(&self, dir: &Path) -> Option<String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).get(&key(dir)).map(StaticServer::url)
+    }
+
+    /// Serve `dir` unless it's served already; its address, and whether it already was.
+    pub fn open(&self, dir: &Path) -> Result<(String, bool), ToolError> {
+        let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(server) = map.get(&key(dir)) {
+            return Ok((server.url(), true));
+        }
+        let server = craft_anything_platform::serve::serve_dir(dir).map_err(|e| ToolError::io(dir.display(), e))?;
+        let url = server.url();
+        map.insert(key(dir), server);
+        Ok((url, false))
+    }
+
+    /// Stop serving `dir`; how many servers were stopped.
+    pub fn stop(&self, dir: &Path) -> usize {
+        let server = self.0.lock().unwrap_or_else(PoisonError::into_inner).remove(&key(dir));
+        usize::from(server.is_some())
     }
 }
 
@@ -675,7 +973,7 @@ mod tests {
         assert_eq!(pin.program, Some(PathBuf::from("target/release").join(exe("snake"))));
         for relative in [PathBuf::new(), PathBuf::from("../other"), d.path().join("outside")] {
             pin.program = Some(relative);
-            assert_eq!(pin.launch(&ws, None).unwrap_err().code, ErrorCode::BadInput);
+            assert_eq!(pin.launch(&ws, None, &CargoEnv::default()).unwrap_err().code, ErrorCode::BadInput);
         }
     }
 
@@ -689,7 +987,7 @@ mod tests {
         let mut pin = create(&ws, PinMode::Frozen, None, None, &mut |_, _| true).unwrap();
         pin.program = None;
         let own = pin.app_dir(&ws).join("target/release").join(exe("snake"));
-        assert_eq!(pin.launch(&ws, None).unwrap().0, own);
+        assert_eq!(pin.launch(&ws, None, &CargoEnv::default()).unwrap().0, own);
         std::fs::create_dir_all(ws.root.join(".cargo")).unwrap();
         std::fs::write(ws.root.join(".cargo/config.toml"), "[build]\ntarget-dir = \"shared-out\"\n").unwrap();
         let newer = ws.root.join("shared-out/release").join(exe("snake"));
@@ -697,7 +995,7 @@ mod tests {
         std::fs::write(&newer, b"the project's next build").unwrap();
         mark_program(&newer);
         std::fs::write(newer.with_extension("d"), format!("{}: {}\n", newer.display(), ws.app_dir().join("src/main.rs").display())).unwrap();
-        assert_eq!(pin.launch(&ws, None).unwrap().0, own, "the pin's own copy, not the project's newest build");
+        assert_eq!(pin.launch(&ws, None, &CargoEnv::default()).unwrap().0, own, "the pin's own copy, not the project's newest build");
     }
 
     /// A saved Live pin (made before they were retired) starts the project's own app, so it finds
@@ -721,7 +1019,7 @@ mod tests {
         std::fs::write(shared.join("live-probe.d"), format!("{}: {}\n", program.display(), app.join("src/main.rs").display())).unwrap();
         let live = read_pin(br#"{"id":2,"name":"A","mode":"live","created_ms":5}"#).unwrap();
         assert_eq!(live.app_dir(&ws), app, "a Live pin runs the project's own app");
-        assert_eq!(live.launch(&ws, None).unwrap().0, program);
+        assert_eq!(live.launch(&ws, None, &CargoEnv::default()).unwrap().0, program);
     }
 
     /// A saved Live pin of a workspace member's project: Cargo builds the member into the
@@ -747,9 +1045,31 @@ mod tests {
         let record = |source: &Path| std::fs::write(debug.join("member-probe.d"), format!("{}: {}\n", program.display(), source.display())).unwrap();
         let live = read_pin(br#"{"id":2,"name":"A","mode":"live","created_ms":5}"#).unwrap();
         record(&other);
-        assert!(live.launch(&ws, None).is_err(), "another project's program of that name isn't started");
+        assert!(live.launch(&ws, None, &CargoEnv::default()).is_err(), "another project's program of that name isn't started");
         record(&app.join("src/main.rs"));
-        assert_eq!(live.launch(&ws, None).unwrap().0, crate::workspace::normalized(&program));
+        assert_eq!(live.launch(&ws, None, &CargoEnv::default()).unwrap().0, crate::workspace::normalized(&program));
+    }
+
+    /// A saved Live pin looks where the environment it's given says Cargo builds, not where this
+    /// process's environment does.
+    #[test]
+    fn a_saved_live_pin_looks_where_its_given_environment_says() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Snake", "a snake game", TargetRef::None).unwrap();
+        let app = ws.app_dir();
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"env-probe\"\n").unwrap();
+        std::fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let shared = d.path().join("shared");
+        let program = shared.join("debug").join(exe("env-probe"));
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, b"program").unwrap();
+        mark_program(&program);
+        std::fs::write(shared.join("debug/env-probe.d"), format!("{}: {}\n", program.display(), app.join("src/main.rs").display())).unwrap();
+        let live = read_pin(br#"{"id":2,"name":"A","mode":"live","created_ms":5}"#).unwrap();
+        let given = CargoEnv { target_dir: Some(shared.clone().into()), ..CargoEnv::default() };
+        assert_eq!(live.launch(&ws, None, &given).unwrap().0, crate::workspace::normalized(&program));
+        assert!(live.launch(&ws, None, &CargoEnv::default()).is_err(), "no environment names that folder");
     }
 
     /// R5.7: a named program built outside the app (a moved Cargo target directory) is copied into
@@ -781,10 +1101,10 @@ mod tests {
         assert_eq!(pin.program, Some(PathBuf::from(PIN_PROGRAM).join(exe("pin-probe"))), "the pin records its copy");
         assert!(copy.is_file(), "the program is copied into the pin");
         assert!(!pin.app_dir(&ws).join(PIN_PROGRAM).join(exe("other-project")).exists(), "another project's program is not");
-        let (started, args) = pin.launch(&ws, None).unwrap();
+        let (started, args) = pin.launch(&ws, None, &CargoEnv::default()).unwrap();
         assert_eq!((started, args), (copy.clone(), Vec::new()));
         std::fs::remove_file(&program).unwrap();
-        assert_eq!(pin.launch(&ws, None).unwrap().0, copy, "the frozen pin keeps its own copy");
+        assert_eq!(pin.launch(&ws, None, &CargoEnv::default()).unwrap().0, copy, "the frozen pin keeps its own copy");
     }
 
     #[test]
@@ -942,6 +1262,84 @@ mod tests {
         assert_eq!(std::fs::read_to_string(to.join("assets/sky.PNG")).unwrap(), "old sky", "the copy is still usable");
     }
 
+    /// Media with the same bytes as a file in an earlier frozen pin are copied from it, whatever
+    /// they are called; a light pin's files, the project's own, are never the source.
+    #[test]
+    fn a_pins_equal_media_are_copied_from_an_earlier_frozen_pin() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = built(d.path());
+        let app = ws.app_dir();
+        std::fs::write(app.join("assets/sky.png"), vec![7u8; 4096]).unwrap();
+        std::fs::write(app.join("assets/song.ogg"), "first song").unwrap();
+        let first = create(&ws, PinMode::Frozen, None, None, &mut |_, _| true).unwrap();
+        create(&ws, PinMode::Light, None, None, &mut |_, _| true).unwrap();
+
+        // The next build keeps the sky, adds the same picture under another name and changes the
+        // song, keeping its size.
+        std::fs::write(app.join("assets/sky-again.png"), vec![7u8; 4096]).unwrap();
+        std::fs::write(app.join("assets/song.ogg"), "other song").unwrap();
+        let pinned = PinnedMedia::of(&ws);
+        let sky = first.app_dir(&ws).join("assets/sky.png");
+        for name in ["sky.png", "sky-again.png"] {
+            assert_eq!(pinned.same_as(&app.join("assets").join(name), 4096).map(|(p, _)| p), Some(sky.as_path()), "{name}");
+        }
+        assert_eq!(pinned.same_as(&app.join("assets/song.ogg"), 10), None, "same size, other bytes");
+        assert_eq!(pinned.0.values().flatten().count(), 2, "only the frozen pin's picture and song");
+    }
+
+    /// Frozen pins with the same media each keep a file of their own: one pin's program writing to
+    /// it, or a pin being removed, leaves the other's as it was.
+    #[test]
+    fn frozen_pins_of_one_project_keep_their_own_files() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = built(d.path());
+        std::fs::write(ws.app_dir().join("assets/sky.png"), vec![7u8; 4096]).unwrap();
+        let first = create(&ws, PinMode::Frozen, None, None, &mut |_, _| true).unwrap();
+        let second = create(&ws, PinMode::Frozen, None, None, &mut |_, _| true).unwrap();
+        assert_eq!((second.shared_bytes, second.bytes), (0, first.bytes), "a frozen pin shares nothing it could be changed through");
+        let (one, two) = (first.app_dir(&ws).join("assets/sky.png"), second.app_dir(&ws).join("assets/sky.png"));
+        std::io::Write::write_all(&mut std::fs::OpenOptions::new().write(true).open(&one).unwrap(), b"repainted").unwrap();
+        assert_eq!(std::fs::read(&two).unwrap(), vec![7u8; 4096], "written in place in the first pin only");
+        delete(&ws, first.id).unwrap();
+        assert_eq!(std::fs::read(&two).unwrap(), vec![7u8; 4096]);
+    }
+
+    /// A pinned file that changed after it was read for its digest isn't what the new pin gets.
+    #[test]
+    fn a_pinned_file_changed_since_it_was_read_is_copied_from_the_project() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = built(d.path());
+        let app = ws.app_dir();
+        std::fs::write(app.join("assets/sky.png"), vec![7u8; 4096]).unwrap();
+        let first = create(&ws, PinMode::Frozen, None, None, &mut |_, _| true).unwrap();
+        let pinned = PinnedMedia::of(&ws);
+        assert!(pinned.same_as(&app.join("assets/sky.png"), 4096).is_some());
+        std::fs::write(first.app_dir(&ws).join("assets/sky.png"), vec![8u8; 4096]).unwrap();
+        let to = d.path().join("pin-copy");
+        let files = Plan::new(&ws, &app, true).files(&ws, &to).unwrap();
+        copy_files(&files, PinMode::Frozen, &pinned, &mut |_, _| true, &|from, to| std::fs::hard_link(from, to)).unwrap();
+        assert_eq!(std::fs::read(to.join("assets/sky.png")).unwrap(), vec![7u8; 4096], "the project's bytes");
+    }
+
+    /// A file copied from an earlier pin gets the project file's permissions, not that pin's.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_copied_from_an_earlier_pin_keeps_the_projects_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let ws = built(d.path());
+        let app = ws.app_dir();
+        let sky = app.join("assets/sky.png");
+        std::fs::write(&sky, vec![7u8; 4096]).unwrap();
+        let first = create(&ws, PinMode::Frozen, None, None, &mut |_, _| true).unwrap();
+        std::fs::set_permissions(first.app_dir(&ws).join("assets/sky.png"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&sky, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let to = d.path().join("pin-copy");
+        let files = Plan::new(&ws, &app, true).files(&ws, &to).unwrap();
+        copy_files(&files, PinMode::Frozen, &PinnedMedia::of(&ws), &mut |_, _| true, &|from, to| std::fs::hard_link(from, to)).unwrap();
+        assert_eq!(std::fs::metadata(to.join("assets/sky.png")).unwrap().permissions().mode() & 0o777, 0o644);
+    }
+
     #[test]
     fn an_old_pin_without_copied_shared_bytes_still_loads() {
         let old = read_pin(br#"{"version":1,"id":2,"name":"A","mode":"light","created_ms":5,"bytes":10,"shared_bytes":8}"#).unwrap();
@@ -1011,6 +1409,189 @@ mod tests {
         assert!(!copy.join(PINNED).exists(), "a pin never copies other pins");
     }
 
+    /// A website's pin copies the built site alone, which a rebuild of the site leaves as it was;
+    /// a light one shares the site's media.
+    #[test]
+    fn a_website_is_pinned_as_a_copy_of_its_built_site() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Site", "a page", TargetRef::None).unwrap();
+        let app = ws.app_dir();
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(app.join("package.json"), "{}").unwrap();
+        std::fs::write(app.join("src/main.js"), "go()").unwrap();
+        let dist = app.join("dist");
+        std::fs::create_dir_all(dist.join("build")).unwrap();
+        std::fs::write(dist.join("index.html"), "<h1>first</h1>").unwrap();
+        std::fs::write(dist.join("build/app.js"), "go()").unwrap();
+        std::fs::write(dist.join("logo.png"), vec![0u8; 4096]).unwrap();
+
+        let frozen = create(&ws, PinMode::Frozen, None, None, &mut |_, _| true).unwrap();
+        assert!(frozen.site);
+        let copy = frozen.app_dir(&ws);
+        assert!(copy.join("index.html").is_file() && copy.join("build/app.js").is_file(), "the whole built site is copied");
+        assert!(!copy.join("src").exists() && !copy.join("dist").exists(), "only the built site is copied");
+        std::fs::remove_file(dist.join("index.html")).unwrap();
+        std::fs::write(dist.join("index.html"), "<h1>second</h1>").unwrap();
+        assert_eq!(std::fs::read_to_string(copy.join("index.html")).unwrap(), "<h1>first</h1>");
+        assert!(get(&ws, frozen.id).unwrap().site, "saved as a website");
+
+        let size = estimate(&ws, None).unwrap();
+        assert!(size.light_bytes < size.bytes, "a light copy shares the media: {size:?}");
+        let light = create(&ws, PinMode::Light, None, None, &mut |_, _| true).unwrap();
+        assert!(light.site && light.shared_bytes + light.copied_shared_bytes >= 4096, "the logo is shared, or counted as copied: {light:?}");
+    }
+
+    /// A link inside the built site is served by the preview, so the pin serves it too, as the
+    /// file or folder it points to; one pointing out of the site is served by neither.
+    #[cfg(unix)]
+    #[test]
+    fn a_websites_pin_serves_the_links_inside_the_site() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Site", "a page", TargetRef::None).unwrap();
+        let dist = ws.app_dir().join("dist");
+        std::fs::create_dir_all(dist.join("build")).unwrap();
+        std::fs::write(dist.join("index.html"), "<h1>site</h1>").unwrap();
+        std::fs::write(dist.join("build/app.js"), "go()").unwrap();
+        std::fs::write(dist.join("logo.png"), "logo").unwrap();
+        std::fs::write(d.path().join("private.txt"), "not the site's").unwrap();
+        std::fs::create_dir_all(dist.join("img")).unwrap();
+        symlink("../logo.png", dist.join("img/logo.png")).unwrap();
+        symlink("build", dist.join("assets")).unwrap();
+        symlink(d.path().join("private.txt"), dist.join("private.txt")).unwrap();
+
+        let pin = create(&ws, PinMode::Frozen, None, None, &mut |_, _| true).unwrap();
+        let served = std::fs::canonicalize(pin.app_dir(&ws)).unwrap();
+        let serves = |path: &str| craft_anything_platform::serve::resolve(&served, path).map(|f| std::fs::read_to_string(f).unwrap());
+        assert_eq!(serves("/img/logo.png").as_deref(), Some("logo"), "a linked file");
+        assert_eq!(serves("/assets/app.js").as_deref(), Some("go()"), "a linked folder");
+        assert!(!served.join("private.txt").exists(), "a link out of the site isn't copied");
+    }
+
+    /// A site whose index.html leads out of it has nothing its pin could serve, so it isn't pinned.
+    #[cfg(unix)]
+    #[test]
+    fn a_website_whose_index_leads_out_of_it_is_not_pinned() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Site", "a page", TargetRef::None).unwrap();
+        let dist = ws.app_dir().join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(d.path().join("outside.html"), "<h1>not the site's</h1>").unwrap();
+        symlink(d.path().join("outside.html"), dist.join("index.html")).unwrap();
+
+        assert_eq!(create(&ws, PinMode::Frozen, None, None, &mut |_, _| true).unwrap_err().code, ErrorCode::NotFound);
+        assert!(list(&ws).is_empty());
+        assert_eq!(std::fs::read_dir(ws.root.join(PINNED)).unwrap().count(), 0, "the half-made pin is gone");
+    }
+
+    /// A link named unlike the file it leads to is served as that file's kind, as the preview
+    /// serves it, not as an unknown file.
+    #[cfg(unix)]
+    #[test]
+    fn a_websites_pin_serves_a_link_named_unlike_its_file_as_that_files_kind() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Site", "a page", TargetRef::None).unwrap();
+        let dist = ws.app_dir().join("dist");
+        std::fs::create_dir_all(dist.join("build")).unwrap();
+        std::fs::write(dist.join("index.html"), "<h1>site</h1>").unwrap();
+        std::fs::write(dist.join("build/app.js"), "go()").unwrap();
+        symlink("build/app.js", dist.join("main")).unwrap();
+        symlink("build", dist.join("assets")).unwrap();
+        symlink("app.js", dist.join("build/latest")).unwrap();
+
+        let pin = create(&ws, PinMode::Frozen, None, None, &mut |_, _| true).unwrap();
+        let served = std::fs::canonicalize(pin.app_dir(&ws)).unwrap();
+        let file = |path: &str| craft_anything_platform::serve::resolve(&served, path).unwrap();
+        assert_eq!(file("/main"), served.join("build/app.js"), "served as the .js file it leads to");
+        assert_eq!(file("/assets/latest"), served.join("build/app.js"), "from inside a linked folder too");
+        assert_eq!(std::fs::read_to_string(file("/main")).unwrap(), "go()");
+    }
+
+    /// What a site's copy leaves out stays out through a link, and a link back up the site doesn't
+    /// make its copy go round for ever.
+    #[cfg(unix)]
+    #[test]
+    fn a_websites_pin_follows_no_link_into_what_it_leaves_out_or_round_a_loop() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Site", "a page", TargetRef::None).unwrap();
+        let dist = ws.app_dir().join("dist");
+        std::fs::create_dir_all(dist.join(".git")).unwrap();
+        std::fs::create_dir_all(dist.join("docs/guide")).unwrap();
+        std::fs::write(dist.join("index.html"), "<h1>site</h1>").unwrap();
+        std::fs::write(dist.join(".git/HEAD"), "ref: main").unwrap();
+        std::fs::write(dist.join("docs/guide/page.html"), "guide").unwrap();
+        symlink(".git", dist.join("repository")).unwrap();
+        symlink(".git/HEAD", dist.join("head")).unwrap();
+        symlink(".", dist.join("self")).unwrap();
+        symlink("../..", dist.join("docs/guide/up")).unwrap();
+        symlink("guide", dist.join("docs/again")).unwrap();
+
+        let pin = create(&ws, PinMode::Frozen, None, None, &mut |_, _| true).unwrap();
+        let app = pin.app_dir(&ws);
+        assert!(!app.join("repository").exists() && !app.join("head").exists(), "nothing of .git");
+        assert!(!app.join("self").exists() && !app.join("docs/guide/up").exists(), "no loop");
+        assert_eq!(std::fs::read_to_string(app.join("docs/again/page.html")).unwrap(), "guide", "a link that isn't a loop is still copied");
+        assert_eq!(std::fs::read_to_string(app.join("docs/guide/page.html")).unwrap(), "guide");
+    }
+
+    /// A link to the next folder down in each of many nested folders doubles the walk at every
+    /// level; past a limit the pin is refused, while a few such links are still copied.
+    #[cfg(unix)]
+    #[test]
+    fn a_websites_pin_refuses_links_that_multiply_its_files_but_copies_a_few() {
+        use std::os::unix::fs::symlink;
+        let nest = |levels: usize| {
+            let d = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(d.path(), "Site", "a page", TargetRef::None).unwrap();
+            let mut dir = ws.app_dir().join("dist");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("index.html"), "<h1>site</h1>").unwrap();
+            for _ in 0..levels {
+                std::fs::create_dir(dir.join("n")).unwrap();
+                symlink("n", dir.join("alias")).unwrap();
+                dir = dir.join("n");
+            }
+            std::fs::write(dir.join("page.html"), "deep").unwrap();
+            (d, ws)
+        };
+
+        let (_d, ws) = nest(20);
+        assert_eq!(estimate(&ws, None).unwrap_err().code, ErrorCode::OverLimit);
+
+        let (_d, ws) = nest(3);
+        assert_eq!(estimate(&ws, None).unwrap().files, 1 + (1 << 3), "the index, and the deep page by each way to it");
+        let app = create(&ws, PinMode::Frozen, None, None, &mut |_, _| true).unwrap().app_dir(&ws);
+        assert_eq!(std::fs::read_to_string(app.join("alias/alias/alias/page.html")).unwrap(), "deep");
+        assert_eq!(std::fs::read_to_string(app.join("n/alias/n/page.html")).unwrap(), "deep");
+    }
+
+    /// One folder is one running server or program, however its path is written.
+    #[test]
+    fn a_folder_has_one_key_however_it_is_written() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(key(Path::new("pins/../pins/1")), key(&here.join("pins/1")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_reached_through_a_link_has_its_real_key_and_keeps_it_once_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a"), d.path().join("b"));
+        std::fs::create_dir_all(b.join("sub")).unwrap();
+        std::fs::create_dir_all(b.join("pin")).unwrap();
+        std::fs::create_dir_all(a.join("pin")).unwrap();
+        std::os::unix::fs::symlink(b.join("sub"), a.join("link")).unwrap();
+        let through = a.join("link/../pin");
+        assert_eq!(key(&through), key(&b.join("pin")), "the link leads to b");
+        assert_ne!(key(&through), key(&a.join("pin")));
+        let before = key(&b.join("pin"));
+        std::fs::remove_dir(b.join("pin")).unwrap();
+        assert_eq!(key(&b.join("pin")), before, "a removed folder keeps its key");
+    }
+
     #[test]
     fn a_stopped_copy_leaves_nothing_behind_and_nothing_to_pin_is_refused() {
         let d = tempfile::tempdir().unwrap();
@@ -1031,6 +1612,14 @@ mod tests {
         let pin = create(&ws, PinMode::Frozen, None, None, &mut |_, _| true).unwrap();
         assert_eq!(rename(&ws, pin.id, "Best one").unwrap().name, "Best one");
         assert!(rename(&ws, pin.id, " ").is_err());
+        let file = pin.dir(&ws).join(PIN_FILE);
+        let mut newer: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        newer["version"] = Value::from(PIN_VERSION + 1);
+        newer["colour"] = Value::from("red");
+        let newer = serde_json::to_vec(&newer).unwrap();
+        std::fs::write(&file, &newer).unwrap();
+        assert_eq!(rename(&ws, pin.id, "Other").unwrap_err().code, ErrorCode::NotSupported);
+        assert_eq!(std::fs::read(&file).unwrap(), newer, "a newer pin is left as it was");
         std::fs::create_dir_all(ws.root.join(PINNED).join("7")).unwrap();
         std::fs::write(ws.root.join(PINNED).join("7").join(PIN_FILE), "{").unwrap();
         assert_eq!(list(&ws).len(), 1);
@@ -1050,6 +1639,13 @@ mod tests {
         let newer = read_pin(br#"{"version":9,"id":2,"name":"A","mode":"frozen","created_ms":5,"colour":"red"}"#).unwrap();
         assert_eq!(newer.version, 9, "a newer pin keeps its version");
         assert!(read_pin(b"[]").is_err());
+        let program = read_pin(br#"{"version":2,"id":4,"name":"A","mode":"frozen","created_ms":5,"program":"snake"}"#).unwrap();
+        assert_eq!((program.version, program.site), (PIN_VERSION, false), "a version 2 pin is a program's");
+        assert_eq!(program.program.as_deref(), Some(Path::new("snake")), "the step keeps what version 2 recorded");
+        for bad in ["4294967296", "-1", "\"2\"", "null", "1.5"] {
+            let text = format!(r#"{{"version":{bad},"id":2,"name":"A","mode":"frozen","created_ms":5}}"#);
+            assert!(read_pin(text.as_bytes()).is_err(), "version {bad} isn't read as version 1");
+        }
     }
 
     #[test]

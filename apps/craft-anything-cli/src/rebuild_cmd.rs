@@ -89,9 +89,15 @@ fn ensure_agent(hub: &AiHub, requested: Option<&str>) -> Result<(), ToolError> {
     }
     // An explicit name may be an installed agent that isn't added yet: add only that one. With no
     // name, add the first agent found.
-    if let Some(d) = hub.detect().into_iter().find(|d| d.suggestion.kind == BackendKind::AgentCli && requested.is_none_or(|name| d.suggestion.name == name)) {
+    let report = hub.detect_report();
+    if let Some(d) = report.found.into_iter().find(|d| d.suggestion.kind == BackendKind::AgentCli && requested.is_none_or(|name| d.suggestion.name == name)) {
         eprintln!("Using {} ({}).", d.suggestion.name, d.reason);
         hub.add_backend(d.suggestion, None)?;
+    } else {
+        // The agent may be there: say that a search for it gave no answer.
+        for left_out in report.left_out.iter().filter(|l| l.part.finds_agents()) {
+            eprintln!("note: {}", left_out.message());
+        }
     }
     Ok(())
 }

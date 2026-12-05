@@ -386,7 +386,8 @@ impl Server {
 
     /// In restricted mode, `args` for `name` with saved sign-ins kept out: network access
     /// (`--allow-web`) is not access to the person's accounts, so `web_site_open` always starts a
-    /// fresh browser here (`signed_in` becomes false) and asking for a saved sign-in is refused.
+    /// fresh browser here (`signed_in` becomes false) and asking for a saved sign-in is refused, as
+    /// is opening the page in the person's own browser (`cdp_endpoint`), which holds their sign-ins.
     fn restricted_args(&self, name: &str, mut args: Value) -> Result<Value, ToolError> {
         let registry = self.engine.registry();
         if !self.opts.restricted || registry.canonical(name).unwrap_or(name) != SAVED_SIGN_IN_READER {
@@ -399,6 +400,14 @@ impl Server {
             )
             .with_remediation("Open the site with signed_in: false, or start the MCP server without --restricted to use saved sign-ins.")
             .with_details(json!({"reason": "restricted_mode", "tool": SAVED_SIGN_IN_READER, "param": "signed_in"})));
+        }
+        if args.get("cdp_endpoint").is_some_and(|v| !v.is_null()) {
+            return Err(ToolError::new(
+                craft_anything_evidence::ErrorCode::FeatureMissing,
+                format!("{SAVED_SIGN_IN_READER} can't open pages in your own browser in restricted mode."),
+            )
+            .with_remediation("Leave out cdp_endpoint, or start the MCP server without --restricted to use your own browser.")
+            .with_details(json!({"reason": "restricted_mode", "tool": SAVED_SIGN_IN_READER, "param": "cdp_endpoint"})));
         }
         if let Value::Object(m) = &mut args {
             m.insert("signed_in".into(), json!(false));
@@ -580,7 +589,7 @@ impl Server {
         let opts = |c: Consent| CallOptions::new(Caller::Mcp).with_consent(c).with_cancel(token.clone()).with_progress(&progress);
         match self.engine.call(name, args.clone(), opts(consent)) {
             // With an inbox, the person approves in the app instead of the call failing.
-            Err(e) if e.code == craft_anything_evidence::ErrorCode::ConsentRequired => match self.ask_consent(name, &e.message, token) {
+            Err(e) if e.code == craft_anything_evidence::ErrorCode::ConsentRequired => match self.ask_consent(name, &e.message, token)? {
                 Some(true) => self.engine.call(name, args, opts(Consent::Granted)),
                 Some(false) => Err(ToolError::new(craft_anything_evidence::ErrorCode::ConsentRequired, "the person declined this action")
                     .with_remediation("Continue without it, or explain why it's needed and ask again.")),
@@ -596,18 +605,17 @@ impl Server {
     /// "Always for this project" is remembered in the project (the inbox's folder is the project's,
     /// `allowed_actions` as `tool:<id>`), and a tool the person already always allowed isn't asked
     /// about again (#563: it was asked every time, whatever was chosen).
-    fn ask_consent(&self, name: &str, why: &str, token: &CancelToken) -> Option<bool> {
-        let dir = self.engine.session().ext.get::<craft_anything_engine::inbox::InboxDir>()?;
+    fn ask_consent(&self, name: &str, why: &str, token: &CancelToken) -> Result<Option<bool>, ToolError> {
+        let Some(dir) = self.engine.session().ext.get::<craft_anything_engine::inbox::InboxDir>() else { return Ok(None) };
         let inbox = craft_anything_engine::inbox::Inbox::new(dir.0.clone());
         let kind = format!("tool:{name}");
         let mut project = dir.0.parent().and_then(|root| craft_anything_engine::workspace::Workspace::open(root).ok());
         if project.as_ref().is_some_and(|p| p.manifest.allowed_actions.contains(&kind)) {
-            return Some(true);
+            return Ok(Some(true));
         }
         let title = self.engine.registry().get(name).map(|s| s.title).unwrap_or(name);
-        let id =
-            inbox.post(craft_anything_engine::inbox::RequestKind::Approval, &format!("Allow: {title}"), why, Vec::new(), false, Some(kind.clone())).ok()?;
-        let answer = inbox.wait(&id, Duration::from_secs(30 * 60), &|| token.is_cancelled());
+        let id = inbox.post(craft_anything_engine::inbox::RequestKind::Approval, &format!("Allow: {title}"), why, Vec::new(), false, Some(kind.clone()))?;
+        let answer = inbox.try_wait(&id, Duration::from_secs(30 * 60), &|| token.is_cancelled())?;
         let allowed = answer.as_ref().and_then(|a| a.allow).unwrap_or(false);
         if allowed
             && answer.is_some_and(|a| a.always)
@@ -619,7 +627,7 @@ impl Server {
                 }
             });
         }
-        Some(allowed)
+        Ok(Some(allowed))
     }
 
     fn success_body(&self, name: &str, out: &ToolOutput) -> Value {

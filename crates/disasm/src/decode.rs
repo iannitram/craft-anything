@@ -266,7 +266,9 @@ pub enum Kind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Insn {
     pub addr: u64,
-    pub len: u8,
+    /// Bytes the instruction takes. x86 and ARM instructions fit in a byte; a WebAssembly
+    /// `br_table` can be much longer.
+    pub len: u32,
     pub mnemonic: String,
     pub operands: String,
     pub kind: Kind,
@@ -386,7 +388,7 @@ fn decode_x86(bitness: u32, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> 
     if ins.is_invalid() {
         return None;
     }
-    let len = u8::try_from(ins.len()).ok()?;
+    let len = u32::try_from(ins.len()).ok()?;
     let mnem = ins.mnemonic();
     let mut kind = x86_kind(mnem);
     let mut ops = Vec::new();
@@ -1033,7 +1035,10 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
     }
     let mut reader = U8Reader::new(window);
     let inst = dec.decode(&mut reader).ok()?;
-    let len = u8::try_from(inst.len().to_const()).ok().filter(|l| *l > 0)?;
+    let len = inst.len().to_const();
+    if len == 0 {
+        return None;
+    }
     let pc_bias = if mode == Mode::T32 { 4 } else { 8 };
     let mut target = None;
     let mut ops = Vec::new();

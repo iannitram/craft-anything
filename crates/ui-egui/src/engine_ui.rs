@@ -11,7 +11,7 @@ use crate::state::{MakeDraft, Modal, Screen};
 use crate::theme::{self, Tokens};
 use crate::{CraftApp, Done, icons, widgets};
 use craft_anything_ai::rebuild::KindRegistry;
-use craft_anything_engine::{CallOptions, Caller};
+use craft_anything_engine::{CallOptions, Caller, ToolOutput};
 use craft_anything_engines::assets::{AssetProvider, AssetProviders, fal};
 use craft_anything_engines::game::{self, Builder, Inventory};
 use craft_anything_engines::ghidra::{self, get};
@@ -118,10 +118,13 @@ impl CraftApp {
 /// Getting Ghidra for Deep mode: asked first, then downloaded, checked and set up in the background.
 #[derive(Debug, Default)]
 pub struct GhidraFlow {
-    /// Where Ghidra's launcher was found, or that it wasn't; `None` until looked for again (after
-    /// a settings change or install). Looking searches folders and may read a start script, so
-    /// it isn't done while drawing.
-    pub found: Option<Option<PathBuf>>,
+    /// The one status verdict on Ghidra (`None` until looked for again, after a settings change
+    /// or install). Looking searches folders and reads a JDK's release file, so it isn't done
+    /// while drawing.
+    pub status: Option<craft_anything_engines::ghidra::get::GhidraStatus>,
+    /// The person asked to bring this release in beside a working older Ghidra (Settings →
+    /// Engines, "Get Ghidra 12.2"): the dialog offers the download instead of "Ghidra is ready".
+    pub upgrade: bool,
     /// The download running, as a job.
     pub job: Option<u64>,
     /// The project to start once Ghidra is ready (or the person goes on without it): the draft
@@ -130,15 +133,21 @@ pub struct GhidraFlow {
 }
 
 impl CraftApp {
+    /// The one status verdict on Ghidra, looked up once and remembered (looking searches folders,
+    /// so it isn't done while drawing).
+    pub fn ghidra_status_cached(&mut self) -> Option<&craft_anything_engines::ghidra::get::GhidraStatus> {
+        let settings = &self.settings;
+        Some(self.ghidra.status.get_or_insert_with(|| settings.ghidra_status()))
+    }
+
     /// Ghidra is here for Deep mode to use (looked up once, then remembered).
     pub fn ghidra_ready(&mut self) -> bool {
-        self.ghidra_found().is_some()
+        self.ghidra_status_cached().is_some_and(|st| st.state.usable() && st.install.is_some())
     }
 
     /// Ghidra's launcher, where Deep mode would run it (looked up once, then remembered).
     pub fn ghidra_found(&mut self) -> Option<&Path> {
-        let settings = &self.settings;
-        self.ghidra.found.get_or_insert_with(|| settings.ghidra_launcher()).as_deref()
+        self.ghidra_status_cached().and_then(|st| st.install.as_ref()).map(|i| i.launcher.as_path())
     }
 
     /// Deep mode is on, but it can't use Ghidra yet.
@@ -155,15 +164,32 @@ impl CraftApp {
         let id = self.jobs.spawn(tr("Getting Ghidra"), true, move |j| {
             let progress = j.reporter();
             let opts = CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone()).with_progress(&progress);
-            engine.call("engines_install", serde_json::json!({"engine": "ghidra"}), opts).map_err(|e| e.for_people())?;
-            Ok(Done::GhidraGot)
+            let out = engine.call("engines_install", serde_json::json!({"engine": "ghidra"}), opts).map_err(|e| e.for_people())?;
+            // Where the setup ended, as `engines_install` reports it: the install to select now.
+            let launcher = match out {
+                ToolOutput::Value(v) => v["path"].as_str().map(PathBuf::from).unwrap_or_default(),
+                ToolOutput::Evidence(_) => PathBuf::new(),
+            };
+            Ok(Done::GhidraGot(launcher))
         });
         self.ghidra.job = Some(id);
     }
 
-    pub fn ghidra_got(&mut self) {
+    /// The setup finished on `launcher`: the install to use now, so a folder set in Settings that
+    /// selects another install no longer selects it (that copy stays on disk). An upgrade always
+    /// switches, from the kept older install; any other setup switches when the folder selects
+    /// another install, as an outside copy whose Java can't run it (the recovery "Get Ghidra"
+    /// offers for a Java too old). The engine clears its own copy in `engines_install`; this keeps
+    /// the app's in step, or the next settings change would hand the folder back.
+    pub fn ghidra_got(&mut self, launcher: PathBuf) {
+        let upgraded = self.ghidra.upgrade;
         let waiting = self.ghidra.start_after.take();
         self.ghidra = GhidraFlow::default();
+        if upgraded || self.settings.ghidra_folder_selects_other(&launcher) {
+            // GhidraFlow was reset above, so the status is looked up again on the next question.
+            self.settings.engines.ghidra.install_dir = None;
+            self.settings_changed();
+        }
         if self.ghidra_ready() {
             self.toast(tr("Ghidra is ready. Deep mode uses it from now on."), false);
         }
@@ -210,8 +236,10 @@ pub fn deep_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
 /// Asked when Deep mode could use Ghidra and it isn't here: get it (then use it), or go on without.
 pub fn ghidra_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     let t = Tokens::get(ui.ctx());
-    ui.set_width(520.0);
-    let ready = app.ghidra_ready();
+    // A working older Ghidra still answers `ghidra_ready()`; the person asking to bring this
+    // release in must see the download, not "Ghidra is ready".
+    let upgrade = app.ghidra.upgrade;
+    let ready = app.ghidra_ready() && !upgrade;
     let downloading = app.ghidra_download();
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), egui::Sense::hover());
@@ -245,13 +273,23 @@ pub fn ghidra_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
             format!("{} {then}", tr("This keeps going in the background, and each download is checked against its publisher's checksum before it's used.")),
         );
     } else if get::can_install() {
-        body(
-            ui,
-            trf(
-                "It isn't on this computer yet. Craft Anything can download Ghidra {version} and the Java runtime it needs (about {mb} MB), check both against their publishers' checksums, and set them up in its own folder. Nothing else on your computer changes.",
-                &[("version", get::VERSION), ("mb", &get::DOWNLOAD_MB.to_string())],
-            ),
-        );
+        if upgrade {
+            body(
+                ui,
+                trf(
+                    "An older Ghidra is installed and still works. Craft Anything can bring Ghidra {version} and the Java runtime it needs (about {mb} MB) in beside it, in its own folder. Nothing else on your computer changes.",
+                    &[("version", get::VERSION), ("mb", &get::DOWNLOAD_MB.to_string())],
+                ),
+            );
+        } else {
+            body(
+                ui,
+                trf(
+                    "It isn't on this computer yet. Craft Anything can download Ghidra {version} and the Java runtime it needs (about {mb} MB), check both against their publishers' checksums, and set them up in its own folder. Nothing else on your computer changes.",
+                    &[("version", get::VERSION), ("mb", &get::DOWNLOAD_MB.to_string())],
+                ),
+            );
+        }
     } else {
         body(ui, trf("It isn't on this computer yet. Install Ghidra {version} from its release page, then choose its folder.", &[("version", get::VERSION)]));
         if widgets::link(ui, "Open Ghidra's release page").clicked() {
@@ -296,7 +334,7 @@ pub fn ghidra_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
 
 /// The memory the person set for Ghidra (GB), or `None` for the automatic amount.
 pub fn ghidra_memory(app: &CraftApp) -> Option<u64> {
-    app.settings.engines.ghidra.memory_gb.map(|g| g.clamp(*ghidra::HEAP_GB.start(), *ghidra::HEAP_GB.end()))
+    app.settings.engines.ghidra.memory_gb.map(|g| g.clamp(*ghidra::SET_HEAP_GB.start(), *ghidra::SET_HEAP_GB.end()))
 }
 
 /// "Ghidra will use …": the automatic amount in words, or the set one.
@@ -349,7 +387,7 @@ pub fn ghidra_memory_setting(app: &mut CraftApp, ui: &mut Ui) {
                         ui.spacing_mut().slider_width = 180.0;
                         ui.visuals_mut().widgets.inactive.bg_fill = t.field_border;
                         ui.visuals_mut().selection.bg_fill = t.accent;
-                        ui.add(egui::Slider::new(&mut gb, ghidra::HEAP_GB).suffix(" GB").trailing_fill(true))
+                        ui.add(egui::Slider::new(&mut gb, ghidra::SET_HEAP_GB).suffix(" GB").trailing_fill(true))
                     })
                     .inner;
                 let r = widgets::named(r, "Memory for Ghidra");
@@ -366,20 +404,64 @@ pub fn ghidra_memory_setting(app: &mut CraftApp, ui: &mut Ui) {
     });
 }
 
-/// Settings → Engines: whether Deep mode can use Ghidra, and the way to get it.
+/// Settings → Engines: whether Deep mode can use Ghidra, and the way to get it. The state is the
+/// one verdict shared with `engines_list`, the doctor and Deep mode, looked up once and
+/// remembered (looking searches folders, so it isn't done while drawing).
 pub fn ghidra_status(app: &mut CraftApp, ui: &mut Ui) {
+    use craft_anything_engines::ghidra::get::{GhidraSource, GhidraState};
     let t = Tokens::get(ui.ctx());
     if let Some((fraction, message)) = app.ghidra_download() {
         progress_bar(ui, fraction, &message);
-    } else if let Some(at) = app.ghidra_found().map(|p| p.display().to_string()) {
-        widgets::pill(ui, "Installed", t.success, t.raised).on_hover_text(at);
-    } else {
-        ui.horizontal(|ui| {
-            widgets::pill(ui, "Not installed", t.warning, t.raised);
-            if widgets::secondary(ui, Some("download"), "Get Ghidra").clicked() {
-                app.state.modal = Some(Modal::Ghidra);
-            }
-        });
+        return;
+    }
+    let st = app.ghidra_status_cached();
+    let detail = |st: Option<&craft_anything_engines::ghidra::get::GhidraStatus>| {
+        st.and_then(|s| s.install.as_ref()).map(|i| {
+            // Said in the person's language; a proper name (PATH, Homebrew) stays itself.
+            let source = match &i.source {
+                GhidraSource::UserFolder => tr("the folder set in Settings → Engines"),
+                GhidraSource::EngineStore => tr("the engine store"),
+                GhidraSource::StandardLocation => tr("a standard install folder"),
+                GhidraSource::UnpackedFolder => tr("an unpacked copy"),
+                GhidraSource::Path | GhidraSource::PackageManager(_) => i.source.label(),
+            };
+            let version = i.version_hint.as_ref().map(|v| v.to_string()).unwrap_or_else(|| tr("unknown version"));
+            trf("Ghidra {version}: {path}, from {source}.", &[("version", &version), ("path", &i.launcher.display().to_string()), ("source", &source)])
+        })
+    };
+    let get = |app: &mut CraftApp, ui: &mut Ui, label: &str, upgrade: bool| {
+        if widgets::secondary(ui, Some("download"), label).clicked() {
+            app.ghidra.upgrade = upgrade;
+            app.state.modal = Some(Modal::Ghidra);
+        }
+    };
+    match st.map(|s| &s.state) {
+        None | Some(GhidraState::NotFound) => {
+            ui.horizontal(|ui| {
+                widgets::pill(ui, "Not installed", t.warning, t.raised);
+                get(app, ui, "Get Ghidra", false);
+            });
+        }
+        Some(GhidraState::Ready) => {
+            widgets::pill(ui, "Installed", t.success, t.raised).on_hover_text(detail(st).unwrap_or_default());
+        }
+        // Kept working: the person may still bring this release in, beside it.
+        Some(GhidraState::Legacy) => {
+            widgets::pill(ui, "Installed", t.success, t.raised).on_hover_text(tr("A newer version of Ghidra is available."));
+            get(app, ui, &trf("Get Ghidra {version}", &[("version", get::VERSION)]), true);
+        }
+        Some(GhidraState::JavaTooOld) => {
+            widgets::pill(ui, "Needs a newer Java", t.warning, t.raised).on_hover_text(detail(st).unwrap_or_default());
+            get(app, ui, "Get Ghidra", false);
+        }
+        Some(GhidraState::Incomplete) => {
+            widgets::pill(ui, "Install incomplete", t.warning, t.raised).on_hover_text(detail(st).unwrap_or_else(|| tr("Ghidra's install is incomplete.")));
+            get(app, ui, "Get Ghidra", false);
+        }
+        Some(GhidraState::UnsupportedVersion) => {
+            widgets::pill(ui, "Unsupported version", t.warning, t.raised).on_hover_text(detail(st).unwrap_or_default());
+            get(app, ui, &trf("Get Ghidra {version}", &[("version", get::VERSION)]), true);
+        }
     }
 }
 
@@ -425,7 +507,8 @@ impl CraftApp {
 
     /// Let the builder generate pictures and 3D models, or not: for the open project on its screen
     /// (through the project_assets_allow tool), else for the game being set up on Make. Turning it
-    /// on without a fal.ai key asks for one.
+    /// on without a fal.ai key asks for one; with ComfyUI as the picture model it opens Settings →
+    /// Builds instead, when its address or checkpoint is missing.
     pub fn set_generate_assets(&mut self, on: bool) {
         let project = self.workspace.as_ref().filter(|_| self.state.screen == Screen::Project).map(|w| w.root.clone());
         match project {
@@ -435,7 +518,13 @@ impl CraftApp {
             }
             None => self.state.make.generate_assets = on,
         }
-        if on && self.fal_key() == Some(false) {
+        let assets = &self.settings.assets;
+        if on && assets.comfyui_chosen() {
+            if !assets.comfyui_ready() {
+                self.state.settings_open = true;
+                self.state.settings_tab = crate::state::SettingsTab::Builds;
+            }
+        } else if on && self.fal_key() == Some(false) {
             self.state.modal = Some(Modal::Assets);
         }
     }
@@ -445,14 +534,21 @@ impl CraftApp {
 fn key_field(app: &mut CraftApp, ui: &mut Ui, provider: &dyn AssetProvider, save: &str) -> Option<String> {
     let t = Tokens::get(ui.ctx());
     let mut out = None;
-    ui.horizontal(|ui| {
+    let frame = widgets::text_field_frame_compact(&t);
+    let margin = frame.total_margin().sum().x;
+    let available = ui.available_width();
+    let width = (available - margin).clamp(0.0, 320.0);
+    let size = theme::ControlSize::Medium;
+    let button_width = widgets::label_galley(ui, &tr(save), size.text(), t.text).size().x + 2.0 * size.pad_x();
+    // TextEdit's desired width includes its frame; don't count those margins twice.
+    let narrow = width + ui.spacing().item_spacing.x + button_width > available;
+    let add = |ui: &mut Ui| {
         let key = app.key_inputs.entry(provider.id().into()).or_default();
         let r = ui.add(
-            egui::TextEdit::singleline(key)
+            widgets::field(ui, key, "")
                 .password(true)
-                .hint_text(trf("Paste your {name} key", &[("name", provider.name())]))
-                .desired_width(320.0)
-                .frame(widgets::text_field_frame_compact(&t)),
+                .hint_text(RichText::new(trf("Paste your {name} key", &[("name", provider.name())])).size(widgets::CONTROL_TEXT))
+                .desired_width(width),
         );
         widgets::named(r, &trf("{name} key", &[("name", provider.name())]));
         let k = key.trim().to_string();
@@ -460,7 +556,12 @@ fn key_field(app: &mut CraftApp, ui: &mut Ui, provider: &dyn AssetProvider, save
             key.clear();
             out = Some(k);
         }
-    });
+    };
+    if narrow {
+        ui.vertical(add);
+    } else {
+        ui.horizontal(add);
+    }
     out
 }
 
@@ -471,9 +572,15 @@ pub fn assets_toggle(app: &mut CraftApp, ui: &mut Ui, mut on: bool) {
     if widgets::toggle(ui, &mut on, "Generate custom pictures and models").changed() {
         app.set_generate_assets(on);
     }
-    let no_key = on && app.fal_key() == Some(false);
-    let note = if no_key {
+    let (comfy, chosen) = (app.settings.assets.comfyui_ready(), app.settings.assets.comfyui_chosen());
+    let no_key = on && app.fal_key() == Some(false) && !chosen;
+    let unready = on && chosen && !comfy;
+    let note = if unready {
+        tr("Needs a ComfyUI address and checkpoint in Settings → Builds. Until then the game is built without them.")
+    } else if no_key {
         tr("Needs a fal.ai key. Until then the game is built without them.")
+    } else if comfy {
+        tr("No key needed; pictures are made on your server.")
     } else {
         let p = AssetPrices::of(app);
         trf(
@@ -481,7 +588,7 @@ pub fn assets_toggle(app: &mut CraftApp, ui: &mut Ui, mut on: bool) {
             &[("model", &p.model), ("picture", &p.picture)],
         )
     };
-    let ink = if no_key { t.warning } else { t.text_faint };
+    let ink = if no_key || unready { t.warning } else { t.text_faint };
     ui.add(egui::Label::new(RichText::new(note).color(ink).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap());
     if no_key && widgets::link(ui, "Add a fal.ai key").clicked() {
         app.state.modal = Some(Modal::Assets);
@@ -491,7 +598,6 @@ pub fn assets_toggle(app: &mut CraftApp, ui: &mut Ui, mut on: bool) {
 /// Asks for a fal.ai key when generated assets are turned on without one.
 pub fn assets_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     let t = Tokens::get(ui.ctx());
-    ui.set_width(520.0);
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), egui::Sense::hover());
         ui.painter().rect_filled(rect, t.radius, t.accent_soft);
@@ -555,7 +661,7 @@ impl AssetPrices {
 /// "Get a key at …" for a provider that says where.
 fn keys_link(ui: &mut Ui, provider: &dyn AssetProvider) {
     if let Some(page) = provider.keys_page()
-        && widgets::link(ui, &trf("Get a key at {name}", &[("name", provider.name())])).clicked()
+        && widgets::link_sized(ui, &trf("Get a key at {name}", &[("name", provider.name())]), theme::SMALL).clicked()
     {
         ui.ctx().open_url(egui::OpenUrl::new_tab(page));
     }
@@ -636,7 +742,7 @@ pub fn build_with(app: &mut CraftApp, ui: &mut Ui) {
         }
         ui.add_space(theme::space::SM);
     }
-    ui.horizontal(|ui| {
+    widgets::control_line(ui, |ui| {
         ui.label(RichText::new(tr("Build with")).size(theme::BODY).color(t.text_dim));
         let names: Vec<&str> = Builder::ALL.iter().map(|b| b.name()).collect();
         // Nothing is selected while the request names another way to build.
@@ -805,7 +911,6 @@ fn steps(app: &CraftApp, b: Builder, inv: &Inventory) -> Vec<Step> {
 /// The body of the "Get <engine>" dialog. Sets `close` when the person is done with it.
 pub fn modal(app: &mut CraftApp, ui: &mut Ui, b: Builder, close: &mut bool) {
     let t = Tokens::get(ui.ctx());
-    ui.set_width(520.0);
     let Some(inv) = app.game_engines.clone() else {
         ui.horizontal(|ui| {
             ui.add(crate::widgets::Spinner::new().size(theme::icon::MD).color(t.accent));

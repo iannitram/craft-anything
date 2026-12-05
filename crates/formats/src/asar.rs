@@ -13,6 +13,9 @@ pub const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_PATH_BYTES: usize = 8 * 1024 * 1024;
 /// Deepest directory nesting we walk.
 pub const MAX_DEPTH: usize = 128;
+/// Deepest JSON container nesting we will parse before treating the header as hostile.
+/// (Each ASAR directory costs two containers: `{..."files":{...}}`.)
+pub const MAX_JSON_NESTING: usize = (MAX_DEPTH + 1) * 2 + 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AsarError {
@@ -96,12 +99,74 @@ pub fn parse(data: &[u8], max_entries: usize) -> Result<AsarArchive, AsarError> 
     if json.first() != Some(&b'{') {
         return Err(AsarError::NotAsar("header is not a JSON object"));
     }
-    let v: Value = serde_json::from_slice(json).map_err(|e| AsarError::BadJson(e.to_string()))?;
+    // The pickle's JSON is a byte string, not necessarily a UTF-8 document: Electron decodes it
+    // with `Buffer.toString("utf8")`, which replaces invalid bytes with U+FFFD. Decode the same
+    // way so archives written with non-UTF-8 filenames (e.g. surrogateescape names) still parse.
+    let json = String::from_utf8_lossy(json);
+    if max_json_nesting(json.as_bytes()) > MAX_JSON_NESTING {
+        return Err(AsarError::BadJson("ASAR header JSON is too deeply nested".into()));
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(&json);
+    deserializer.disable_recursion_limit();
+    let v: Value = serde::Deserialize::deserialize(&mut deserializer).map_err(|e| AsarError::BadJson(e.to_string()))?;
     let mut out = AsarArchive { json_bytes: json_len, data_offset: 8 + header_pickle as u64, ..Default::default() };
     let files = v.get("files").ok_or_else(|| AsarError::BadJson("no \"files\" object".into()))?;
     let mut remaining = MAX_PATH_BYTES;
     walk(files, "", 0, max_entries, &mut remaining, &mut out)?;
     Ok(out)
+}
+
+fn parse_unsigned_size(value: &Value) -> Option<u64> {
+    if let Some(n) = value.as_u64() {
+        return Some(n);
+    }
+    let f = value.as_f64()?;
+    if !f.is_finite() || f < 0.0 {
+        return None;
+    }
+    if f.fract() != 0.0 {
+        return None;
+    }
+    if f > u64::MAX as f64 {
+        return None;
+    }
+    Some(f as u64)
+}
+
+fn max_json_nesting(json: &[u8]) -> usize {
+    let mut depth = 0usize;
+    let mut max = 0usize;
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escape = false;
+    while i < json.len() {
+        let b = json[i];
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' | b'[' => {
+                    depth += 1;
+                    if depth > max {
+                        max = depth;
+                    }
+                }
+                b'}' | b']' => {
+                    depth = depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    max
 }
 
 fn walk(files: &Value, prefix: &str, depth: usize, max: usize, remaining: &mut usize, out: &mut AsarArchive) -> Result<(), AsarError> {
@@ -134,13 +199,17 @@ fn walk(files: &Value, prefix: &str, depth: usize, max: usize, remaining: &mut u
             return Err(AsarError::BadJson(format!("node at {path:?} is both a directory and a link")));
         }
         if let Some(children) = node.get("files") {
+            let unpacked = match node.get("unpacked") {
+                None => false,
+                Some(value) => value.as_bool().ok_or_else(|| AsarError::BadJson(format!("unpacked at {path:?} is not a boolean")))?,
+            };
             out.entries.push(AsarEntry {
                 path: path.clone(),
                 kind: AsarKind::Directory,
                 size: 0,
                 offset: None,
-                unpacked: false,
-                executable: false,
+                unpacked,
+                executable: node.get("executable").and_then(Value::as_bool).unwrap_or(false),
                 link: None,
                 integrity: None,
             });
@@ -158,7 +227,7 @@ fn walk(files: &Value, prefix: &str, depth: usize, max: usize, remaining: &mut u
                 integrity: None,
             });
         } else {
-            let size = node.get("size").and_then(Value::as_u64).ok_or_else(|| AsarError::BadJson(format!("file at {path:?} has no unsigned size")))?;
+            let size = node.get("size").and_then(parse_unsigned_size).ok_or_else(|| AsarError::BadJson(format!("file at {path:?} has no unsigned size")))?;
             let unpacked = match node.get("unpacked") {
                 None => false,
                 Some(value) => value.as_bool().ok_or_else(|| AsarError::BadJson(format!("unpacked at {path:?} is not a boolean")))?,
@@ -170,7 +239,7 @@ fn walk(files: &Value, prefix: &str, depth: usize, max: usize, remaining: &mut u
             let integrity = node.get("integrity").map(|i| AsarIntegrity {
                 algorithm: i.get("algorithm").and_then(Value::as_str).unwrap_or_default().to_string(),
                 hash: i.get("hash").and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase(),
-                block_size: i.get("blockSize").and_then(Value::as_u64),
+                block_size: i.get("blockSize").and_then(parse_unsigned_size),
                 blocks: i.get("blocks").and_then(Value::as_array).map_or(0, Vec::len),
             });
             out.entries.push(AsarEntry {
@@ -287,6 +356,7 @@ mod tests {
             serde_json::json!({"size": 0, "offset": "-1"}),
             serde_json::json!({"size": 0, "offset": "18446744073709551616"}),
             serde_json::json!({"size": 0, "offset": "0", "unpacked": "false"}),
+            serde_json::json!({"files": {}, "unpacked": "false"}),
         ] {
             let data = archive_header(serde_json::json!({"files": {"bad": node}}));
             assert!(matches!(parse(&data, 10), Err(AsarError::BadJson(_))), "{node}");
@@ -310,6 +380,16 @@ mod tests {
         assert_eq!(file_bytes(&data, &archive, archive.get("numeric").unwrap()), Some(&b""[..]));
         assert!(archive.get("external").unwrap().unpacked);
         assert_eq!(file_bytes(&data, &archive, archive.get("external").unwrap()), None);
+    }
+
+    #[test]
+    fn directory_nodes_read_unpacked_flag() {
+        let data = archive_header(serde_json::json!({"files": {
+            "nat": {"unpacked": true, "files": {"native.node": {"size": 4, "offset": "0", "unpacked": true}}}
+        }}));
+        let archive = parse(&data, 10).unwrap();
+        assert!(archive.get("nat").unwrap().unpacked);
+        assert!(archive.get("nat/native.node").unwrap().unpacked);
     }
 
     #[test]

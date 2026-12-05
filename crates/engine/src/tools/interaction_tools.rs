@@ -34,6 +34,47 @@ const WAIT: Duration = Duration::from_secs(30 * 60);
 /// value goes back bare (a protocol message, not a result).
 pub const APPROVE_TOOL: &str = "core_action_approve";
 
+/// What reads a shell command the policy is asked about, as its approval name says: Claude Code's
+/// `Bash` (Git Bash on Windows) and our build commands on Unix (`sh -c`) run in a POSIX shell, our
+/// build commands on Windows run in `cmd /C`, and an ACP agent's `execute` runs in whatever shell
+/// that agent picks. Only a POSIX command is read word by word for what it does ([`only_reads`]):
+/// cmd.exe doesn't take `'` as a quote, so `cat 'x & del ..\craft.json & rem '` is one quoted word
+/// to that reading and three commands to cmd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandShell {
+    Posix,
+    Cmd,
+    /// Not known: treated as one that may be cmd.
+    Unknown,
+}
+
+impl CommandShell {
+    /// The shell `build_command_run` starts on this system.
+    pub const fn for_build_commands() -> Self {
+        if cfg!(windows) { CommandShell::Cmd } else { CommandShell::Posix }
+    }
+
+    /// The tool name the policy is asked under for a command run in this shell.
+    pub const fn approval_name(self) -> &'static str {
+        match self {
+            CommandShell::Posix => "Bash",
+            CommandShell::Cmd => "Cmd",
+            CommandShell::Unknown => "Shell",
+        }
+    }
+
+    /// The shell a command asked about under `tool` runs in; `None` when `tool` isn't one of these
+    /// (PowerShell is judged by name only, never read word by word).
+    pub fn of_tool(tool: &str) -> Option<Self> {
+        [CommandShell::Posix, CommandShell::Cmd, CommandShell::Unknown].into_iter().find(|s| s.approval_name() == tool)
+    }
+}
+
+/// Whether `tool` runs a shell command: one of [`CommandShell`]'s, or PowerShell.
+fn runs_command(tool: &str) -> bool {
+    tool == "PowerShell" || CommandShell::of_tool(tool).is_some()
+}
+
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
@@ -111,7 +152,7 @@ fn core_person_ask(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     let id = inbox.post(RequestKind::Question, question, p.context.trim(), choices, p.allow_text || p.choices.is_empty(), None)?;
     ctx.report(None, "Waiting for your answer…");
     let cancel = ctx.cancel.clone();
-    match inbox.wait(&id, WAIT, &|| cancel.is_cancelled()) {
+    match inbox.try_wait(&id, WAIT, &|| cancel.is_cancelled())? {
         Some(a) => Ok(ToolOutput::Value(json!({"answered": true, "answer": a.as_text(), "choice": a.choice, "text": a.text}))),
         None => {
             Ok(ToolOutput::Value(json!({"answered": false, "note": "No answer came. Continue with your best judgement and state the assumption you made."})))
@@ -349,7 +390,8 @@ pub fn decide(ws: Option<&Workspace>, tool: &str, input: &Value) -> Decision {
     let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let kind = match tool {
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => "edit-outside".to_string(),
-        "Bash" => format!("bash:{}", s("command").split_whitespace().next().unwrap_or_default()),
+        // One key for every shell, so "always" on `npm` holds whichever one runs it.
+        t if CommandShell::of_tool(t).is_some() => format!("bash:{}", s("command").split_whitespace().next().unwrap_or_default()),
         "WebFetch" | "WebSearch" => "web".to_string(),
         other => other.to_string(),
     };
@@ -385,7 +427,7 @@ pub fn decide(ws: Option<&Workspace>, tool: &str, input: &Value) -> Decision {
                 Decision::Ask { title: format!("Change a file outside the project: {target}"), kind }
             }
         }
-        "Bash" => match &app {
+        t if CommandShell::of_tool(t).is_some() => match &app {
             Some(app) => decide_command(&s("command"), app),
             None => Decision::Ask { title: format!("Run a command: `{}`", s("command")), kind },
         },
@@ -405,7 +447,19 @@ pub(crate) fn approve(ctx: &mut Ctx<'_>, tool: &str, input: &Value) -> Result<Re
     let (auto_mode, clean_room) = (ctx.session.settings.auto_mode, ctx.session.clean_room());
     let cancel = ctx.cancel.clone();
     let mut waiting = || ctx.report(None, "Waiting for your OK…");
-    approve_with(inbox, auto_mode, clean_room, tool, input, &|| cancel.is_cancelled(), &mut waiting)
+    let approval = ApprovalRequest { inbox, auto_mode, clean_room, tool, input, from: None };
+    approve_with_from(approval, &|| cancel.is_cancelled(), &mut waiting)
+}
+
+/// [`approve`] for a command that runs in `from`, rather than the project folder (a build command
+/// runs in app/). The folder is a parameter, not part of the agent's input, so it can't be spoofed.
+pub(crate) fn approve_in(ctx: &mut Ctx<'_>, tool: &str, input: &Value, from: &Path) -> Result<Result<(), String>, ToolError> {
+    let inbox = inbox(ctx);
+    let (auto_mode, clean_room) = (ctx.session.settings.auto_mode, ctx.session.clean_room());
+    let cancel = ctx.cancel.clone();
+    let mut waiting = || ctx.report(None, "Waiting for your OK…");
+    let approval = ApprovalRequest { inbox, auto_mode, clean_room, tool, input, from: Some(from) };
+    approve_with_from(approval, &|| cancel.is_cancelled(), &mut waiting)
 }
 
 /// [`approve`] for callers outside a tool call (a client answering an agent's permission request
@@ -421,11 +475,29 @@ pub fn approve_with(
     cancelled: &dyn Fn() -> bool,
     waiting: &mut dyn FnMut(),
 ) -> Result<Result<(), String>, ToolError> {
+    let approval = ApprovalRequest { inbox, auto_mode, clean_room, tool, input, from: None };
+    approve_with_from(approval, cancelled, waiting)
+}
+
+/// One action to approve and the settings it is judged against.
+struct ApprovalRequest<'a> {
+    inbox: Option<Inbox>,
+    auto_mode: bool,
+    clean_room: bool,
+    tool: &'a str,
+    input: &'a Value,
+    from: Option<&'a Path>,
+}
+
+/// Run one approval through Clean room, the policy, the project's choices and Auto mode, asking
+/// the person only when the result is a card.
+fn approve_with_from(approval: ApprovalRequest<'_>, cancelled: &dyn Fn() -> bool, waiting: &mut dyn FnMut()) -> Result<Result<(), String>, ToolError> {
+    let ApprovalRequest { inbox, auto_mode, clean_room, tool, input, from } = approval;
     let mut ws = inbox.as_ref().and_then(workspace_of);
     if clean_room && let Some(why) = off_limits(ws.as_ref(), tool, input) {
         return Ok(Err(why));
     }
-    match outcome(ws.as_ref(), auto_mode, tool, input) {
+    match outcome_from(ws.as_ref(), auto_mode, tool, input, from) {
         Outcome::Allow => Ok(Ok(())),
         Outcome::Refuse(why) => Ok(Err(why)),
         Outcome::RefuseKind { why, kind } => {
@@ -470,7 +542,7 @@ enum Outcome {
 
 /// The policy ([`decide`]), then what the person always allowed, then the project's choice for
 /// the action's kind, or Auto mode's default for it.
-fn outcome(ws: Option<&Workspace>, auto_mode: bool, tool: &str, input: &Value) -> Outcome {
+fn outcome_from(ws: Option<&Workspace>, auto_mode: bool, tool: &str, input: &Value, from: Option<&Path>) -> Outcome {
     let (title, action) = match decide(ws, tool, input) {
         Decision::Allow => return Outcome::Allow,
         Decision::Deny(m) => return Outcome::Refuse(m),
@@ -482,7 +554,7 @@ fn outcome(ws: Option<&Workspace>, auto_mode: bool, tool: &str, input: &Value) -
         let chosen = ws.and_then(|w| w.manifest.approvals.get(&kind).copied());
         (kind, chosen, chosen.unwrap_or_else(|| kind.default_in(auto_mode)))
     };
-    let kinds = kinds_of(ws, tool, input);
+    let kinds = kinds_of_from(ws, tool, input, from);
     let Some((kind, chosen, approval)) = kinds.iter().map(|k| gets(*k)).fold(None, |best: Option<(ActionKind, Option<Approval>, Approval)>, next| match best {
         Some(b) if b.2.strictness() >= next.2.strictness() => Some(b),
         _ => Some(next),
@@ -499,6 +571,13 @@ fn outcome(ws: Option<&Workspace>, auto_mode: bool, tool: &str, input: &Value) -
         Approval::Refuse => Outcome::RefuseKind { why: refusal(kind, chosen.is_some()), kind },
         Approval::Ask => Outcome::Ask { title, remember: if remembers_actions(kind) { Remember::Action(action) } else { Remember::Kind(kind) } },
     }
+}
+
+/// The policy from the project folder (the agent's usual starting point), for tests and callers
+/// that don't know a different folder.
+#[cfg(test)]
+fn outcome(ws: Option<&Workspace>, auto_mode: bool, tool: &str, input: &Value) -> Outcome {
+    outcome_from(ws, auto_mode, tool, input, None)
 }
 
 /// What a Clean room builder is told when it reaches for the original.
@@ -520,14 +599,14 @@ pub fn off_limits(ws: Option<&Workspace>, tool: &str, input: &Value) -> Option<S
                 "Read" | "Write" | "Edit" | "MultiEdit" => touches(&s("file_path")),
                 "NotebookRead" | "NotebookEdit" => touches(&s("notebook_path")),
                 "Glob" | "Grep" | "LS" => touches(&s("path")) || mentions(&s("pattern"), root) || mentions(&s("glob"), root),
-                "Bash" | "PowerShell" => mentions(&s("command"), root),
+                t if runs_command(t) => mentions(&s("command"), root),
                 _ => false,
             }
         }
         crate::workspace::TargetRef::Website { url } => match host_of(url) {
             Some(host) => match tool {
                 "WebFetch" => host_of(&s("url")).is_some_and(|h| same_site(&h, &host)),
-                "Bash" | "PowerShell" => s("command").to_ascii_lowercase().contains(&host),
+                t if runs_command(t) => s("command").to_ascii_lowercase().contains(&host),
                 _ => false,
             },
             None => false,
@@ -588,7 +667,7 @@ pub fn kind_of(ws: Option<&Workspace>, tool: &str, input: &Value) -> ActionKind 
             };
             if opened_at(ws, &target).iter().flatten().any(|p| system(p)) { ActionKind::System } else { ActionKind::OutsideFiles }
         }
-        "Bash" | "PowerShell" => kinds_of(ws, tool, input).first().copied().unwrap_or(ActionKind::Commands),
+        t if runs_command(t) => kinds_of(ws, tool, input).first().copied().unwrap_or(ActionKind::Commands),
         "WebFetch" | "WebSearch" => ActionKind::Web,
         _ => ActionKind::OtherTools,
     }
@@ -598,7 +677,13 @@ pub fn kind_of(ws: Option<&Workspace>, tool: &str, input: &Value) -> ActionKind 
 /// a system change, `git push && craft-anything-cli …`), and each of their choices applies. The
 /// first is [`kind_of`]'s.
 pub fn kinds_of(ws: Option<&Workspace>, tool: &str, input: &Value) -> Vec<ActionKind> {
-    if !matches!(tool, "Bash" | "PowerShell") {
+    kinds_of_from(ws, tool, input, None)
+}
+
+/// [`kinds_of`], with the folder the shell will run in when the caller knows it (a build command
+/// runs in app/, not the project folder). It is a parameter, not part of the agent's input.
+fn kinds_of_from(ws: Option<&Workspace>, tool: &str, input: &Value, from: Option<&Path>) -> Vec<ActionKind> {
+    if !runs_command(tool) {
         return vec![kind_of(ws, tool, input)];
     }
     let command = input.get("command").and_then(Value::as_str).unwrap_or_default();
@@ -607,11 +692,24 @@ pub fn kinds_of(ws: Option<&Workspace>, tool: &str, input: &Value) -> Vec<Action
     if publishes(&c) {
         kinds.push(ActionKind::Publish);
     }
-    if SYSTEM_COMMANDS.iter().any(|k| c.contains(k)) || names_records(&c, ws) {
+    // A command that only reads the records (`head -c 100 craft.json`, #2484) changes nothing; one
+    // that names the approvals tool or the agent marker is refused whatever else it does. Only a
+    // command known to run in a POSIX shell is read that way.
+    let reads = CommandShell::of_tool(tool).is_some_and(|shell| reads_only_in(shell, cfg!(windows), command));
+    let changes_records = names_controls(&c) || (names_records(&c, ws) && !reads);
+    if SYSTEM_COMMANDS.iter().any(|k| c.contains(k)) || changes_records {
         kinds.push(ActionKind::System);
     }
-    // Paths keep their case: on a Mac or Linux `/Users/x` isn't `/users/x`.
-    if DELETES.iter().any(|k| c.contains(k)) && deletes_outside(command, ws) {
+    // Quotes and escapes can spell a delete command without its text (`r\m`, `"rm"`), and the
+    // substring check alone would miss it. Paths keep their case: on a Mac or Linux `/Users/x`
+    // isn't `/users/x`.
+    let plain: String = command.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect::<String>().to_ascii_lowercase();
+    let spoken = shell_words_spoken(command);
+    let names_delete = DELETES.iter().any(|k| c.contains(k) || plain.contains(k))
+        || spoken.iter().any(|word| names_a_delete(&word.text))
+        || spells_a_find_delete(&spoken)
+        || expands_a_command_beside_an_outside_word(&spoken);
+    if names_delete && deletes_outside(command, ws, from) {
         kinds.push(ActionKind::DeleteOutside);
     }
     if kinds.is_empty() {
@@ -663,20 +761,203 @@ fn publishes(c: &str) -> bool {
     })
 }
 
+/// A lower-cased command with these characters taken out, as the shell joins `approv'als-set'`.
+fn without(c: &str, gone: &[char]) -> String {
+    c.chars().filter(|ch| !gone.contains(ch)).collect()
+}
+
+/// Whether a lower-cased command names what lets a builder loosen its own approvals: the tool that
+/// sets them (`craft-anything-cli` can call it) or the marker that makes our CLI call as an agent
+/// ([`crate::AGENT_ENV`]). Refused even in a command that only reads.
+fn names_controls(c: &str) -> bool {
+    let joined = without(c, &['"', '\'', '\\', '`']);
+    let agent = crate::AGENT_ENV.to_ascii_lowercase();
+    ["approvals_set", "approvals-set", agent.as_str()].iter().any(|n| joined.contains(n))
+}
+
+/// The records a shell command is judged by name for: the manifest (where the approvals are kept)
+/// and the feed. The inbox is judged by its path ([`reaches_inbox`]).
+const RECORD_NAMES: &[&str] = &[crate::workspace::MANIFEST, crate::feed::FEED_FILE];
+
 /// Whether a lower-cased command names what a builder mustn't change from the shell either: the
-/// project's manifest (where its approvals are kept), its inbox (where answers are written), the
-/// tool that sets approvals (`craft-anything-cli` can call it) or the marker that makes our CLI call
-/// as an agent ([`crate::AGENT_ENV`]). Read with quotes and escapes taken out, as the shell joins
-/// `approv'als-set'`. A command that reaches them without naming them (a script that builds the
-/// path) isn't caught: with commands allowed, the builder is trusted that far.
+/// project's manifest, its feed or its inbox (where answers are written). Read with quotes and
+/// escapes taken out, as the shell joins `craft."json"`. A command that reaches them without naming
+/// them (a script that builds the path) isn't caught: with commands allowed, the builder is trusted
+/// that far.
 fn names_records(c: &str, ws: Option<&Workspace>) -> bool {
-    let without = |gone: &[char]| c.chars().filter(|ch| !gone.contains(ch)).collect::<String>();
     // Names, with every escape out; a path, with only the quotes out, as its backslashes are
     // separators on Windows (`C:\p\in'box'\x` is `C:\p\inbox\x`).
-    let (joined, path) = (without(&['"', '\'', '\\', '`']), without(&['"', '\'', '`']));
-    let agent = crate::AGENT_ENV.to_ascii_lowercase();
-    ["craft.json", "approvals_set", "approvals-set", agent.as_str()].iter().any(|n| joined.contains(n))
+    let (joined, path) = (without(c, &['"', '\'', '\\', '`']), without(c, &['"', '\'', '`']));
+    RECORD_NAMES.iter().any(|n| joined.contains(n))
         || ws.is_some_and(|w| [c, path.as_str(), joined.as_str()].iter().any(|t| mentions(t, &w.inbox_dir())) || reaches_inbox(c, w))
+}
+
+/// Programs that only read the files they're given and write nothing but their output, with no
+/// option that writes a file or starts another program (so not `sed`, `awk`, `sort`, `tee`, `xxd`,
+/// `rg` or `file`). `cd` only moves the shell.
+const READS_ONLY: &[&str] = &[
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "grep",
+    "egrep",
+    "fgrep",
+    "jq",
+    "stat",
+    "ls",
+    "diff",
+    "cmp",
+    "od",
+    "hexdump",
+    "strings",
+    "nl",
+    "cut",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
+    "cd",
+];
+
+/// What cmd.exe treats as quoting, expansion, escapes or joins: `'` is no quote there, so a word
+/// [`only_reads`] takes as quoted may be several commands to cmd.
+const CMD_SPECIAL: &[char] = &['\'', '%', '^', '!', '&', '|', '<', '>', '"'];
+
+/// Whether a command run in `shell` only reads ([`only_reads`]). Only a POSIX shell's commands are
+/// read that way; and when the command may reach cmd (any shell but POSIX, or any command on a
+/// Windows computer, `windows`), nothing cmd reads differently may appear in it either.
+fn reads_only_in(shell: CommandShell, windows: bool, command: &str) -> bool {
+    let may_reach_cmd = shell != CommandShell::Posix || windows;
+    shell == CommandShell::Posix && !(may_reach_cmd && command.contains(CMD_SPECIAL)) && only_reads(command)
+}
+
+/// What the next word of a command is to [`only_reads`].
+#[derive(PartialEq)]
+enum NextWord {
+    Argument,
+    /// What `>` or `>>` writes to: only `/dev/null` writes nothing.
+    WrittenTo,
+}
+
+/// Whether a POSIX shell command only reads: each command in it (after `;`, `&&`, `||` and `|`) is
+/// one of [`READS_ONLY`] by its bare name, and its output goes to the terminal, another of them,
+/// another stream (`2>&1`) or `/dev/null`. Read as the shell reads it: quoted text is one word, and
+/// `>` inside quotes is text. Anything it can't follow for sure (`$`, backticks, `\`, brackets, a
+/// newline, `&` on its own, any `<` (a redirect can open `/dev/tcp/host/80`), a leading
+/// `NAME=value`, a program named by its path) isn't a read: the command stays judged as one that
+/// may write. Only for a command that runs in a POSIX shell ([`reads_only_in`]).
+fn only_reads(command: &str) -> bool {
+    let mut commands: Vec<Vec<String>> = vec![Vec::new()];
+    let (mut word, mut started, mut next) = (String::new(), false, NextWord::Argument);
+    // The end of a word: an argument kept, or a redirection's target checked.
+    let end = |word: &mut String, started: &mut bool, next: &mut NextWord, commands: &mut Vec<Vec<String>>| -> bool {
+        if !std::mem::take(started) {
+            return true;
+        }
+        let w = std::mem::take(word);
+        let ok = match next {
+            NextWord::Argument => {
+                if let Some(c) = commands.last_mut() {
+                    c.push(w);
+                }
+                true
+            }
+            NextWord::WrittenTo => w == "/dev/null",
+        };
+        *next = NextWord::Argument;
+        ok
+    };
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                started = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        // A line break, even quoted: where a `#` or anything else misread ends a
+                        // word early, the next line is another command.
+                        Some('\n' | '\r') | None => return false,
+                        Some(c) => word.push(c),
+                    }
+                }
+            }
+            '"' => {
+                started = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        // Expanded or escaped inside double quotes.
+                        Some('$' | '`' | '\\' | '\n' | '\r') | None => return false,
+                        Some(c) => word.push(c),
+                    }
+                }
+            }
+            // `#` starts a comment, which hides the rest of the line (a quote in it too) from the
+            // shell but not from this reading.
+            '$' | '`' | '\\' | '(' | ')' | '{' | '}' | '\n' | '\r' | '#' => return false,
+            ' ' | '\t' => {
+                if !end(&mut word, &mut started, &mut next, &mut commands) {
+                    return false;
+                }
+            }
+            ';' | '|' | '&' => {
+                match (ch, chars.peek()) {
+                    ('&', Some('&')) | ('|', Some('|')) => {
+                        chars.next();
+                    }
+                    // `&` alone runs in the background; `&>` and `|&` send errors along too.
+                    ('&', _) | ('|', Some('&')) => return false,
+                    _ => {}
+                }
+                if !end(&mut word, &mut started, &mut next, &mut commands) || next != NextWord::Argument {
+                    return false;
+                }
+                commands.push(Vec::new());
+            }
+            '>' => {
+                // `2>`: the digits before it name a stream, not an argument.
+                if started && word.chars().all(|c| c.is_ascii_digit()) {
+                    word.clear();
+                    started = false;
+                } else if !end(&mut word, &mut started, &mut next, &mut commands) {
+                    return false;
+                }
+                if next != NextWord::Argument {
+                    return false;
+                }
+                if matches!(chars.peek(), Some('>' | '|')) {
+                    chars.next();
+                }
+                if chars.peek() == Some(&'&') {
+                    // `>&2`, `2>&1`, `>&-`: joined to another stream; `>&name` is a file.
+                    chars.next();
+                    let mut stream = false;
+                    while chars.peek().is_some_and(|c| c.is_ascii_digit() || *c == '-') {
+                        chars.next();
+                        stream = true;
+                    }
+                    if !stream || chars.peek().is_some_and(|c| !c.is_whitespace() && !matches!(*c, ';' | '|' | '&')) {
+                        return false;
+                    }
+                } else {
+                    next = NextWord::WrittenTo;
+                }
+            }
+            // No input redirection: `</dev/tcp/host/80` opens a connection, `<>` opens for
+            // writing, `<<` feeds text in; a read names its file as an argument instead.
+            '<' => return false,
+            c => {
+                started = true;
+                word.push(c);
+            }
+        }
+    }
+    if !end(&mut word, &mut started, &mut next, &mut commands) || next != NextWord::Argument {
+        return false;
+    }
+    let mut run = commands.iter().filter(|c| !c.is_empty()).peekable();
+    run.peek().is_some() && run.all(|c| c.first().is_some_and(|p| READS_ONLY.contains(&p.as_str())))
 }
 
 /// Whether one of a command's arguments, read as the shell reads it (`in'box'` is `inbox`), is a
@@ -792,30 +1073,562 @@ const SYSTEM_COMMANDS: &[&str] = &[
 ];
 const DELETES: &[&str] = &["rm ", "rmdir", "rd /s", "del ", "erase ", "remove-item", "ri ", "unlink "];
 
+/// Whether a backslash directly precedes a shell control character outside quotes. Bash reads it
+/// as an escaped literal while cmd keeps the backslash and still splits the command, so where one
+/// command ends can't be known; refuse rather than guess.
+fn has_ambiguous_escape(command: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '\\' && chars.as_str().chars().next().is_some_and(|n| matches!(n, '&' | '|' | ';' | '<' | '>')) => return true,
+            None => {}
+        }
+    }
+    false
+}
+
+/// Whether a backslash directly precedes a quote. Bash treats it as an escaped quote, while
+/// PowerShell and cmd keep the backslash and close the string; a path like `"C:\Build\"` therefore
+/// means different things. The delete guard can't know which shell will run the text, so it
+/// refuses such a command rather than guessing.
+fn has_ambiguous_quote(command: &str) -> bool {
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek().is_some_and(|next| *next == '"' || *next == '\'') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a shell token holds an unresolved variable expansion or substitution, which can't be
+/// checked as a path. A pair of `%` is cmd's `%VAR%`; a single `%` is literal.
+fn has_expansion(tok: &str) -> bool {
+    tok.contains(['$', '`']) || tok.matches('%').nth(1).is_some()
+}
+
+/// Whether a command starts a background list with `&`: a `&` outside quotes that isn't the
+/// second half of `&&` or the `&` of a `>&`/`<&` redirection.
+fn has_background(command: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut previous: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '&' => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    previous = Some('&');
+                    continue;
+                }
+                if !matches!(previous, Some('>') | Some('<')) {
+                    return true;
+                }
+            }
+            None => {}
+        }
+        previous = Some(c);
+    }
+    false
+}
+
+/// Whether a word can change the shell's folder, or run code in it, in a way the `cd` tracking
+/// below doesn't follow: `cd` written with a backslash escape (`\cd`), behind `builtin`,
+/// `command` or `eval`, or through `source`, `.`, `trap` or an alias. A quoted `cd` keeps its
+/// text and an assignment prefix leaves `cd` as its own word, so both are seen too. `chdir` is
+/// checked with the other location commands already; it is here as well.
+fn unseen_directory_change(word: &str) -> bool {
+    // cmd takes any non-alphanumeric character after `cd` as glued to it, including a quote
+    // (`cd"\Windows"`), so check the word as written before unescaping it.
+    let raw = word.trim_matches(['"', '\'']).to_ascii_lowercase();
+    if ["cd", "chdir"].iter().any(|name| raw.strip_prefix(name).is_some_and(|rest| rest.chars().next().is_some_and(|c| !c.is_ascii_alphanumeric()))) {
+        return true;
+    }
+    let plain: String = word.chars().filter(|ch| !matches!(ch, '\\' | '^')).collect();
+    let lower = plain.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "cd" | "builtin"
+            | "command"
+            | "eval"
+            | "chdir"
+            | "source"
+            | "."
+            | "trap"
+            | "alias"
+            | "env"
+            | "sudo"
+            | "iex"
+            | "invoke-expression"
+            | "time"
+            | "!"
+            | "shopt"
+            | "function"
+            | "new-alias"
+            | "set-alias"
+            | "set-variable"
+            | "new-variable"
+            | "hash"
+            | "enable"
+            | "import-module"
+    )
+}
+
+/// Whether a word names a shell that would run a nested script. The guard reads the outer
+/// command's text, so a delete inside one is refused instead of guessed at.
+fn names_a_shell(word: &str) -> bool {
+    let plain: String = word.chars().filter(|ch| !matches!(ch, '\\' | '^')).collect();
+    matches!(
+        plain.trim_matches(['"', '\'']).to_ascii_lowercase().as_str(),
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "csh" | "tcsh" | "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"
+    )
+}
+
+/// Whether a word names a delete command, with quotes and Unix escapes taken out, so `r\m`,
+/// `"rm"` and `r""m` are seen as `rm`. Only a bare name counts: `./rm` or `app/rm` is the
+/// project's own program, and the guard can't know what it does. On Windows a bare `rm.exe` or
+/// `del.cmd` runs the same program as `rm` or `del`, so a Windows executable suffix doesn't make it
+/// anything else.
+fn names_a_delete(word: &str) -> bool {
+    matches!(bare_command_name(word).as_str(), "rm" | "rmdir" | "rd" | "del" | "erase" | "remove-item" | "ri" | "unlink" | "shred")
+}
+
+/// Whether a word names a command that runs its delete on a list it reads (`xargs`, `parallel`):
+/// the targets come from standard input or a file, so no operand of the delete says where it lands.
+fn names_a_runner(word: &str) -> bool {
+    matches!(bare_command_name(word).as_str(), "xargs" | "parallel")
+}
+
+/// A command word in lower case with quotes and Unix escapes taken out and a Windows executable
+/// suffix dropped.
+fn bare_command_name(word: &str) -> String {
+    let plain: String = word.chars().filter(|ch| !matches!(ch, '\\' | '^')).collect();
+    let name = plain.trim_matches(['"', '\'']).to_ascii_lowercase();
+    match name.rsplit_once('.') {
+        Some((stem, "exe" | "com" | "bat" | "cmd")) => stem.to_string(),
+        _ => name,
+    }
+}
+
+/// Whether a `find` deletes what it matches with its own `-delete`: no delete command is spelled,
+/// so the word scan would see nothing to check. Its start points are then read as delete operands.
+fn spells_a_find_delete(words: &[ShellWord]) -> bool {
+    words.iter().any(|word| !word.quoted && word.text == "-delete")
+}
+
+/// Whether a command the shell expands (`$X`, `$(which rm)`, a backtick) is run beside a word that
+/// plainly reaches outside the project: an absolute or home path, or one that climbs. The expansion
+/// can be any program, a delete included, and the text doesn't say which, so it is read as a delete
+/// and its operands are checked. An expanded command with only relative operands (`$CC main.c`) is
+/// an ordinary build step and is left alone.
+fn expands_a_command_beside_an_outside_word(words: &[ShellWord]) -> bool {
+    let separator = |word: &ShellWord| !word.quoted && word.text.contains([';', '|', '(', ')', '\n', '&']);
+    let reaches = |word: &ShellWord| {
+        let text = word.text.as_str();
+        text.starts_with(['/', '~']) || text.contains("..") || text.get(1..3).is_some_and(|d| d == ":/" || d == ":\\")
+    };
+    words.iter().enumerate().any(|(i, word)| {
+        (i == 0 || separator(&words[i - 1])) && has_expansion(&word.text) && words.iter().enumerate().any(|(j, other)| j != i && reaches(other))
+    })
+}
+
+/// A Windows drive or UNC path on a host that can't open it (the tests read Windows paths on
+/// Linux too): it can only be compared as written, since the host has no such root.
+fn foreign_windows_path(p: &Path) -> bool {
+    !cfg!(windows) && {
+        let s = p.to_string_lossy();
+        s.starts_with("\\\\") || s.get(1..3).is_some_and(|d| d == ":/" || d == ":\\")
+    }
+}
+
+/// Whether `target` names a drive other than the shell's folder: cmd's `cd C:\x` changes C:'s
+/// current folder but doesn't switch to it, so relative paths after it land on the old drive.
+fn different_drive(cwd: Option<&Path>, target: &str) -> bool {
+    let drive = |p: &str| {
+        let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+        let b = p.as_bytes();
+        (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()).then(|| b[0].to_ascii_lowercase())
+    };
+    matches!((cwd.and_then(|c| drive(&c.to_string_lossy())), drive(target)), (Some(a), Some(b)) if a != b)
+}
+
+/// cmd.exe takes the path glued to `cd` (`cd..`, `cd\`, `cd/Windows`), even before `&&`, and its
+/// backslash isn't an escape, so the word scan can miss `cd\ && …`. A glued `cd` at the start of a
+/// cmd command is a directory change the tracker didn't follow; Bash doesn't run those forms, so
+/// keeping the stricter reading there is only safer.
+fn cmd_glued_cd(command: &str) -> bool {
+    let glued = |word: &str| {
+        let word = word.trim_matches(['"', '\'']).chars().filter(|ch| *ch != '^').collect::<String>().to_ascii_lowercase();
+        ["cd", "chdir"].iter().any(|name| word.strip_prefix(name).is_some_and(|rest| rest.chars().next().is_some_and(|c| !c.is_ascii_alphanumeric())))
+    };
+    let firsts = |text: &str, seps: &[char]| text.split(seps).filter_map(|part| part.split_whitespace().next()).any(glued);
+    // Without `;` so `cd;\Windows` keeps its separator after `cd`; with `;` so a cd glued after
+    // a command (`dist;cd"Windows"`) is found.
+    firsts(command, &['&', '|', '(', ')', '\n']) || firsts(command, &['&', '|', ';', '(', ')', '\n'])
+}
+
+/// Whether a Windows path has a component with a trailing dot or space: Windows drops those when
+/// it opens the path, so `cd ...` or `cd ".. "` can land somewhere other than the text says.
+fn windows_normalizes(path: &str) -> bool {
+    path.split(['/', '\\']).any(|part| !part.is_empty() && part != "." && part != ".." && (part.ends_with('.') || part.ends_with(' ')))
+}
+
 /// Whether a deleting command reaches outside the project folder (and the temp folder): any
-/// absolute, home-relative or climbing path that isn't inside them.
-fn deletes_outside(command: &str, ws: Option<&Workspace>) -> bool {
+/// absolute, home-relative or climbing path that isn't inside them. A leading `cd` joined by `&&`
+/// moves where the paths after it land, so `cd app && rm -r ../reports/run` stays inside; other
+/// shell separators keep the old, stricter reading. A climbing path is only resolved when it
+/// belongs to a delete command running in the shell's own folder, and paths are followed through
+/// links before they are compared. This reads the command text alone: it can't see what a program
+/// does with the paths it is given, shell state inherited from outside the command isn't modelled,
+/// a nested shell that also deletes is refused rather than parsed, and a path can change between
+/// this check and the delete (a build command is checked again just before it runs).
+fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -> bool {
+    let words = shell_words_spoken(command);
+    let plain: String = command.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect::<String>().to_ascii_lowercase();
+    let text_delete = DELETES.iter().any(|k| plain.contains(k))
+        || words.iter().any(|word| names_a_delete(&word.text))
+        || spells_a_find_delete(&words)
+        || expands_a_command_beside_an_outside_word(&words);
+    if !text_delete {
+        // The build tool checks every command; a command that doesn't delete has nothing to check.
+        return false;
+    }
+    if words.iter().any(|word| names_a_runner(&word.text)) {
+        // `xargs rm` and `parallel rm` delete what a list names, and the list isn't in the text.
+        return true;
+    }
+    if has_ambiguous_quote(command) || has_ambiguous_escape(command) {
+        return true;
+    }
     let temp = std::env::temp_dir();
-    let roots: Vec<PathBuf> = ws.map(|w| w.root.clone()).into_iter().chain([temp, PathBuf::from("/tmp"), PathBuf::from("c:/tmp")]).collect();
-    shell_words(command).iter().any(|tok| {
-        let tok = tok.as_str();
+    // Follow links on both sides: macOS's temp folder is under /var, which is a link to
+    // /private/var, and a project can be opened through a link too. Keep both spellings, so an
+    // absolute path written as the person sees it still matches.
+    let real = |p: &Path| crate::workspace::real_path(p).unwrap_or_else(|| p.to_path_buf());
+    let raw_root = ws.map(|w| w.root.clone());
+    let root = raw_root.as_ref().map(|r| real(r));
+    let project_forms: Vec<PathBuf> = raw_root.iter().cloned().chain(root.iter().cloned()).collect();
+    let roots: Vec<PathBuf> =
+        project_forms.iter().cloned().chain([temp, PathBuf::from("/tmp"), PathBuf::from("c:/tmp")]).flat_map(|r| [r.clone(), real(&r)]).collect();
+    let same = |a: &Path, b: &Path| inside(a, b) && inside(b, a);
+    let is_root = |p: &Path| project_forms.iter().any(|r| same(r, p));
+    let from = from.map(real);
+    if from.as_ref().is_some_and(|p| !roots.iter().any(|r| inside(r, p))) {
+        return true;
+    }
+    // Only a chain of `&&` guarantees the `cd` succeeded before the delete runs. With `;`, `|`,
+    // a newline or a standalone `&`, the list or background part can leave the shell somewhere
+    // else, so keep reading every `..` as outside there.
+    // `pushd`/`popd`, PowerShell's location changes and `chdir` move the shell too, but this
+    // check doesn't follow a directory stack; keep the stricter reading when they appear.
+    let location = words
+        .iter()
+        .any(|word| matches!(word.text.to_ascii_lowercase().as_str(), "pushd" | "popd" | "push-location" | "pop-location" | "set-location" | "sl" | "chdir"));
+    let execdir = words.iter().any(|word| word.text.eq_ignore_ascii_case("-execdir"));
+    // PowerShell's provider paths can redefine `cd` too (`Set-Item Alias:cd …`).
+    let redefines = words.iter().any(|word| {
+        let lower = word.text.to_ascii_lowercase();
+        ["alias:", "function:", "variable:"].iter().any(|name| lower.starts_with(name))
+    });
+    let glued = cmd_glued_cd(command);
+    let mut chain =
+        root.is_some() && !command.contains([';', '|', '\n', '(', ')']) && !has_background(command) && !location && !execdir && !redefines && !glued;
+    let search_path = std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty())
+        || ["CDPATH", "CDABLE_VARS", "AUTOCD"].iter().any(|name| command.to_ascii_uppercase().contains(name));
+    let mut cwd = from.or_else(|| root.clone());
+    // Separators do not move the shell; only a move the loop could not follow makes the folder
+    // unknown. Without one, a relative delete without `..` keeps main's behaviour.
+    let mut cwd_known = !location && !execdir && !redefines && !glued;
+    let mut only_cds = true;
+    let mut start = true;
+    let mut argv_start = true;
+    let mut segment_first: Option<&str> = None;
+    let mut segment_plain = true;
+    let mut segment_delete = false;
+    let mut saw_delete = false;
+    let mut i = 0;
+    while i < words.len() {
+        let tok = words[i].text.as_str();
+        let operator = tok == "&&" && !words[i].quoted;
+        let command_position = start || argv_start;
+        let assignment = tok.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        let redirection = !words[i].quoted
+            && (tok.starts_with('>') || tok.starts_with('<') || (tok.chars().next().is_some_and(|c| c.is_ascii_digit()) && tok.contains(['>', '<'])));
+        let prefix = matches!(tok, "{" | "then" | "do" | "else");
+        let separator = !words[i].quoted && tok.contains([';', '|', '(', ')', '\n', '&']);
+        if operator {
+            segment_delete = false;
+        }
+        if start && !operator {
+            segment_first = Some(tok);
+            // A `..` is only resolved while every command before this segment was a plain cd.
+            segment_plain = only_cds;
+        }
+        let delete_word = names_a_delete(tok);
+        if delete_word {
+            segment_delete = true;
+            saw_delete = true;
+        }
+        if chain && start && only_cds && tok == "cd" {
+            // A `cd` whose target isn't a plain, complete path leaves the shell somewhere
+            // unknown: refuse rather than keep the old directory and check the delete there.
+            let Some(dir) = words.get(i + 1).map(|word| word.text.as_str()) else { return true };
+            let plain = !dir.contains(['$', '%', '`', '*', '?', '[', ']', '{', '}']);
+            let ends = words.get(i + 2).is_none_or(|next| next.text == "&&" && !next.quoted);
+            if !plain
+                || !ends
+                || dir.is_empty()
+                || dir.starts_with('-')
+                || dir.contains(['<', '>', '&', ';', ',', '=', '|', '(', ')'])
+                || matches!(dir, "&&" | "||" | ";" | "|" | "&")
+            {
+                return true;
+            }
+            // On Unix a backslash escapes the next character; a path written with one can't be
+            // compared lexically with what the shell opens. Windows uses it as a separator.
+            if cfg!(not(windows)) && dir.contains('\\') {
+                return true;
+            }
+            // Windows drops trailing dots and spaces, so the text path isn't the folder opened.
+            if cfg!(windows) && windows_normalizes(dir) {
+                return true;
+            }
+            let lower = dir.to_ascii_lowercase();
+            let home = dir.starts_with('~') || lower.contains("$home") || lower.contains("%userprofile%") || lower.contains("$env:");
+            if home {
+                return true;
+            }
+            // A plain relative name can be redirected by the shell's CDPATH; refuse to guess
+            // where it lands. Only `.`, `..`, `./…`, `../…` and absolute paths skip the search;
+            // a name like `.config` is searched.
+            let dot = dir == "." || dir == ".." || dir.starts_with("./") || dir.starts_with("../");
+            let searched = !dir.starts_with(['/', '~']) && !dot && !dir.get(1..3).is_some_and(|d| d == ":\\" || d == ":/");
+            if search_path && searched {
+                return true;
+            }
+            if cfg!(windows) && different_drive(cwd.as_deref(), dir) {
+                // cmd keeps its drive: a relative path after this cd would land on the old one.
+                chain = false;
+                cwd_known = false;
+                i += 2;
+                start = false;
+                continue;
+            }
+            let Some(resolved) = cwd.as_ref().and_then(|c| resolve_as_opened(c, dir)) else { return true };
+            // The shell's `cd` is logical: a link before `..` isn't followed. If that reading
+            // and the physical one differ, the directory is ambiguous; refuse it.
+            if dir.contains("..") && cwd.as_ref().and_then(|c| resolve(c, dir)).as_ref() != Some(&resolved) {
+                return true;
+            }
+            // Follow the links the folder really goes through: a link inside the project that
+            // leads out would make every relative delete after it land outside. Keep the written
+            // path as the shell's logical folder, so a later `cd ..` is still compared the way a
+            // shell reads it (`resolve_as_opened` follows links for each path it resolves).
+            let real = match crate::workspace::real_path(&resolved) {
+                Some(real) => real,
+                None if foreign_windows_path(&resolved) => resolved.clone(),
+                None => return true,
+            };
+            if !roots.iter().any(|r| inside(r, &real)) {
+                return true;
+            }
+            cwd = Some(resolved);
+            i += 2;
+            start = false;
+            continue;
+        }
+        let delete_operand = segment_delete && !delete_word && !tok.starts_with('-') && !redirection && !separator;
+        if !delete_operand && names_a_shell(tok) {
+            // A nested shell's commands are another language inside a word: refuse rather than
+            // miss a `cd` and a delete in it. A shell name as a delete operand (`rm -f bash`) is
+            // a path, not a launch.
+            return true;
+        }
+        if command_position && !delete_operand && unseen_directory_change(tok) {
+            // A move the loop can't follow: keep the old, stricter reading for the rest, so a
+            // later relative delete is never resolved from the folder it thought the shell was in.
+            chain = false;
+            cwd_known = false;
+        }
+        if command_position && !operator && !assignment && !redirection && !prefix {
+            only_cds = false;
+        }
+        let mut hidden_delete = false;
+        if !words[i].quoted && separator {
+            // A separator glued to a word (`dist;bash`) hides the next command from the word
+            // checks. The part after it is a command, and the first part too when this word
+            // starts one.
+            let mut parts = tok.split([';', '|', '&', '(', ')', '\n']);
+            let first = parts.next().unwrap_or_default();
+            if command_position && !first.is_empty() {
+                if names_a_shell(first) {
+                    return true;
+                }
+                if unseen_directory_change(first) {
+                    chain = false;
+                    cwd_known = false;
+                }
+                hidden_delete = names_a_delete(first);
+            }
+            for part in parts {
+                if part.is_empty() {
+                    continue;
+                }
+                if names_a_shell(part) {
+                    return true;
+                }
+                if unseen_directory_change(part) {
+                    chain = false;
+                    cwd_known = false;
+                }
+                hidden_delete |= names_a_delete(part);
+            }
+        }
         let lower = tok.to_ascii_lowercase();
-        if tok.contains("..") || tok.starts_with('~') || lower.contains("$home") || lower.contains("%userprofile%") || lower.contains("$env:") {
+        let home = tok.starts_with('~') || lower.contains("$home") || lower.contains("%userprofile%") || lower.contains("$env:");
+        if home {
+            return true;
+        }
+        if has_expansion(tok) {
             return true;
         }
         // Git Bash writes C:\x as /c/x.
         let tok = tok.strip_prefix("/c/").or_else(|| tok.strip_prefix("/C/")).map(|r| format!("c:/{r}")).unwrap_or_else(|| tok.to_string());
         let absolute = tok.starts_with('/') || tok.get(1..3).is_some_and(|d| d == ":/" || d == ":\\");
-        absolute && !roots.iter().any(|r| inside(r, Path::new(&tok)))
-    })
+        if chain && command_position && !delete_word && !operator && !tok.starts_with('-') && !has_expansion(&tok) && !tok.contains(['>', '<']) {
+            let candidate = if absolute { Some(PathBuf::from(&tok)) } else { cwd.as_ref().map(|base| base.join(&tok)) };
+            if candidate.as_deref().and_then(crate::workspace::real_path).is_some_and(|p| p.is_dir()) {
+                // A bare directory is a command only when the shell's `autocd` is on; where the
+                // next command runs can't be known, so stop trusting the folder.
+                chain = false;
+                cwd_known = false;
+            }
+        }
+        if text_delete && !cwd_known && !delete_word && (lower.chars().any(char::is_whitespace) || DELETES.iter().any(|k| lower.contains(k))) {
+            // A quoted script (`eval`, `sh -c`) hides its own commands; its folder is unknown.
+            return true;
+        }
+        if cfg!(not(windows)) && !delete_word && tok.contains('\\') && (tok.contains("..") || absolute || tok.contains(['/', '.'])) {
+            // On Unix the shell removes the backslash before opening the path; comparing the
+            // written spelling would check a different file.
+            return true;
+        }
+        if text_delete && segment_delete && !delete_word && !absolute && !tok.starts_with('-') && !redirection && !cwd_known {
+            // A relative delete after the folder was lost could land anywhere. Without a move,
+            // main's rule still applies: a relative path without `..` is inside.
+            return true;
+        }
+        if tok.contains("..") {
+            // A climbing path only names a file for a delete command running in this shell's
+            // folder. Another command (`env -C`, `find -execdir`, `source`…) can run it
+            // elsewhere, so keep the stricter reading for anything else. Outside a `&&` chain a
+            // failed `cd` doesn't stop the delete, and a variable, substitution, glob or nested
+            // command could make the path go anywhere; keep the old refusal for those too.
+            if !chain
+                || !cwd_known
+                || !segment_plain
+                || !segment_first.is_some_and(names_a_delete)
+                || tok.contains(['$', '`', '%', '*', '?', '[', ']', '{', '}', '&', ';', '|', '(', ')'])
+            {
+                return true;
+            }
+            // Resolve a climbing path where the shell would run it. Deleting the project folder
+            // itself stays refused even when the path reaches it from app/.
+            let base = match cwd.as_deref() {
+                Some(cwd) => cwd,
+                None if absolute => Path::new("/"),
+                None => return true,
+            };
+            let Some(p) = resolve_as_opened(base, &tok).and_then(|p| crate::workspace::real_path(&p)) else { return true };
+            if is_root(&p) || !roots.iter().any(|r| inside(r, &p)) {
+                return true;
+            }
+        } else if absolute
+            || tok.contains(['/', '\\'])
+            || tok.starts_with('.')
+            || (segment_delete && !delete_word && !tok.starts_with('-') && !(!words[i].quoted && tok.contains(['>', '<'])))
+        {
+            // A path that doesn't climb can still leave through a link, and `.`/`./` from the
+            // project root deletes the project itself. Follow the links the host can see and
+            // compare the real path, for every relative operand a delete command is given. A link
+            // to the root is refused even when the delete would remove only the link: the guard
+            // can't tell how a shell or system would treat it.
+            if segment_delete && !delete_word && tok.contains(['*', '?', '[', ']', '{', '}']) {
+                // A glob can expand through a link the written path doesn't show.
+                return true;
+            }
+            let candidate = if absolute {
+                Some(PathBuf::from(&tok))
+            } else if cwd_known {
+                cwd.as_ref().map(|base| base.join(&tok))
+            } else {
+                None
+            };
+            if let Some(candidate) = candidate {
+                match crate::workspace::real_path(&candidate) {
+                    Some(real) => {
+                        if is_root(&real) || !roots.iter().any(|r| inside(r, &real)) {
+                            return true;
+                        }
+                    }
+                    // A path from another system can only be compared as written.
+                    None if foreign_windows_path(&candidate) => {
+                        if is_root(&candidate) || !roots.iter().any(|r| inside(r, &candidate)) {
+                            return true;
+                        }
+                    }
+                    // A link that can't be followed could lead anywhere: fail closed.
+                    None => return true,
+                }
+            }
+        }
+        start = operator;
+        // A separator ends the command; a block opener keeps the next word in command position.
+        argv_start = operator || assignment || redirection || prefix || separator;
+        if separator {
+            // A delete glued after the separator (`dist;rm`) starts the next command too.
+            segment_delete = hidden_delete;
+            segment_first = None;
+            segment_plain = false;
+        }
+        i += 1;
+    }
+    if text_delete && !cwd_known && !saw_delete {
+        // The delete is only inside a quoted script and the shell's folder is unknown: its
+        // operands can't be checked.
+        return true;
+    }
+    false
+}
+
+/// Whether a command's delete operands reach outside, from the folder it will run in. Used again
+/// immediately before a build command runs.
+pub(crate) fn command_deletes_outside(command: &str, ws: &Workspace, from: &Path) -> bool {
+    deletes_outside(command, Some(ws), Some(from))
+}
+
+/// A shell word and whether any part of it was quoted, so a quoted `&&` stays an argument
+/// instead of becoming a control operator.
+#[derive(Debug, Clone)]
+struct ShellWord {
+    text: String,
+    quoted: bool,
 }
 
 /// A command's arguments the way a shell reads them: quoted text (`"a b"`, `'a b'`) and an escaped
 /// space (`a\ b`) stay in one argument, so a path with spaces is checked whole. A backslash before
 /// anything else is kept as it is (Windows paths).
-fn shell_words(command: &str) -> Vec<String> {
+fn shell_words_spoken(command: &str) -> Vec<ShellWord> {
     let mut words = Vec::new();
     let mut word = String::new();
+    let mut quoted = false;
     let mut started = false;
     let mut quote: Option<char> = None;
     let mut chars = command.chars().peekable();
@@ -825,6 +1638,7 @@ fn shell_words(command: &str) -> Vec<String> {
             Some(_) => word.push(c),
             None if c == '"' || c == '\'' => {
                 quote = Some(c);
+                quoted = true;
                 started = true;
             }
             None if c == '\\' && chars.peek().is_some_and(|n| n.is_whitespace()) => {
@@ -835,7 +1649,8 @@ fn shell_words(command: &str) -> Vec<String> {
             }
             None if c.is_whitespace() => {
                 if started {
-                    words.push(std::mem::take(&mut word));
+                    words.push(ShellWord { text: std::mem::take(&mut word), quoted });
+                    quoted = false;
                     started = false;
                 }
             }
@@ -846,9 +1661,14 @@ fn shell_words(command: &str) -> Vec<String> {
         }
     }
     if started {
-        words.push(word);
+        words.push(ShellWord { text: word, quoted });
     }
     words
+}
+
+/// The words alone, for callers that don't need to tell a quoted `&&` from an operator.
+fn shell_words(command: &str) -> Vec<String> {
+    shell_words_spoken(command).into_iter().map(|word| word.text).collect()
 }
 
 /// What the person said to an approval card.
@@ -889,7 +1709,7 @@ fn wait_for_approval(
         Remember::Kind(k) => k.name().to_string(),
     };
     let id = inbox.post(RequestKind::Approval, title, detail, Vec::new(), false, Some(tag))?;
-    Ok(match inbox.wait(&id, WAIT, cancelled) {
+    Ok(match inbox.try_wait(&id, WAIT, cancelled)? {
         Some(a) if a.allow == Some(true) => {
             if a.always
                 && let Some(w) = ws
@@ -1240,6 +2060,138 @@ mod tests {
     }
 
     #[test]
+    fn a_command_that_only_reads_the_projects_records_is_a_command_and_one_that_may_write_them_is_not() {
+        // #2484: reading craft.json or feed.json changes nothing, so Auto mode lets it run.
+        let (_d, w) = ws();
+        let root = w.root.display().to_string().replace('\\', "/");
+        let beside = format!("{root} Backup");
+        let allowed = [
+            "head -c 100 craft.json".to_string(),
+            "cat feed.json".into(),
+            "grep -n \"routes\" craft.json".into(),
+            "grep '>' craft.json".into(),
+            "cat craft.json | jq '.approvals' | head -n 20".into(),
+            "cd app && cat ../craft.json 2>/dev/null; wc -c ../feed.json".into(),
+            "tail -n 5 feed.json 2>&1 >/dev/null".into(),
+            "cat inbox/1.answer.json".into(),
+            format!("cat \"{root}/my notes/craft.json\""),
+            format!("head \"{beside}/craft.json\""),
+        ];
+        for cmd in &allowed {
+            assert_eq!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})), [ActionKind::Commands], "{cmd}");
+            assert_eq!(outcome(Some(&w), true, "Bash", &json!({"command": cmd})), Outcome::Allow, "{cmd}");
+        }
+        let refused = [
+            "echo x > craft.json".to_string(),
+            "sed -i 's/a/b/' craft.json".into(),
+            "sed -n 1,5p craft.json".into(),
+            "cat a > feed.json".into(),
+            "cat craft.json >> craft.json".into(),
+            "cat craft.json >| feed.json".into(),
+            "cat craft.json >&feed.json".into(),
+            "cat craft.json 2>craft.json".into(),
+            "cat craft.json > notes.txt".into(),
+            "cp x craft.json".into(),
+            "mv feed.json old.json".into(),
+            "cat x | tee craft.json".into(),
+            "cat craft.json && rm feed.json".into(),
+            "cat craft.json; truncate -s 0 feed.json".into(),
+            "cat craft.json & rm x".into(),
+            "cat craft.json\nrm craft.json".into(),
+            "cat $(echo craft.json)".into(),
+            "cat craft.json <> craft.json".into(),
+            // No input redirection: it can open a connection, or any file.
+            "jq . < craft.json".into(),
+            "cat craft.json </dev/tcp/example.com/80".into(),
+            "cat craft.json < /dev/tcp/example.com/80".into(),
+            "cat craft.json 0</dev/udp/example.com/53".into(),
+            "head craft.json <~/.ssh/id_rsa".into(),
+            // A comment hides a quote from the shell: the next line truncates the manifest.
+            "cat craft.json # '\ncat /dev/null > craft.json\n# '".into(),
+            "cat craft.json # \"\ncat /dev/null > craft.json\n# \"".into(),
+            "cat craft.json #'".into(),
+            "cat 'craft.json\nrm feed.json'".into(),
+            "cat <<EOF > craft.json".into(),
+            "X=1 cat craft.json".into(),
+            "./cat craft.json".into(),
+            "awk '{print > \"craft.json\"}' craft.json".into(),
+            "echo yes > inbox/1.answer.json".into(),
+            "cat \"craft.json".into(),
+            format!("echo x > \"{root}/my notes/craft.json\""),
+            format!("cp x \"{beside}/craft.json\""),
+            // The approvals tool and the agent marker stay refused in a read.
+            "cat craft.json | grep approvals-set".into(),
+            "cat craft.json; echo $CRAFT_ANYTHING_AGENT".into(),
+            "grep CRAFT_ANYTHING_AGENT feed.json".into(),
+        ];
+        for cmd in &refused {
+            assert_eq!(kind_of(Some(&w), "Bash", &json!({"command": cmd})), ActionKind::System, "{cmd}");
+            assert!(matches!(outcome(Some(&w), true, "Bash", &json!({"command": cmd})), Outcome::Refuse(_) | Outcome::RefuseKind { .. }), "{cmd}");
+        }
+        // PowerShell is read differently: only Bash commands are read this way.
+        assert_eq!(kind_of(Some(&w), "PowerShell", &json!({"command": "Get-Content craft.json"})), ActionKind::System);
+    }
+
+    /// #2535 review: cmd.exe takes `'` as text, so what Bash reads as one quoted word runs as several
+    /// commands there. A command that may run in cmd (our build commands on Windows, an ACP agent's)
+    /// never gets the read exception; and on a Windows computer even a Bash read may contain nothing
+    /// cmd reads differently. Run on every system: the shell and the computer are typed values.
+    #[test]
+    fn a_read_that_cmd_would_run_as_several_commands_is_refused() {
+        let (_d, w) = ws();
+        let attacks = [
+            r"cat 'x & del ..\craft.json & rem '",
+            r"cat 'x & copy /y evil.json ..\craft.json & rem '",
+            r"grep 'x >..\craft.json ' feed.json",
+            "cat 'x %CRAFT% ' craft.json",
+            "cat 'x ^& del craft.json' feed.json",
+            "cat '!x!' craft.json",
+            "cat \"x\" craft.json",
+            "cat 'x | del craft.json' feed.json",
+            "cat 'x < craft.json' feed.json",
+        ];
+        let reads = ["head -c 100 craft.json", "cat feed.json", "tail -n 5 feed.json", "wc -c craft.json feed.json", "cd app; cat ../craft.json"];
+        for shell in [CommandShell::Cmd, CommandShell::Unknown] {
+            let tool = shell.approval_name();
+            for cmd in attacks.iter().chain(&reads) {
+                assert!(!reads_only_in(shell, false, cmd), "{tool}: {cmd}");
+                assert!(!reads_only_in(shell, true, cmd), "{tool}: {cmd}");
+                assert_eq!(kind_of(Some(&w), tool, &json!({"command": cmd})), ActionKind::System, "{tool}: {cmd}");
+                assert!(matches!(outcome(Some(&w), true, tool, &json!({"command": cmd})), Outcome::Refuse(_) | Outcome::RefuseKind { .. }), "{tool}: {cmd}");
+            }
+            // Its build commands are still judged as before.
+            assert_eq!(outcome(Some(&w), true, tool, &json!({"command": "npm run build"})), Outcome::Allow, "{tool}");
+        }
+        // A POSIX shell on a Windows computer: none of cmd's characters in a read.
+        for cmd in &attacks {
+            assert!(!reads_only_in(CommandShell::Posix, true, cmd), "windows: {cmd}");
+        }
+        for cmd in &reads {
+            assert!(reads_only_in(CommandShell::Posix, true, cmd), "windows: {cmd}");
+            assert!(reads_only_in(CommandShell::Posix, false, cmd), "{cmd}");
+            assert_eq!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})), [ActionKind::Commands], "{cmd}");
+        }
+        // Where cmd can't run them, Bash reads its own quotes: these only read.
+        for cmd in attacks.iter().take(3) {
+            assert!(reads_only_in(CommandShell::Posix, false, cmd), "{cmd}");
+        }
+        // `&&` and `|` are cmd's too: refused on Windows, read on other systems.
+        for cmd in ["cd app && cat ../craft.json", "cat craft.json | jq ."] {
+            assert!(!reads_only_in(CommandShell::Posix, true, cmd), "windows: {cmd}");
+            assert!(reads_only_in(CommandShell::Posix, false, cmd), "{cmd}");
+        }
+        assert!(!reads_only_in(CommandShell::Posix, true, "grep -n \"routes\" craft.json"));
+        assert!(reads_only_in(CommandShell::Posix, false, "grep -n \"routes\" craft.json"));
+        // The approval names are the shells', and nothing else is one.
+        for shell in [CommandShell::Posix, CommandShell::Cmd, CommandShell::Unknown] {
+            assert_eq!(CommandShell::of_tool(shell.approval_name()), Some(shell));
+        }
+        assert_eq!(CommandShell::of_tool("PowerShell"), None);
+        assert_eq!(CommandShell::of_tool("bash"), None);
+        assert_eq!(CommandShell::for_build_commands(), if cfg!(windows) { CommandShell::Cmd } else { CommandShell::Posix });
+    }
+
+    #[test]
     fn a_command_of_several_kinds_needs_each_allowed() {
         let (_d, mut w) = ws();
         let mixed = json!({"command": "git push && env -u CRAFT_ANYTHING_AGENT craft-anything-cli project-approvals-set --kind system --mode allow"});
@@ -1562,6 +2514,7 @@ mod tests {
         }
     }
 
+    /// Auto mode runs ordinary commands and writes, but never the fixed dangerous kinds.
     #[test]
     fn auto_mode_keeps_going_but_never_does_the_dangerous_things() {
         let (_d, w) = ws();
@@ -1587,6 +2540,12 @@ mod tests {
             "reg add HKCU\\x",
             "shutdown /s",
             "npm publish",
+            "r\\m -rf ../../../etc/hosts",
+            "\"rm\" -rf ../../../etc/hosts",
+            "rm -rf .",
+            "env -C /tmp rm -rf ../victim",
+            "source setup.sh && rm -rf ../victim",
+            "trap 'cd /tmp' DEBUG && rm -rf ../victim",
         ] {
             let v = call("Bash", json!({"command": cmd}));
             assert_eq!(v["result"]["behavior"], "deny", "{cmd}");
@@ -1607,7 +2566,11 @@ mod tests {
         // Regression: the command was lower-cased before its paths were compared, so on a Mac
         // (`/Users/…`, `/var/folders/…/T/`) deleting the project's own build folder was refused.
         let (_d, mut w) = ws();
-        w.root = PathBuf::from(if cfg!(windows) { "D:/Projects/MyGame" } else { "/Users/Me/Projects/MyGame" });
+        // A real folder with capitals on every host, outside the temp allowance.
+        let build = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&build).unwrap();
+        let project = tempfile::Builder::new().prefix("MyGame-Capitals-").tempdir_in(&build).unwrap();
+        w.root = project.path().to_path_buf();
         let root = w.root.display().to_string();
         let rm = |cmd: String| never_unasked(Some(&w), "Bash", &json!({"command": cmd}));
         assert_eq!(rm(format!("rm -rf \"{root}/app/Build\"")), None);
@@ -1616,6 +2579,502 @@ mod tests {
         assert!(rm("rm -rf $HOME/stuff".into()).is_some());
         let elsewhere = if cfg!(windows) { "D:/Projects/Other" } else { "/Users/Me/Projects/Other" };
         assert!(rm(format!("rm -rf \"{elsewhere}\"")).is_some(), "a neighbouring folder is still outside");
+    }
+
+    /// A `cd` joined by `&&` moves where a later relative delete lands, so climbing out of `app/`
+    /// into the project's own folders is allowed while the project's root and paths beyond it stay
+    /// refused (#2485).
+    #[test]
+    fn auto_mode_resolves_a_delete_after_a_leading_cd() {
+        let (_d, mut w) = ws();
+        // A path outside the temp folder, as in the other auto-mode delete tests, so `..` can
+        // land somewhere the guard must refuse.
+        w.root = PathBuf::from(if cfg!(windows) { "D:/Projects/MyGame" } else { "/Users/Me/Projects/MyGame" });
+        let rm = |cmd: &str| never_unasked(Some(&w), "Bash", &json!({"command": cmd}));
+        for inside in ["rm -r app/../reports/run", "rm -r reports/100%", "cd ./app && rm -r ../reports/run"] {
+            assert_eq!(rm(inside), None, "{inside}");
+        }
+        // A shell profile can set CDPATH; a plain `cd app` is then refused, while `./app` isn't
+        // searched. Branch on what this process inherited rather than mutating the environment.
+        let cdpath = std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty());
+        for chained in [
+            "cd app && rm -r ../reports/run",
+            "cd app && rm -r reports/run",
+            "cd app && cd .. && rm -r reports/run",
+            "cd app && rm -r ../reports/run && echo done",
+            "cd app && rm -r ../reports/run 2>&1",
+            "cd app && rm -r ../reports/run && echo \"&&\"",
+        ] {
+            if cdpath {
+                assert!(rm(chained).is_some(), "{chained} (inherited CDPATH)");
+            } else {
+                assert_eq!(rm(chained), None, "{chained}");
+            }
+        }
+        let temp = std::env::temp_dir();
+        if cfg!(windows) && different_drive(Some(&w.root), &temp.to_string_lossy()) {
+            assert!(rm(&format!("cd \"{}\" && rm -r x", temp.display())).is_some(), "a cd to another drive is not followed");
+        } else {
+            assert_eq!(rm(&format!("cd \"{}\" && rm -r x", temp.display())), None, "the temp folder is allowed");
+        }
+        assert_eq!(rm(&format!("rm -rf \"{}/x\"", temp.display())), None, "an absolute temp child is allowed");
+        let root = w.root.display().to_string();
+        assert!(rm(&format!("rm -rf \"{root}\"")).is_some(), "the project folder itself");
+        assert_eq!(rm(&format!("rm -rf \"{root}/app/Build\"")), None, "a child is still the project's own");
+        for outside in [
+            "cd app && rm -r ../../outside",
+            "rm -r ../reports/run",
+            "cd .. && rm -r reports/run",
+            "cd app && rm -r ..",
+            "cd $APP && rm -r ../reports/run",
+            "cd app && rm -r ../$DIR/run",
+            "cd app && bash -c 'cd .. && rm -r ../outside'",
+            "export CDPATH=/tmp && cd ./app && rm -r ../reports/run",
+            "cd app; rm -r ../reports/run",
+            "cd app | rm -r ../reports/run",
+            "cd app || rm -r ../reports/run",
+            "cd app\nrm -r ../reports/run",
+            "cd app & rm -r ../reports/run",
+            "cd app && echo hi & rm -r ../reports/run",
+            "cd app && echo hi& rm -r ../reports/run",
+            "cd - && rm -r ../reports/run",
+            "cd - && rm -r reports/run",
+            "cd -P && rm -r reports/run",
+            "cd >out && rm -r reports/run",
+            "cd app extra && rm -r ../reports/run",
+            "cd app extra && rm -r reports/run",
+            "cd $APP && rm -r reports/run",
+            "cd && rm -r reports/run",
+            "rm -r app/../reports/run; echo done",
+            "cd app && rm -r ../reports/run | tee",
+            "rm -r $TARGET",
+            "cd app && rm -r reports/$FILE",
+            "rm -r %TEMP%/x",
+            "export CDPATH=/tmp && cd app && rm -r ../reports/run",
+            "CDPATH=/tmp && cd app && rm -r ../reports/run",
+            "export CDPATH=/tmp && cd .config && rm -r ../reports/run",
+            "(cd app) && rm -r ../reports/run",
+            "cd app && (rm -r ../reports/run)",
+            "cd app && (cd .. && rm -r reports/run)",
+            "echo \"&&\" cd app && rm -r ../reports/run",
+            "cd app \"&&\" && rm -r ../reports/run",
+            "cd app&&rm -r ../reports/run",
+            "cd app && pushd /tmp && rm -r ../reports/run",
+            "cd app && pushd /tmp && popd && rm -r ../reports/run",
+            "cd app && push-location /tmp && rm -r ../reports/run",
+            "cd app && set-location /tmp && rm -r ../reports/run",
+            "cd app && Set-Location /tmp && rm -r ../reports/run",
+            "cd app && sl /tmp && rm -r ../reports/run",
+            "cd app && chdir /tmp && rm -r ../reports/run",
+            "r\\m -r ../victim",
+            "\"rm\" -r ../victim",
+            "r\"\"m -r ../victim",
+            "\\rm -r ../victim",
+            "cd app && builtin cd && rm -r ../victim",
+            "cd app && command cd && rm -r ../victim",
+            "cd app && \\cd && rm -r ../victim",
+            "cd app && \"cd\" && rm -r ../victim",
+            "cd app && 'cd' && rm -r ../victim",
+            "cd app && eval cd .. && rm -r ../victim",
+            "cd app && FOO=1 cd .. && rm -r ../victim",
+            "builtin cd && rm -r ../victim",
+            "command cd && rm -r ../victim",
+            "\\cd && rm -r ../victim",
+        ] {
+            assert!(rm(outside).is_some(), "{outside}");
+        }
+    }
+
+    /// Build commands start in `app/`, so a bare `builtin cd` (or `command cd`, `eval cd`, an
+    /// escaped or assignment-prefixed `cd`) moves the shell before the delete without any leading
+    /// `cd` the guard can follow. It must not keep resolving from the folder it thought the shell
+    /// was in (#2485).
+    #[test]
+    fn auto_mode_refuses_a_cd_it_did_not_follow() {
+        let (_d, w) = ws();
+        for cmd in [
+            "builtin cd && rm -r ../victim",
+            "command cd && rm -r ../victim",
+            "\\cd && rm -r ../victim",
+            "eval cd .. && rm -r ../victim",
+            "FOO=1 cd .. && rm -r ../victim",
+            "cd.. && rmdir /s /q ..\\victim",
+            "cd\\ && rmdir /s /q ..\\victim",
+            "cd\\Windows && rmdir /s /q ..\\victim",
+            "chdir.. && rmdir /s /q ..\\victim",
+        ] {
+            assert!(command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
+        }
+        assert!(!command_deletes_outside("cd . && rm -r ../reports/run", &w, &w.app_dir()), "a leading cd is still followed");
+    }
+
+    /// A `cd` into a link inside the project follows the link where it really goes, so a later
+    /// relative delete can't land outside through it (#2485).
+    #[cfg(unix)]
+    #[test]
+    fn auto_mode_follows_a_cd_through_a_link_before_deleting() {
+        let (_d, w) = ws();
+        std::fs::create_dir_all(w.app_dir().join("sub")).unwrap();
+        std::os::unix::fs::symlink("/", w.app_dir().join("link")).unwrap();
+        std::os::unix::fs::symlink(w.app_dir().join("sub"), w.app_dir().join("inside")).unwrap();
+        let rm = |cmd: &str| never_unasked(Some(&w), "Bash", &json!({"command": cmd}));
+        for cmd in ["cd ./app/link && rm -r victim", "rm -r app/link/victim"] {
+            assert!(rm(cmd).is_some(), "{cmd}");
+        }
+        for cmd in ["cd ./link && rm -r victim", "rm -r link/victim"] {
+            assert!(command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
+        }
+        assert!(!command_deletes_outside("rm -r inside/victim", &w, &w.app_dir()), "a link to a folder inside is still inside");
+        assert!(!command_deletes_outside("cd ./inside && rm -r ../reports/run", &w, &w.app_dir()), "a cd through an inside link is followed");
+    }
+
+    /// A `cd` through a link keeps the shell's logical folder, so `cd ..` can't be resolved as
+    /// the link target's parent when the two differ (#2485).
+    #[cfg(unix)]
+    #[test]
+    fn auto_mode_does_not_climb_from_a_link_target() {
+        let (_d, w) = ws();
+        std::fs::create_dir_all(w.app_dir().join("deep/target")).unwrap();
+        std::fs::create_dir_all(w.app_dir().join("sub")).unwrap();
+        std::os::unix::fs::symlink(w.app_dir().join("deep/target"), w.app_dir().join("deep-link")).unwrap();
+        std::os::unix::fs::symlink(w.app_dir().join("sub"), w.app_dir().join("child-link")).unwrap();
+        let rm = |cmd: &str| command_deletes_outside(cmd, &w, &w.root);
+        assert!(rm("cd ./app/deep-link && cd .. && rm -rf outside"), "the link's logical parent is app/, not deep/");
+        assert!(rm("cd ./app/deep-link && cd .. && rm -rf ../../outside"), "a climb from the wrong folder");
+        assert!(!rm("cd ./app/child-link && cd .. && rm -rf reports/run"), "a link whose logical and real parents agree is followed");
+    }
+
+    /// The project folder itself is never deleted, also as `.`/`./` from it or through a link to
+    /// it; the app folder inside it can still be cleaned with `.` (#2485).
+    #[cfg(unix)]
+    #[test]
+    fn auto_mode_protects_the_project_root_from_a_dot_delete() {
+        let (_d, w) = ws();
+        std::fs::create_dir_all(w.app_dir()).unwrap();
+        std::os::unix::fs::symlink(&w.root, w.app_dir().join("rootlink")).unwrap();
+        for cmd in ["rm -rf .", "rm -rf ./", "rm -rf ./.", "rm -rf app/rootlink/"] {
+            assert!(command_deletes_outside(cmd, &w, &w.root), "{cmd}");
+        }
+        assert!(never_unasked(Some(&w), "Bash", &json!({"command": "rm -rf ."})).is_some(), "the project root");
+        for cmd in ["rm -rf .", "rm -rf ./", "rm -rf .git", "rm -rf reports"] {
+            assert!(!command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd} from app/");
+        }
+        assert!(command_deletes_outside("rm -rf rootlink/", &w, &w.app_dir()), "the root through a link");
+        assert!(command_deletes_outside("rm -rf rootlink", &w, &w.app_dir()), "a link to the root is refused even bare");
+    }
+
+    /// Windows runs `rm.exe` or `del.cmd` as the bare command, so a delete spelled with an
+    /// executable suffix is the same delete: outside the project it is refused, inside it is not.
+    #[test]
+    fn a_delete_with_a_windows_executable_suffix_is_still_a_delete() {
+        let (_d, w) = ws();
+        for cmd in [
+            "rm.exe -rf C:/Users/me/Documents",
+            "RM.EXE -rf C:/Users/me/Documents",
+            "\"rm.exe\" -rf C:/Users/me/Documents",
+            "rmdir.exe C:/Users/me/Documents",
+            "unlink.exe C:/Users/me/Documents",
+            "del.cmd C:/Users/me/Documents",
+            "cd app && rm.com -rf C:/Users/me/Documents",
+        ] {
+            assert!(command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
+            assert!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})).contains(&ActionKind::DeleteOutside), "{cmd}");
+        }
+        for cmd in ["rm.exe -rf reports", "del.exe reports"] {
+            assert!(!command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd} stays inside the project");
+        }
+    }
+
+    /// A delete that spells no delete command or no operand still goes where it goes: `find
+    /// -delete` removes what it matches under its start points, `shred -u` removes its file, and
+    /// `xargs rm` or `parallel rm` removes what a list names, which the text doesn't show. Outside
+    /// the project they are refused; inside it a `find -delete` and a `shred` are not.
+    #[test]
+    fn a_find_delete_a_shred_and_a_listed_delete_are_checked_like_rm() {
+        let (_d, w) = ws();
+        for cmd in [
+            "find C:/Users/me/Documents -delete",
+            "find C:/Users/me/Documents -name x -delete",
+            "cd app && find C:/Users/me/Documents -type f -delete",
+            "find .. -delete",
+            "shred -u C:/Users/me/Documents/a.txt",
+            "cat list.txt | xargs rm -rf",
+            "xargs -0 rm < list.txt",
+            "ls | parallel rm",
+            "ls | XARGS.EXE del",
+            "$X -rf C:/Users/me/Documents",
+            "\"$(which rm)\" -rf C:/Users/me/Documents",
+            "echo hi && $X -rf C:/Users/me/Documents",
+        ] {
+            assert!(command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
+            assert!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})).contains(&ActionKind::DeleteOutside), "{cmd}");
+        }
+        for cmd in [
+            "find reports -name x -delete",
+            "find reports -name '*.o' -delete",
+            "find . -name x",
+            "shred -u notes.txt",
+            "ls | xargs echo",
+            "$CC main.c",
+            "$CC -o out main.c",
+            "echo $HOME",
+        ] {
+            assert!(!command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd} stays inside the project");
+        }
+    }
+
+    /// A wrapper can move where a later delete runs, and a shell construct can move the shell
+    /// itself. A climbing path is only resolved when the shell's own folder is the delete's.
+    #[test]
+    fn auto_mode_refuses_a_moved_or_indirect_delete() {
+        let (_d, w) = ws();
+        std::fs::create_dir_all(w.app_dir().join("adir")).unwrap();
+        for cmd in [
+            "env -C /tmp rm -r ../victim",
+            "env --chdir=/ rm -rf ../home/me",
+            "env -C/ rm -rf ../home/me",
+            "sudo -D /tmp rm -r ../victim",
+            "find . -execdir rm -r ../victim \\;",
+            "source setup.sh && rm -r ../victim",
+            ". ./setup.sh && rm -r ../victim",
+            "trap 'cd /tmp' DEBUG && rm -r ../victim",
+            "builtin cd && rm -rf Documents",
+            "env -C /tmp rm -rf Documents",
+            ". ./go.sh && rm -rf Documents",
+            "source ./go.sh && rm -rf Documents",
+            "trap 'cd /tmp' DEBUG && rm -rf Documents",
+            "c^d \\ && del Documents",
+            "builtin cd && d^el Documents",
+            "builtin cd && r^m -rf Documents",
+            "find . -execdir rm -rf Documents",
+            "cd app \\&& rm -rf reports",
+            "rm -rf reports/v\\ictim",
+            "bash -c 'cd ~ && rm -rf Documents'",
+            "sh -c 'rm -rf Documents'",
+            "cmd /c del Documents",
+            "powershell -Command 'Remove-Item Documents'",
+            "shopt -s cdable_vars && FOO=/ && cd FOO && rm -rf ../victim",
+            "shopt -s autocd && /tmp && rm -rf ../victim",
+            "time cd /tmp && rm -rf Documents",
+            "! cd /tmp && rm -rf Documents",
+            "ForEach-Object -InputObject x { cd /tmp } && rm -rf Documents",
+            "function cd { Set-Location /tmp } && cd app && rm -r ../../outside",
+            "New-Alias cd /tmp && cd app && rm -r ../../outside",
+            "set-alias cd /tmp && cd app && rm -r ../../outside",
+            "Set-Item Alias:cd /tmp && cd app && rm -r ../../outside",
+            "New-Item Function:\\cd -Value x && cd app && rm -r ../../outside",
+            "adir && rm -rf ../victim",
+            "cd,\\Windows && del ..\\Users\\Me\\Documents\\file.docx",
+            "cd=\\Windows && del ..\\Users\\Me\\Documents\\file.docx",
+            "cd;\\Windows && del ..\\Users\\Me\\Documents\\file.docx",
+            "ln -s /tmp/opencode/outside in && cd ./in && rm -rf ../x",
+            "mv in in.bak && mv out in && cd ./in && rm -rf ../x",
+            "ln -s /tmp/opencode/outside in && cd ./in && rm -rf Documents",
+            "rm -rf dist/*",
+            "rm -rf dist; cd,\\Windows; rm -rf Documents",
+            "rm -rf dist; cd=\\Windows; rm -rf Documents",
+            "rm -rf dist; cd;\\Windows; rm -rf Documents",
+            "rm -rf dist;bash -c 'rm -rf Documents'",
+            "rm -rf dist;cd,\\Windows;rm -rf Documents",
+            "nice sh -c 'cd ~ && rm -rf Documents'",
+            "exec sh -c 'cd ~ && rm -rf Documents'",
+            r#"cd"\Windows" && del ..\Users\Me\Documents\file.docx"#,
+            r#"cd"\Windows" && del Documents"#,
+            r#"cd"Windows" && del Documents"#,
+            r#"chdir"\Windows" && del Documents"#,
+            r#"rm -rf dist;cd"Windows";rm -rf Documents"#,
+            "cd ./a && mv x y && rm -rf ../Documents",
+        ] {
+            assert!(command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
+        }
+        let moved = format!("cd ./a && mv {}/app/a link && rm -rf ../Documents", w.root.display());
+        assert!(command_deletes_outside(&moved, &w, &w.app_dir()), "{moved}");
+        for cmd in [
+            "rm -rf Documents",
+            "echo hi && rm -rf Documents",
+            "cd . && rm -rf Documents",
+            "env -C /tmp rm -rf /tmp/x",
+            "find . -name x && rm -rf Documents",
+            "npm run build && rm -rf Documents",
+            "bash -c 'echo hi'",
+            "rm -rf cd",
+            "rm -rf source",
+            "rm -rf time",
+            "rm -rf adir",
+            "echo shopt && rm -rf Documents",
+            "echo time && rm -rf Documents",
+            "echo cd && rm -rf Documents",
+            "nice rm -rf Documents",
+            "rm -f bash",
+            "rm -rf bash",
+            "rm -rf dist; npm run build",
+            "rm -rf dist | tee log",
+            "rm -rf dist &",
+            "(rm -rf dist)",
+            "rm -rf dist ^",
+            "rm -rf reports/old.tmp",
+            "cd ./app && rm -rf \"../My Documents\"",
+            "cd ./a && rm -rf ../Documents",
+            "rm -rf bash;",
+        ] {
+            assert!(!command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
+        }
+    }
+
+    /// A backslash before a shell operator, cmd separators after `cd`, another drive and a
+    /// trailing dot or space keep the strict reading instead of being parsed as Bash would.
+    #[test]
+    fn ambiguous_escapes_and_other_drives_are_refused() {
+        assert!(has_ambiguous_escape(r"echo a\& b"));
+        assert!(!has_ambiguous_escape(r#"echo "a\& b""#));
+        assert!(!has_ambiguous_escape("echo a && b 2>&1"));
+        assert!(different_drive(Some(Path::new(r"D:\proj")), r"C:\tmp"));
+        assert!(!different_drive(Some(Path::new(r"D:\proj")), r"d:/tmp"));
+        assert!(!different_drive(Some(Path::new("/proj")), "/tmp"));
+        assert!(cmd_glued_cd(r"cd,\Windows"));
+        assert!(cmd_glued_cd(r"cd=\Windows"));
+        assert!(cmd_glued_cd(r"cd;\Windows"));
+        assert!(cmd_glued_cd(r"c^d,\Windows"));
+        assert!(cmd_glued_cd(r#"cd"\Windows""#));
+        assert!(cmd_glued_cd(r#"cd"Windows""#));
+        assert!(cmd_glued_cd(r#"chdir"\Windows""#));
+        assert!(!cmd_glued_cd("cd app"));
+        assert!(unseen_directory_change(r#"cd"\Windows""#));
+        assert!(windows_normalizes("..."));
+        assert!(windows_normalizes(r"..\Users "));
+        assert!(!windows_normalizes(".."));
+    }
+
+    /// A relative delete without `..` keeps main's behaviour when no command moved the folder,
+    /// even with `;`, `|`, `(` or a lone `&`, and without a workspace.
+    #[test]
+    fn auto_mode_keeps_relative_deletes_without_a_move() {
+        for cmd in ["rm -rf dist", "rm -rf dist; npm run build", "rm -rf dist | tee log", "rm -rf dist &", "(rm -rf dist)"] {
+            assert!(!deletes_outside(cmd, None, None), "{cmd}");
+        }
+        assert!(deletes_outside("rm -rf ../dist", None, None));
+    }
+
+    #[test]
+    fn ambiguous_quote_escapes_are_refused() {
+        assert!(has_ambiguous_quote(r#"echo "x\""#));
+        assert!(has_ambiguous_quote(r#"echo "C:\Build\""#));
+        assert!(!has_ambiguous_quote(r#"echo "C:\Build""#));
+        assert!(!has_ambiguous_quote(r"echo C:\path"));
+    }
+
+    #[test]
+    fn variable_expansions_are_told_apart() {
+        assert!(has_expansion("$TARGET"));
+        assert!(has_expansion("`cmd`"));
+        assert!(has_expansion("%TEMP%/x"));
+        assert!(!has_expansion("100%"), "a lone percent is literal");
+        assert!(!has_expansion("app/../reports/run"), "a literal .. is not an expansion");
+    }
+
+    #[test]
+    fn background_ampersands_are_told_apart() {
+        assert!(has_background("cd app && echo hi& rm x"), "an attached & backgrounds the list");
+        assert!(has_background("cd app && echo hi & rm x"), "a spaced & backgrounds the list");
+        assert!(!has_background("cd app && rm x 2>&1"), "a redirection is not background");
+        assert!(!has_background("echo '&' && cd app"), "a quoted & is text");
+        assert!(!has_background("cd app && rm x && echo y"), "&& stays in the foreground");
+    }
+
+    /// Bash reads `\"` as an escaped quote; PowerShell and cmd read the backslash literally. The
+    /// guard refuses the ambiguity, including a quoted Windows path ending in a backslash; the
+    /// same path without the trailing backslash still works.
+    #[test]
+    fn auto_mode_refuses_an_ambiguous_quote_escape() {
+        let (_d, w) = ws();
+        let rm = |cmd: &str| never_unasked(Some(&w), "Bash", &json!({"command": cmd}));
+        for cmd in [r#"cd ./app && echo "x\" && rm -r ../reports/run"#, r#"cd ./app && rm -r "reports\""#] {
+            assert!(rm(cmd).is_some(), "{cmd}");
+        }
+        assert_eq!(rm(r#"cd ./app && rm -r "reports""#), None, "an ordinary quoted path still works");
+    }
+
+    /// The starting folder is a parameter on the private approval path, not an agent input field;
+    /// an extra `cwd` in the agent's JSON must not move the guard.
+    #[test]
+    fn an_agent_cannot_move_the_guard_with_a_cwd_field() {
+        let (_d, mut w) = ws();
+        // Outside the temp folder, so `../reports` is outside from the project root but inside
+        // from app/.
+        w.root = PathBuf::from(if cfg!(windows) { "D:/Projects/MyGame" } else { "/Users/Me/Projects/MyGame" });
+        let input = json!({"command": "rm -r ../reports/run", "cwd": w.app_dir().display().to_string()});
+        assert_eq!(kind_of(Some(&w), "Bash", &input), ActionKind::DeleteOutside);
+    }
+
+    /// On Unix a backslash escapes the next character, so a `cd` target containing one can't be
+    /// compared lexically with the directory the shell opens; it is refused.
+    #[cfg(unix)]
+    #[test]
+    fn auto_mode_refuses_an_escaped_unix_cd_target() {
+        let (_d, w) = ws();
+        let rm = |cmd: &str| never_unasked(Some(&w), "Bash", &json!({"command": cmd}));
+        assert!(rm(r"cd app\/sub && rm -r ../reports/run").is_some(), "an escaped slash is ambiguous");
+        assert_eq!(rm("cd ./app && rm -r ../reports/run"), None, "an ordinary ./ chain still works");
+    }
+
+    /// A link inside the project doesn't make a climbing path safe: the shell follows it before
+    /// applying `..`, so `app/link/../victim` is beside the link's target, not inside app/.
+    /// A link inside the project that points outside isn't a folder of the project: a delete
+    /// through it, including one resolved after a leading `cd`, is refused (#2485).
+    #[cfg(unix)]
+    #[test]
+    fn auto_mode_does_not_take_a_link_for_a_folder_inside_the_project() {
+        let (_d, w) = ws();
+        std::fs::create_dir_all(w.app_dir().join("sub/deeper")).unwrap();
+        std::os::unix::fs::symlink("/", w.app_dir().join("link")).unwrap();
+        std::os::unix::fs::symlink(w.app_dir().join("sub/deeper"), w.app_dir().join("inside")).unwrap();
+        for cmd in [
+            "rm -r app/link/../victim",
+            "rm -r app/../app/link",
+            "cd ./app && rm -r */../victim",
+            "cd ./app/inside/.. && rm -r reports/run",
+            "cd ./app && rm -r link/../victim",
+            "cd ./app/link && rm -r ../victim",
+        ] {
+            assert!(never_unasked(Some(&w), "Bash", &json!({"command": cmd})).is_some(), "{cmd}");
+        }
+    }
+
+    /// A project opened through a link still has its own folders: both sides of the check are
+    /// compared after links are followed.
+    #[cfg(unix)]
+    #[test]
+    fn auto_mode_keeps_a_project_root_reached_through_a_link() {
+        let (_d, mut w) = ws();
+        // Both sides are outside the temp folder, so neither the as-written link nor the real
+        // folder is allowed merely for being temp; the test discriminates both spellings.
+        let build = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&build).unwrap();
+        let base = tempfile::Builder::new().prefix("linked-base-").tempdir_in(&build).unwrap();
+        let real = tempfile::Builder::new().prefix("linked-root-").tempdir_in(&build).unwrap();
+        std::fs::create_dir_all(real.path().join("app")).unwrap();
+        let link = base.path().join("linked");
+        std::os::unix::fs::symlink(real.path(), &link).unwrap();
+        w.root = link;
+        let rm = |cmd: &str| never_unasked(Some(&w), "Bash", &json!({"command": cmd}));
+        assert_eq!(rm("cd ./app && rm -r ../reports/run"), None);
+        let canonical = real.path().display().to_string();
+        assert!(rm(&format!("rm -rf \"{canonical}\"")).is_some(), "the canonical project root");
+        let root = w.root.display().to_string();
+        assert_eq!(rm(&format!("rm -rf \"{root}/app/Build\"")), None, "an absolute path through the link is inside");
+    }
+
+    /// A recheck before execution sees a link created after approval and refuses the climb.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_created_after_approval_is_caught_when_rechecking() {
+        let (_d, w) = ws();
+        std::fs::create_dir_all(w.app_dir()).unwrap();
+        let link = w.root.join("link");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        assert!(command_deletes_outside("rm -r ../link/../reports", &w, &w.app_dir()), "the link now leads outside");
+        std::fs::remove_file(&link).unwrap();
+        assert!(!command_deletes_outside("rm -r ../link/../reports", &w, &w.app_dir()), "without the link it stays inside");
     }
 
     #[test]
@@ -1645,6 +3104,15 @@ mod tests {
         w.root = PathBuf::from(format!("{plain}/MyGame"));
         let beside = format!("rm -rf \"{plain}/MyGame Backup/report\"");
         assert!(never_unasked(Some(&w), "Bash", &json!({"command": beside})).is_some(), "{beside}");
+    }
+
+    #[test]
+    fn a_quoted_and_and_is_not_a_control_operator() {
+        let words = shell_words_spoken(r#"echo "&&" && cd app"#);
+        assert_eq!(
+            words.iter().map(|word| (word.text.as_str(), word.quoted)).collect::<Vec<_>>(),
+            [("echo", false), ("&&", true), ("&&", false), ("cd", false), ("app", false)]
+        );
     }
 
     #[test]

@@ -9,13 +9,57 @@ use crate::state::{FeedItem, MakeDraft, Modal, PlanStatus, PlanStep, Screen, Use
 use crate::theme::{self, Tokens};
 use crate::{CraftApp, Done, chat, icons, prompt_box, widgets};
 use craft_anything_ai::AgentEvent;
-use craft_anything_ai::rebuild::activity::{Action, ActivityNow, LineKind};
+use craft_anything_ai::rebuild::activity::{Action, ActivityNow};
 use craft_anything_ai::rebuild::feed::{self, apply};
 use craft_anything_ai::rebuild::{self, AppKind, KindRegistry, KindWords, Note, RebuildRun, RunEvent, RunOptions, Started, Step, Stopped, TargetKind};
 use craft_anything_engine::inbox::{Answer, Inbox, Request, RequestKind};
+use craft_anything_engine::outputs::CargoEnv;
+use craft_anything_engine::tools::project_tools::USAGE_RESET_TOOL;
 use craft_anything_engine::workspace::{CheckResult, Status, TargetRef, Workspace, suggest_name};
 use egui::{Color32, RichText, Ui, Vec2};
 use std::path::{Path, PathBuf};
+
+#[derive(Default)]
+pub(crate) struct ConversationJobs {
+    reading: Option<ConversationRead>,
+    answers: std::collections::BTreeMap<(PathBuf, String), u64>,
+    /// A queued request is not in the run's feed until a new run adopts it. Keep its display
+    /// across reads and a failed queued start, whose saved request remains available to retry.
+    queued: std::collections::BTreeMap<PathBuf, QueuedUser>,
+    language: Option<String>,
+    /// A finished run's saved feed already includes these, but usage and completion still
+    /// belong to the next poll. Synthetic queued-start failures never enter this list.
+    bookkeeping: Vec<(PathBuf, RunEvent)>,
+}
+
+struct QueuedUser {
+    before: Option<std::time::Instant>,
+    user: UserItem,
+}
+
+struct ConversationRead {
+    job: Option<u64>,
+    root: PathBuf,
+    /// Distinguish a newly started run from a finished one retained by RunSet.
+    run: Option<std::time::Instant>,
+    from_run: bool,
+    /// Existing projected history stays visible during a refresh. Only later local additions
+    /// belong after the replacement snapshot.
+    retained_items: usize,
+    retried: bool,
+    /// Events after the live snapshot belong after it, even if its receipt read is slow.
+    events: Vec<RunEvent>,
+}
+
+fn delivery_notice(notice: feed::DeliveryNotice<'_>) -> String {
+    match notice {
+        feed::DeliveryNotice::Unconfirmed { question, reply } => {
+            trf("Your reply to ‘{question}’ is saved, but its delivery isn't confirmed: {reply}", &[("question", question), ("reply", reply)])
+        }
+        feed::DeliveryNotice::Retry => tr("Retry these words while the question is still waiting. If it has ended, keep them for your next message."),
+        feed::DeliveryNotice::ReadFailed { reason } => trf("Delivery status couldn't be confirmed: {reason}", &[("reason", reason)]),
+    }
+}
 
 // ---- controller -------------------------------------------------------------------------------
 
@@ -67,6 +111,12 @@ impl CraftApp {
         if self.signing_in.is_some() {
             return self.toast(tr("Finish signing in to the site first."), true);
         }
+        // Who builds and who extracts are read when the build starts: a choice still being
+        // saved goes first, and the build starts once it is (not if it fails).
+        if self.roles_saving() {
+            self.start_after_roles = Some(draft);
+            return;
+        }
         let Some(backend) = self.builder_backend(draft.ai.as_deref()) else { return self.need_builder(true) };
         // Make's pictures are still being checked: start once they are in.
         if self.pending_make_checks > 0 {
@@ -115,13 +165,14 @@ impl CraftApp {
             rebuild::project::apply_new_project_fields(&mut ws, attached, engine.map(|b| b.stack()), budget, generate, draft.ai.as_deref())
                 .map_err(|e| e.for_people())?;
             let pictures = ws.add_references(&draft.pictures).err().map(|e| e.message);
-            Ok(Done::Created { ws: Box::new(ws), request, backend, ai: draft.ai, pictures, attached })
+            let feed = if attached { feed::for_display_with(&ws, delivery_notice) } else { Vec::new() };
+            Ok(Done::Created { ws: Box::new(ws), request, backend, pictures, attached, feed })
         }));
     }
 
     /// A project from [`Self::start_make`] was made: its build starts.
-    /// `ai`: the AI picked in Make, if one was (`None`: Automatic).
-    pub(crate) fn created(&mut self, mut ws: Workspace, request: String, backend: String, ai: Option<String>, pictures: Option<String>, attached: bool) {
+    pub(crate) fn created(&mut self, ws: Workspace, request: String, backend: String, pictures: Option<String>, attached: bool, saved_feed: Vec<FeedItem>) {
+        self.conversation_jobs.reading = None;
         if let Some(e) = pictures {
             self.toast(format!("{} {}", tr("Couldn't add the pictures:"), e), true);
         }
@@ -131,28 +182,26 @@ impl CraftApp {
         self.projects.insert(0, ws.clone());
         let root = ws.root.clone();
         let message = rebuild::project::attached_request(attached, &request);
-        // A project already building keeps its live conversation and its builder; the request stays
-        // in Make for the person to send later, because a second start can't run beside it.
+        // A project already building keeps its live conversation; the request stays in Make for
+        // the person to send later, because a second start can't run beside it.
         if self.runs.is_running(&root) || self.runs.position(&root).is_some() {
-            self.state.feed = match self.runs.get_mut(&root).filter(|r| r.is_running()) {
-                Some(run) => run.feed_now(),
-                None => feed::load(&ws),
-            };
+            self.read_conversation(&ws);
             self.start_run(ws, Some(backend), message, None, Vec::new());
             return;
         }
-        // A folder that already held a project builds with the AI picked for it now (in Make, else
-        // at the top), and only then the one it saved; a new one uses the one Make was started with.
+        // An attached project uses the builder it saved; a new one uses the one Make was started with.
         let backend = if attached {
-            let Some(now) = self.builder_now(&mut ws, ai.as_deref()) else { return self.need_builder(false) };
-            now
+            let Some(saved) = self.builder_backend(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
+            saved
         } else {
             backend
         };
         if attached {
             // The project already has a conversation: keep it, and append the request. The run
             // records the request in the feed when it starts; the app only reads the feed.
-            self.state.feed = feed::load(&ws);
+            self.state.feed = saved_feed;
+            self.workspace = Some(ws.clone());
+            self.read_conversation(&ws);
             self.state.feed.push(FeedItem::User(UserItem::Text(request.clone())));
         } else {
             self.state.feed = vec![FeedItem::User(UserItem::Text(request.clone()))];
@@ -186,6 +235,11 @@ impl CraftApp {
     /// Start a run, or queue it when as many as Settings allows are already building.
     fn launch(&mut self, ws: Workspace, opts: RunOptions) -> Result<Started, craft_anything_engine::evidence::ToolError> {
         self.runs.set_limit(self.settings.build.parallel);
+        // Cleared even when the start fails, so an error card never shows an earlier run's use,
+        // but not for a second start of a project already building, which is turned down.
+        if !self.runs.is_running(&ws.root) && self.runs.position(&ws.root).is_none() {
+            self.last_run.remove(&ws.root);
+        }
         self.runs.start(&self.hub, ws, opts)
     }
 
@@ -199,18 +253,41 @@ impl CraftApp {
     fn start_run_with(&mut self, ws: Workspace, opts: RunOptions) {
         self.preview = None;
         self.state.screen = Screen::Project;
-        match self.launch(ws.clone(), opts) {
-            Ok(Started::Running) => {}
-            Ok(Started::Queued { .. }) => self.toast(tr("Another build is working, so this one waits its turn."), false),
+        let started = self.launch(ws.clone(), opts);
+        let began = matches!(started, Ok(Started::Running | Started::Queued { .. }));
+        match started {
+            Ok(Started::Running) => {
+                self.conversation_jobs.queued.remove(&ws.root);
+            }
+            Ok(Started::Queued { .. }) => {
+                self.remember_queued_user(&ws.root);
+                self.toast(tr("Another build is working, so this one waits its turn."), false);
+            }
             Err(e) => self.state.feed.push(FeedItem::Error { message: e.message, remediation: e.remediation, log: None }),
         }
         self.workspace = Some(ws);
+        if self.conversation_jobs.reading.is_some()
+            && began
+            && let Some(ws) = self.workspace.clone()
+        {
+            // The accepted run or queue now owns the local message. Its next snapshot or
+            // queued overlay supplies that row, so retire the previous unsaved boundary.
+            self.conversation_jobs.reading = None;
+            self.read_conversation(&ws);
+        }
         self.refresh_projects();
     }
 
     /// Show a project: a building one's conversation comes from its run, any other's from what
     /// was saved. Other projects keep building meanwhile.
     pub fn open_workspace(&mut self, ws: Workspace) {
+        self.open_workspace_mode(ws, true);
+    }
+
+    /// Open a workspace, optionally remembering its folder in `settings.project_folders`.
+    /// Startup restoration passes `remember = false` so `last_project` never silently re-adds an
+    /// unlisted folder (#2340).
+    pub(crate) fn open_workspace_mode(&mut self, ws: Workspace, remember: bool) {
         let root = ws.root.clone();
         let same = self.workspace.as_ref().is_some_and(|w| w.root == ws.root);
         if !same {
@@ -225,17 +302,18 @@ impl CraftApp {
             // Events so far go to the project they belong to before the screen changes.
             self.poll_run();
             self.preview = None;
-            self.state.feed = match self.runs.get_mut(&ws.root).filter(|r| r.is_running()) {
-                Some(run) => run.feed_now(),
-                None => feed::load(&ws),
-            };
+            self.read_conversation(&ws);
             self.load_asked(&ws);
         }
         self.workspace = Some(ws.clone());
-        if !self.projects.iter().any(|p| p.root == ws.root) {
+        if remember {
+            if !self.projects.iter().any(|p| p.root == ws.root) {
+                self.projects.insert(0, ws);
+            }
+            self.remember_project(&root);
+        } else if self.settings.lists_project(&root) && !self.projects.iter().any(|p| p.root == ws.root) {
             self.projects.insert(0, ws);
         }
-        self.remember_project(&root);
         self.refresh_side_panel();
         self.state.screen = Screen::Project;
         // A Send pressed before its picture checks finished, on a project they left: send now.
@@ -263,8 +341,8 @@ impl CraftApp {
             return;
         }
         let Some(ws) = self.workspace.clone() else { return };
-        let mut ws = Workspace::open(&ws.root).unwrap_or(ws);
-        let Some(backend) = self.builder_now(&mut ws, None) else { return self.need_builder(false) };
+        let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
+        let ws = Workspace::open(&ws.root).unwrap_or(ws);
         let opts = RunOptions { continuing: true, ..self.run_options(Some(backend), None, None, Vec::new()) };
         self.start_run_with(ws, opts);
     }
@@ -272,7 +350,10 @@ impl CraftApp {
     pub fn pause(&mut self) {
         let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else { return };
         match self.runs.stop(&root) {
-            Stopped::Unqueued => apply(&mut self.state.feed, &RunEvent::Finished { ok: false, message: "Paused.".into(), paused: true }),
+            Stopped::Unqueued => {
+                self.conversation_jobs.queued.remove(&root);
+                apply(&mut self.state.feed, &RunEvent::Finished { ok: false, message: "Paused.".into(), paused: true });
+            }
             Stopped::Stopping => {
                 self.pausing.insert(root);
             }
@@ -280,76 +361,223 @@ impl CraftApp {
         }
     }
 
-    /// The AI `ws` builds with when it starts again: `first` (one picked for this start) while it
-    /// can build, else the one picked at the top (the person's latest choice, and what the picker
-    /// shows), else the one the project saved.
-    fn builder_wanted(&self, ws: &Workspace, first: Option<&str>) -> Option<String> {
-        let choices = self.builder_choices();
-        let usable = |b: &&str| choices.iter().any(|c| c.name == *b);
-        first.filter(usable).or_else(|| self.state.backend.as_deref().filter(usable)).map(str::to_string).or_else(|| ws.manifest.builder.clone())
-    }
-
-    /// The AI that builds `ws` now ([`Self::builder_wanted`]). A pick that differs from the project's
-    /// saved one is saved with the project, so the next run, the CLI and the feed agree with it.
-    fn builder_now(&mut self, ws: &mut Workspace, first: Option<&str>) -> Option<String> {
-        let wanted = self.builder_wanted(ws, first);
-        let name = self.builder_backend(wanted.as_deref())?;
-        if wanted.as_deref() == Some(name.as_str()) && ws.manifest.builder.as_deref() != Some(name.as_str()) {
-            // Save onto the project as it is on disk now: `ws` can be older than a run that has
-            // finished since, and its session, checks and status must not overwrite that run's.
-            if let Ok(now) = Workspace::open(&ws.root) {
-                ws.manifest = now.manifest;
-            }
-            match ws.set_person(|m| m.builder = Some(name.clone())) {
-                Ok(()) => {
-                    if let Some(open) = self.workspace.as_mut().filter(|o| o.root == ws.root) {
-                        open.manifest.builder = Some(name.clone());
-                    }
-                }
-                Err(e) => self.toast(e.message, true),
-            }
-        }
-        Some(name)
-    }
-
     /// Answer a question or approval card. `shown` is what the feed says was answered.
     pub fn answer_request(&mut self, id: &str, answer: Answer, shown: String) {
-        let r = match (self.open_run(), &self.workspace) {
-            (Some(run), _) => run.answer_as(id, &answer, &shown),
-            (None, Some(ws)) => {
-                // The question, taken before it's answered: whoever asked may remove it right after.
-                let inbox = Inbox::new(ws.inbox_dir());
-                let question = inbox.pending().into_iter().find(|r| r.id == id);
-                inbox.answer(id, &answer).and_then(|()| question.map_or(Ok(()), |q| feed::record_answer(ws, &q, &shown)))
-            }
-            _ => return,
-        };
-        if let Err(e) = r {
-            self.toast(e.message, true);
+        let Some(ws) = self.workspace.clone() else { return };
+        let key = (ws.root.clone(), id.to_string());
+        if self.conversation_jobs.answers.contains_key(&key) {
             return;
         }
-        feed::answered(&mut self.state.feed, id, &shown);
-        self.state.answers.remove(id);
-        if !self.state.feed.iter().any(|f| matches!(f, FeedItem::Ask { answer: None, .. }))
-            && let Some(ws) = &self.workspace
+        let sender = self.open_run().filter(|run| run.is_running()).map(RebuildRun::answer_sender);
+        let id = id.to_string();
+        let job = self.jobs.spawn(tr("Send the answer"), false, move |_| {
+            let result = match sender {
+                Some(sender) => sender.answer_as(&id, &answer, &shown),
+                None => Inbox::new(ws.inbox_dir()).answer_recorded(&ws, &id, &answer, &shown),
+            };
+            Ok(Done::ProjectAnswer { root: ws.root, id, shown, result })
+        });
+        self.conversation_jobs.answers.insert(key, job);
+    }
+
+    /// Receipt reads run on a worker. A live snapshot is attempted during polling so its
+    /// events still reach usage, attention and completion handling on the same frame.
+    pub(crate) fn read_conversation(&mut self, ws: &Workspace) {
+        self.conversation_jobs.language = Some(crate::i18n::language());
+        self.remember_queued_user(&ws.root);
+        let run = self.runs.get_mut(&ws.root);
+        let from_run = run.as_ref().is_some_and(|run| run.is_running());
+        let started = run.as_ref().map(|run| run.started());
+        if let Some(run) = run
+            && !from_run
         {
-            self.asking.remove(&ws.root);
+            self.conversation_jobs.bookkeeping.extend(run.poll().into_iter().map(|event| (ws.root.clone(), event)));
         }
+        if !self.workspace.as_ref().is_some_and(|open| open.root == ws.root) {
+            self.state.feed.clear();
+            if let Some(queued) = self.conversation_jobs.queued.get(&ws.root) {
+                self.state.feed.push(FeedItem::User(queued.user.clone()));
+            }
+        }
+        // A replacement read (for example, after a language change) still owes the local
+        // rows added after the original snapshot began. A different run owns its own feed.
+        let previous = self.conversation_jobs.reading.take().filter(|read| read.root == ws.root && read.run == started);
+        let retained_items = previous.as_ref().map_or(self.state.feed.len(), |read| read.retained_items.min(self.state.feed.len()));
+        // Disk reads cannot include synthetic events from a failed queued start. A fresh
+        // live snapshot does include its writer's events and must not replay them again.
+        let events = previous.filter(|read| !read.from_run && !from_run).map_or_else(Vec::new, |read| read.events);
+        self.conversation_jobs.reading =
+            Some(ConversationRead { job: None, root: ws.root.clone(), run: started, from_run, retained_items, retried: false, events });
+        if !from_run {
+            self.read_conversation_from(ws.clone(), None);
+        }
+    }
+
+    fn remember_queued_user(&mut self, root: &Path) {
+        let before = self.runs.get(root).map(RebuildRun::started);
+        if let Some(user) = self.runs.queued_user(root) {
+            self.conversation_jobs.queued.insert(root.to_path_buf(), QueuedUser { before, user });
+        } else if self.conversation_jobs.queued.get(root).is_some_and(|queued| queued.before != before) {
+            self.conversation_jobs.queued.remove(root);
+        }
+    }
+
+    fn read_conversation_from(&mut self, ws: Workspace, live: Option<Vec<FeedItem>>) {
+        let from_run = live.is_some();
+        let job = self.jobs.spawn(tr("Read the conversation"), false, move |_| {
+            let items = match live {
+                Some(mut items) => {
+                    feed::project_deliveries_with(&ws.root, &mut items, delivery_notice);
+                    items
+                }
+                None => feed::for_display_with(&ws, delivery_notice),
+            };
+            Ok(Done::ProjectFeed { root: ws.root, items })
+        });
+        if let Some(read) = self.conversation_jobs.reading.as_mut() {
+            read.job = Some(job);
+            read.from_run = from_run;
+            // An awaited snapshot already contains events polled while its writer was busy.
+            if from_run {
+                read.events.clear();
+            }
+        }
+    }
+
+    pub(crate) fn conversation_read(&mut self, job: u64, root: PathBuf, mut items: Vec<FeedItem>) {
+        if !self.conversation_jobs.reading.as_ref().is_some_and(|read| read.job == Some(job) && read.root == root) {
+            return;
+        }
+        let Some(read) = self.conversation_jobs.reading.take() else { return };
+        if !self.workspace.as_ref().is_some_and(|ws| ws.root == root) {
+            return;
+        }
+        if let Some(queued) = self.conversation_jobs.queued.get(&root) {
+            items.push(FeedItem::User(queued.user.clone()));
+        }
+        for event in read.events {
+            apply(&mut items, &event);
+        }
+        // A failed start may have added an error while the worker read the existing feed.
+        // The history already on screen is replaced, not appended for a second time.
+        items.extend(self.state.feed.drain(read.retained_items.min(self.state.feed.len())..));
+        self.state.feed = items;
+        if !self.state.feed.iter().any(|item| matches!(item, FeedItem::Ask { answer: None, .. })) {
+            self.asking.remove(&root);
+        }
+    }
+
+    pub(crate) fn conversation_job_failed(&mut self, job: u64) {
+        self.conversation_jobs.answers.retain(|_, pending| *pending != job);
+        if self.conversation_jobs.reading.as_ref().is_some_and(|read| read.job == Some(job))
+            && let Some(mut read) = self.conversation_jobs.reading.take()
+            && let Some(ws) = self.workspace.clone().filter(|ws| ws.root == read.root)
+        {
+            if !read.retried {
+                // A failed thread start or receipt projection must not leave an opened
+                // project's history hidden. Retry on a worker once, retaining what is shown.
+                read.retried = true;
+                read.job = None;
+                let from_run = read.from_run;
+                self.conversation_jobs.reading = Some(read);
+                if !from_run {
+                    self.read_conversation_from(ws, None);
+                }
+                return;
+            }
+            for event in read.events {
+                apply(&mut self.state.feed, &event);
+            }
+        }
+    }
+
+    pub(crate) fn answer_written(
+        &mut self,
+        job: u64,
+        root: PathBuf,
+        id: String,
+        shown: String,
+        result: Result<String, craft_anything_engine::evidence::ToolError>,
+    ) {
+        let key = (root.clone(), id.clone());
+        if self.conversation_jobs.answers.get(&key) != Some(&job) {
+            return;
+        }
+        self.conversation_jobs.answers.remove(&key);
+        if let Err(error) = &result {
+            self.toast(error.for_people(), true);
+        }
+        let Some(ws) = self.workspace.clone().filter(|ws| ws.root == root) else { return };
+        if result.is_ok() && self.state.answers.get(&id).is_some_and(|text| text.trim() == shown) {
+            self.state.answers.remove(&id);
+        }
+        // A publication error can follow a successful save. Read its actual delivery state
+        // instead of marking the row answered merely because its text is already on disk.
+        self.read_conversation(&ws);
     }
 
     /// Every run's events: the open project's go to the screen (each run keeps its own
     /// project's feed). Queued runs start as others finish.
     pub fn poll_run(&mut self) {
+        let language = crate::i18n::language();
+        if self.conversation_jobs.language.as_ref().is_some_and(|previous| previous != &language)
+            && let Some(ws) = self.workspace.clone()
+        {
+            self.read_conversation(&ws);
+        }
+        self.conversation_jobs.language = Some(language);
         self.runs.set_limit(self.settings.build.parallel);
-        let events = self.runs.poll(&self.hub);
+        let mut events = std::mem::take(&mut self.conversation_jobs.bookkeeping);
+        let already_displayed = events.len();
+        events.extend(self.runs.poll(&self.hub));
+        crate::raw_view::record_runs(&mut self.raw, events.get(already_displayed..).unwrap_or_default());
+        self.conversation_jobs.queued.retain(|root, queued| self.runs.get(root).map(RebuildRun::started) == queued.before);
+        let open = self.workspace.as_ref().map(|w| w.root.clone());
+        let mut refreshed = None;
+        if let Some(ws) = self.workspace.clone()
+            && let Some(read) = self.conversation_jobs.reading.as_mut().filter(|read| read.root == ws.root)
+        {
+            let run = self.runs.get(&ws.root).map(RebuildRun::started);
+            // A queued run can start and finish before the next frame. Its identity, rather
+            // than its running flag, tells us to replace the older saved-feed read. A failed
+            // queued start retains the old identity, so its synthetic error is still shown.
+            if read.run != run {
+                read.run = run;
+                read.job = None;
+                read.from_run = run.is_some();
+                read.events.clear();
+                self.state.feed.clear();
+                read.retained_items = 0;
+            }
+            if read.job.is_none() {
+                if read.from_run {
+                    if let Some((items, pending)) = self.runs.get_mut(&ws.root).and_then(RebuildRun::try_snapshot) {
+                        events.extend(pending.into_iter().map(|event| (ws.root.clone(), event)));
+                        refreshed = Some(ws.root.clone());
+                        self.read_conversation_from(ws, Some(items));
+                    } else if let Some(ctx) = self.jobs.repaint_ctx() {
+                        // A writer may be waiting on a slow disk or another process. Keep
+                        // drawing and retry later without waiting on its in-memory mutex.
+                        ctx.request_repaint_after(std::time::Duration::from_millis(20));
+                    }
+                } else {
+                    self.read_conversation_from(ws, None);
+                }
+            }
+        }
         if events.is_empty() {
             return;
         }
-        let open = self.workspace.as_ref().map(|w| w.root.clone());
         let mut finished = Vec::new();
-        for (root, e) in &events {
+        for (index, (root, e)) in events.iter().enumerate() {
             if open.as_ref() == Some(root) {
-                apply(&mut self.state.feed, e);
+                if index >= already_displayed && refreshed.as_ref() != Some(root) {
+                    if let Some(read) = self.conversation_jobs.reading.as_mut().filter(|read| &read.root == root) {
+                        read.events.push(e.clone());
+                    } else {
+                        apply(&mut self.state.feed, e);
+                    }
+                }
                 if matches!(e, RunEvent::Agent(AgentEvent::ToolFinished { .. } | AgentEvent::TurnDone { .. })) {
                     self.view_dirty = true;
                 }
@@ -370,6 +598,7 @@ impl CraftApp {
                     clock.saved_again(root, true);
                     self.session_usage.tokens_incomplete |= *tokens_unknown;
                     self.session_usage.add_turn(*input_tokens, *output_tokens, *cost_usd, *cost_is_estimate);
+                    self.last_run.entry(root.clone()).or_default().add_turn(*input_tokens, *output_tokens, *tokens_unknown, *cost_usd, *cost_is_estimate);
                 }
                 // A run's first event is its first step: the clock starts there.
                 _ if !clock.working() => clock.saved_again(root, true),
@@ -391,6 +620,7 @@ impl CraftApp {
             let join = |part: fn(&Note) -> &str| left.iter().map(part).collect::<Vec<_>>().join("\n\n");
             let (message, shown) = (join(|n| &n.text), join(|n| &n.shown));
             let pictures: Vec<PathBuf> = left.iter().flat_map(|n| n.pictures.clone()).collect();
+            let carried_notes = left.iter().map(rebuild::notes::Carried::from).collect();
             if open.as_ref() == Some(&root) {
                 if let Some(ws) = self.workspace.as_mut() {
                     let _ = ws.reload();
@@ -398,15 +628,18 @@ impl CraftApp {
                 if !left.is_empty() {
                     if matches!(self.state.feed.last(), Some(FeedItem::Paused)) {
                         self.state.feed.pop();
+                        if let Some(read) = self.conversation_jobs.reading.as_mut().filter(|read| read.root == root) {
+                            read.retained_items = read.retained_items.min(self.state.feed.len());
+                        }
                     }
                     self.state.feed.push(FeedItem::User(UserItem::new(shown.clone(), pictures.clone())));
-                    self.resume(Some(message), Some(shown), pictures);
+                    self.resume_with_notes(Some(message), Some(shown), pictures, carried_notes);
                 }
             } else if !left.is_empty() {
                 // Another project's notes start its next run in the background.
-                let Ok(mut ws) = Workspace::open(&root) else { continue };
-                let Some(backend) = self.builder_now(&mut ws, None) else { continue };
-                let opts = self.run_options(Some(backend), Some(message), Some(shown), pictures);
+                let Ok(ws) = Workspace::open(&root) else { continue };
+                let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { continue };
+                let opts = RunOptions { carried_notes, ..self.run_options(Some(backend), Some(message), Some(shown), pictures) };
                 if let Err(e) = self.launch(ws, opts) {
                     self.toast(e.message, true);
                 }
@@ -452,17 +685,19 @@ impl CraftApp {
             PictureTarget::Make => self.pending_make_checks += 1,
             PictureTarget::Project(_) => {}
         }
+        // Only a message takes videos; pictures of the original are pictures only.
+        let videos = matches!(target, PictureTarget::Attach(_));
         self.jobs.spawn(tr("Add pictures"), false, move |_| {
-            let refused = oversized_picture_name(&files);
+            let refused = oversized_name(&files, videos);
             Ok(Done::PicturesChecked { files, refused, target })
         });
     }
 
-    /// Add pictures that already passed the worker check to the project prompt box.
+    /// Add pictures and videos that already passed the worker check to the project prompt box.
     fn attach_checked(&mut self, files: Vec<PathBuf>) {
         let list = &mut self.state.project_attachments;
         for f in files {
-            if craft_anything_engine::workspace::is_picture(&f) && !list.contains(&f) {
+            if craft_anything_engine::workspace::is_attachment(&f) && !list.contains(&f) {
                 list.push(f);
             }
         }
@@ -489,9 +724,13 @@ impl CraftApp {
         }
     }
 
-    /// Show the same refusal paste uses.
+    /// Show the same refusal paste uses, or a video's own limit.
     fn show_picture_refused(&mut self, name: &str) {
-        self.toast(trf("{name} can't be attached: a message takes pictures up to 20 MB.", &[("name", name)]), true);
+        if craft_anything_engine::workspace::is_video(Path::new(name)) {
+            self.toast(trf("{name} can't be attached: a message takes videos up to 100 MB.", &[("name", name)]), true);
+        } else {
+            self.toast(trf("{name} can't be attached: a message takes pictures up to 20 MB.", &[("name", name)]), true);
+        }
     }
 
     /// The worker checked the pictures: refuse them, attach them, keep them for Make, or copy
@@ -634,6 +873,11 @@ impl CraftApp {
         if let Some(t) = self.previews.get(path) {
             return if let Thumb::Ready(t) = t { Some(t.clone()) } else { None };
         }
+        // A video has no picture to show (nothing here decodes video): its chip shows its name.
+        if !craft_anything_engine::workspace::is_picture(path) {
+            self.previews.insert(path.to_path_buf(), Thumb::Missing);
+            return None;
+        }
         self.previews.insert(path.to_path_buf(), Thumb::Loading);
         let (p, ctx) = (path.to_path_buf(), ctx.clone());
         self.jobs.spawn(tr("Load a picture"), false, move |_| {
@@ -687,6 +931,8 @@ fn plan(feed: &[FeedItem]) -> Option<&[PlanStep]> {
 /// the plan to another height (#826), and the least they can be dragged to.
 const PLAN_HEIGHT: f32 = 240.0;
 const PLAN_MIN: f32 = 48.0;
+/// Where the height the plan's steps were shown at is kept between frames.
+const PLAN_SHOWN: &str = "plan-steps-shown";
 
 /// The divider between the feed and the plan. Dragging it (or Up and Down while it has focus)
 /// sets how tall the plan's steps are, kept across restarts; a double-click goes back to the usual
@@ -708,7 +954,11 @@ fn plan_divider(ui: &mut Ui, t: &Tokens, height: &mut Option<f32>, shown: f32) {
         *height = None;
     } else if by != 0.0 {
         let most = (ui.ctx().content_rect().height() * 0.6).max(PLAN_MIN);
-        *height = Some((height.unwrap_or(shown) + by).clamp(PLAN_MIN, most));
+        // Shrinking starts from the height shown, since a small window may cap a taller saved
+        // one (#2597); growing keeps that saved height for when the window grows.
+        let from = height.unwrap_or(shown);
+        let from = if by < 0.0 { from.min(shown) } else { from };
+        *height = Some((from + by).clamp(PLAN_MIN, most));
     }
 }
 
@@ -806,16 +1056,17 @@ pub struct Facts {
 }
 
 impl Facts {
-    pub fn read(ws: &Workspace, godot: Option<&Path>) -> Facts {
+    pub fn read(ws: &Workspace, godot: Option<&Path>, cargo: &CargoEnv) -> Facts {
         let dir = ws.app_dir();
         let a = ws.assets();
         Facts {
             root: ws.root.clone(),
             site: rebuild::site_dir(&dir).is_some(),
-            program: rebuild::launch(&dir, godot).is_some(),
+            program: craft_anything_engine::outputs::launch_in(&dir, godot, cargo).is_some(),
             references: ws.references().len(),
             // Summed from +0.0: an empty f64 `sum()` is -0.0, shown as "$-0.00".
-            assets: (a.len(), a.iter().fold(0.0, |s, x| s + x.cost_usd)),
+            // A failed generation that may have been charged has a cost but no file.
+            assets: (a.iter().filter(|x| !x.file.is_empty()).count(), a.iter().fold(0.0, |s, x| s + x.cost_usd)),
             open_questions: craft_anything_ai::rebuild::self_check::open_questions(ws).into_iter().map(|u| u.question).collect(),
         }
     }
@@ -845,9 +1096,10 @@ impl CraftApp {
             return;
         }
         let godot = self.game_engines.as_ref().and_then(|i| i.best(craft_anything_engines::game::Builder::Godot)).map(|i| i.program.clone());
+        let cargo = self.cargo_env.clone();
         r.wanted = false;
         r.at = Some(std::time::Instant::now());
-        r.job = Some(self.jobs.spawn("Read the project", false, move |_| Ok(Done::Facts(Facts::read(&ws, godot.as_deref())))));
+        r.job = Some(self.jobs.spawn("Read the project", false, move |_| Ok(Done::Facts(Facts::read(&ws, godot.as_deref(), &cargo)))));
     }
 
     pub(crate) fn facts_read(&mut self, job: u64, facts: Option<Facts>) {
@@ -876,6 +1128,31 @@ impl CraftApp {
         self.act("project_assets_budget", params, tr("Raise the asset budget"));
     }
 
+    /// Set a project's unreadable usage record aside so its builds are counted again, through the
+    /// project_usage_reset tool.
+    fn reset_usage(&mut self, root: &Path) {
+        self.act(USAGE_RESET_TOOL, serde_json::json!({"project": root}), tr("Count the usage again"));
+    }
+
+    /// After project_usage_reset: read the new record, or say why it wasn't set aside.
+    pub(crate) fn usage_reset(&mut self, result: Result<serde_json::Value, craft_anything_engine::evidence::ToolError>) {
+        match result {
+            Ok(v) => {
+                if let Some(root) = v["project"].as_str().map(PathBuf::from)
+                    && let Some(clock) = self.usage.get_mut(&root)
+                {
+                    // Only the record is read again: a running build's clock goes on from its start.
+                    clock.read(&root);
+                }
+                self.toast(tr("Set aside as usage.unreadable.json. Builds are counted again from now."), false);
+            }
+            Err(e) => {
+                let why = tr("Couldn't set the usage record aside.");
+                self.toast(format!("{why} {}", e.for_people()), true);
+            }
+        }
+    }
+
     /// After project_assets_budget or project_assets_allow: show the project's new settings.
     pub(crate) fn assets_changed(&mut self) {
         if let Some(ws) = self.workspace.as_mut() {
@@ -895,7 +1172,7 @@ fn asset_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     ui.add_space(theme::space::SM);
     crate::engine_ui::assets_toggle(app, ui, ws.manifest.generate_assets);
     let (n, spent) = app.facts.assets;
-    if !ws.manifest.generate_assets && n == 0 {
+    if !ws.manifest.generate_assets && n == 0 && spent <= 0.0 {
         return;
     }
     ui.add_space(theme::space::SM);
@@ -923,6 +1200,8 @@ fn current_step(app: &CraftApp, ws: &Workspace) -> Option<(Step, bool)> {
 /// The side panel's width, and the room the screen needs to keep it beside the feed.
 const SIDE_W: f32 = 300.0;
 const SIDE_BESIDE: f32 = 860.0;
+/// The least the feed keeps when a tall composer needs the room: a few lines, still scrollable.
+const MIN_FEED_HEIGHT: f32 = 80.0;
 
 pub fn show(app: &mut CraftApp, ui: &mut Ui) {
     let Some(ws) = app.workspace.clone() else {
@@ -948,13 +1227,27 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         let max_w = width.min(720.0);
         let pad = ((width - max_w) / 2.0).max(0.0);
         // The feed gets what the prompt box leaves; the box grows with its text, so its height
-        // is measured each frame and used on the next.
+        // is measured each frame and used on the next. It keeps a few lines even when a tall
+        // composer needs the room, and the composer scrolls instead.
         let comp_id = ui.id().with("project-composer-h");
+        let text_id = comp_id.with("text-height");
         let comp_h = ui.data(|d| d.get_temp::<f32>(comp_id)).unwrap_or(110.0);
-        let rest = Vec2::new(width, (ui.available_height() - comp_h - chat::COMPOSER_GAP).max(40.0));
-        ui.allocate_ui_with_layout(rest, egui::Layout::top_down(egui::Align::Min), |ui| {
+        let text_h = ui.data(|d| d.get_temp::<f32>(text_id)).unwrap_or_default();
+        let available = ui.available_height().max(0.0);
+        let min_feed = MIN_FEED_HEIGHT.min(available * 0.5);
+        let room_for_feed_and_composer = available - chat::COMPOSER_GAP - ui.spacing().item_spacing.y;
+        // Pinned plans, picture tiles and controls share the same height as the draft. Use
+        // their measured height so a draft cannot grow into space they already occupy.
+        let text_limit = room_for_feed_and_composer - min_feed - (comp_h - text_h);
+        // A pinned plan's steps get what's left after everything else, so in a small window they
+        // scroll instead of pushing the prompt box's controls out of sight.
+        let plan_shown = ui.data(|d| d.get_temp::<f32>(egui::Id::new(PLAN_SHOWN))).unwrap_or(PLAN_HEIGHT);
+        let limits = Room { pane: available, text: text_limit, plan: (room_for_feed_and_composer - min_feed - (comp_h - plan_shown)).max(0.0) };
+        let feed_h = (room_for_feed_and_composer - comp_h).max(min_feed);
+        let rest = Vec2::new(width, feed_h);
+        let feed_area = ui.allocate_ui_with_layout(rest, egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_min_height(rest.y);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+            egui::ScrollArea::vertical().min_scrolled_height(0.0).max_height(rest.y).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(pad);
                     ui.vertical(|ui| {
@@ -969,14 +1262,28 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
                         feed(app, ui, &ws, &waiting);
                     });
                 });
-            });
+            })
         });
         ui.add_space(chat::COMPOSER_GAP);
-        let r = ui.horizontal(|ui| {
-            ui.add_space(pad);
-            ui.vertical(|ui| composer(app, ui, max_w, &t, waiting.last()));
+        let room = ui.available_height().max(0.0);
+        let r = egui::ScrollArea::vertical().id_salt("project-composer").min_scrolled_height(0.0).max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+                ui.vertical(|ui| composer(app, ui, max_w, &t, waiting.last(), &limits)).inner
+            })
+            .inner
         });
-        chat::remember_composer_height(ui, comp_id, comp_h, r.response.rect.height());
+        if (text_h - r.inner).abs() > 0.5 {
+            ui.ctx().request_discard("the project draft changed height");
+        }
+        chat::remember_composer_height(ui, comp_id, comp_h, r.content_size.y);
+        // The layout regressions check the composer's own viewport, not only the window.
+        ui.data_mut(|d| {
+            d.insert_temp(text_id, r.inner);
+            d.insert_temp(egui::Id::new("project-feed-height"), feed_area.inner.inner_rect.height());
+            d.insert_temp(egui::Id::new("project-composer-clip"), r.inner_rect);
+            d.insert_temp(egui::Id::new("project-composer-content"), r.content_size.y);
+        });
     });
 }
 
@@ -1012,7 +1319,9 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         outcome_button(app, ui, ws, theme::ControlSize::Medium, true);
     }
     ui.add_space(theme::space::LG);
-    steps(app, ui, ws);
+    if steps(app, ui, ws) {
+        app.reset_usage(&ws.root);
+    }
     ui.add_space(theme::space::LG);
     open_questions(app, ui);
     if craft_anything_engines::game::Builder::from_stack(&m.stack).is_some() {
@@ -1046,7 +1355,10 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         if widgets::action_row(ui, "folder-open", "Open folder", false).clicked() {
             open_folder(app, ws);
         }
-        if matches!(outcome(app), Some(Outcome::Program))
+        // Not mid-build, so a website's copy isn't taken half-made; only a build there is to pin
+        // (a preview still being served isn't one).
+        if !app.running()
+            && (app.facts.site || app.facts.program)
             && widgets::action_row(ui, "pin", "Pin this build", false).on_hover_text(tr("Keep this version in the sidebar to open any time.")).clicked()
         {
             app.ask_pin(&ws.root);
@@ -1056,6 +1368,15 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
             && widgets::action_row(ui, "microscope", "Open in the workbench", false).on_hover_text(tr("The full toolset, evidence and logs.")).clicked()
         {
             app.state.screen = Screen::Workbench;
+            // The workbench shows the target that's open, so open the project's own one first, unless
+            // it already is (#1107). A website keeps what's open: it isn't looked inside like this,
+            // and nor is anything in Clean room.
+            match &ws.manifest.target {
+                TargetRef::Local { path } if app.settings.deep_mode && app.view.active_target().is_none_or(|t| t.path != *path) => {
+                    app.open_path_with(path.clone(), false);
+                }
+                _ => app.ensure_rail_loaded(),
+            }
         }
         crate::manage::delete_row(app, ui, ws);
     });
@@ -1129,8 +1450,11 @@ fn open_questions(app: &CraftApp, ui: &mut Ui) {
     ui.add_space(theme::space::LG);
 }
 
-fn steps(app: &CraftApp, ui: &mut Ui, ws: &Workspace) {
+/// The project's progress and usage; true when the person asked to set an unreadable usage
+/// record aside.
+fn steps(app: &CraftApp, ui: &mut Ui, ws: &Workspace) -> bool {
     let t = Tokens::get(ui.ctx());
+    let mut reset_usage = false;
     let current = current_step(app, ws);
     let live = current.is_some_and(|(_, live)| live);
     let idx = current.and_then(|(c, _)| Step::ALL.iter().position(|s| *s == c));
@@ -1235,6 +1559,21 @@ fn steps(app: &CraftApp, ui: &mut Ui, ws: &Workspace) {
             if let Some(usage) = u.tokens() {
                 widgets::stat_row(ui, "Tokens", &usage).on_hover_text(tip());
             }
+            // Said where it can be fixed: until then no run adds to the record.
+            if u.unreadable {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tr("Builds aren't counted while this record can't be read."))
+                            .color(t.text_faint)
+                            .size(theme::CAPTION)
+                            .line_height(Some(theme::leading(theme::CAPTION))),
+                    )
+                    .wrap(),
+                );
+                reset_usage = widgets::link(ui, &tr("Set it aside and count again")).on_hover_text(tr(
+                    "Moves usage.json aside as usage.unreadable.json in the project folder and starts a new record. Builds from now on are counted; earlier ones aren't included.",
+                )).clicked();
+            }
             if u.working() {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
             }
@@ -1248,11 +1587,15 @@ fn steps(app: &CraftApp, ui: &mut Ui, ws: &Workspace) {
             ui.painter().rect_filled(filled, 2.0, t.accent);
         }
     });
+    reset_usage
 }
 
 fn feed(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, waiting: &[Note]) {
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
+    if app.conversation_jobs.reading.as_ref().is_some_and(|read| read.root == ws.root) {
+        widgets::working_since(ui, "Reading the conversation", None, None, None);
+    }
     let mut answers: Vec<(String, Answer, String)> = Vec::new();
     let mut retry = false;
     // Lent out while it's drawn (the cards need the app), not copied every frame; a part that
@@ -1358,10 +1701,10 @@ fn now_words(app: &CraftApp, now: &ActivityNow) -> Option<String> {
 /// whole log to open. Inside the feed's scroll area, so it can never push the prompt box away.
 /// `status_row`: the row above already says what it's on.
 fn run_details(app: &mut CraftApp, ui: &mut Ui, status_row: bool) {
-    const LINE: f32 = 18.0;
-    const MOST_SHOWN: f32 = 260.0;
     let t = Tokens::get(ui.ctx());
     let running = app.running();
+    let Some(ws) = app.workspace.as_ref() else { return };
+    let (root, name) = (ws.root.clone(), ws.manifest.name.clone());
     let Some(run) = app.open_run() else { return };
     let count = run.activity_len();
     if count == 0 {
@@ -1376,38 +1719,12 @@ fn run_details(app: &mut CraftApp, ui: &mut Ui, status_row: bool) {
     };
     let log = run.activity_log();
     let mut open_log = false;
+    let mut pop_out = false;
     egui::CollapsingHeader::new(RichText::new(title).color(t.text_dim).size(theme::CAPTION)).id_salt("run_details").icon(widgets::disclosure_icon).show(
         ui,
         |ui| {
-            widgets::card(&t).inner_margin(theme::pad::TIGHT).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                // The rows are exactly this tall, or the scroll area miscounts them.
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.spacing_mut().interact_size.y = LINE;
-                egui::ScrollArea::vertical().id_salt("run_details_lines").max_height(MOST_SHOWN).auto_shrink([false, true]).stick_to_bottom(true).show_rows(
-                    ui,
-                    LINE,
-                    count,
-                    |ui, range| {
-                        for line in run.activity_lines(range) {
-                            let (colour, words) = match line.kind {
-                                LineKind::Failed | LineKind::Problem => (t.warning, t.text),
-                                LineKind::Done => (t.success, t.text_dim),
-                                LineKind::Stage => (t.accent_ink, t.text),
-                                LineKind::Started | LineKind::Said => (t.text_dim, t.text),
-                                LineKind::Note | LineKind::Output => (t.text_faint, t.text_dim),
-                            };
-                            ui.horizontal(|ui| {
-                                ui.set_height(LINE);
-                                ui.label(RichText::new(crate::usage::duration_words(line.at)).font(theme::mono(theme::CAPTION)).color(t.text_faint));
-                                ui.label(RichText::new(line.kind.tag()).font(theme::mono(theme::CAPTION)).color(colour));
-                                ui.add(egui::Label::new(RichText::new(&line.text).font(theme::mono(theme::CAPTION)).color(words)).truncate())
-                                    .on_hover_text(&line.text);
-                            });
-                        }
-                    },
-                );
-            });
+            // Each project's box keeps its own height and wrapping.
+            pop_out = crate::activity_box::inline(ui, run, egui::Id::new(("run_details", &root)));
             ui.horizontal(|ui| {
                 ui.label(RichText::new(tr("A command's output shows here when it finishes.")).color(t.text_faint).size(theme::CAPTION));
                 open_log = widgets::open_log_button(ui, &log);
@@ -1420,6 +1737,56 @@ fn run_details(app: &mut CraftApp, ui: &mut Ui, status_row: bool) {
     if open_log {
         app.open_log(&log);
     }
+    if pop_out {
+        crate::activity_box::pop_out(app, root, name);
+    }
+}
+
+/// How tall each item of a conversation was last drawn, while what decides that (the project, the
+/// column's width, the scale, the font, the mode and the language) stays the same.
+#[derive(Default)]
+pub(crate) struct FeedHeights {
+    key: Option<(PathBuf, [u32; 3], bool, String)>,
+    /// With the item's [`size_mark`] then: entries move when a folded checklist is replaced.
+    heights: Vec<Option<(SizeMark, f32)>>,
+}
+
+type SizeMark = (std::mem::Discriminant<FeedItem>, usize, usize);
+
+/// What tells an item from another that may take its place or a later state of itself, for the
+/// kinds that can be skipped out of view. The rarer kinds ask or load something.
+// shortcut: lengths, not the words; another item of the same kind and length keeps the old height until it's in view.
+fn size_mark(item: &FeedItem) -> Option<SizeMark> {
+    let (a, b) = match item {
+        FeedItem::User(u) => (u.text().len(), 0),
+        FeedItem::Step { text, .. } | FeedItem::Agent { text, streaming: false } => (text.len(), 0),
+        FeedItem::Work { tools, notes } => (tools.len() + notes.len(), tools.iter().filter(|(_, d)| *d == Some(false)).count()),
+        FeedItem::Paused => (0, 0),
+        _ => return None,
+    };
+    Some((std::mem::discriminant(item), a, b))
+}
+
+/// Whether items out of view are needed this frame: a screen reader reads them, the keyboard may
+/// move into them or be in them, and a selection that loses an end is dropped.
+fn needs_whole_feed(ui: &Ui) -> bool {
+    let ctx = ui.ctx();
+    let moves = ui.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::Tab | egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight,
+                    pressed: true,
+                    ..
+                }
+            )
+        })
+    });
+    moves
+        || (ctx.memory(|m| m.focused().is_some()) && !ctx.text_edit_focused())
+        || ctx.plugin_opt::<egui::text_selection::LabelSelectionState>().is_some_and(|p| p.lock().has_selection())
+        || ctx.accesskit_node_builder(ui.unique_id(), |_| ()).is_some()
 }
 
 /// Each item of the feed, in order. Answers and "Try again" are collected, to act on afterwards.
@@ -1442,9 +1809,29 @@ fn draw_items(
             next_asked += 1;
         }
     };
+    let width = ui.available_width();
+    let sizes = [width, ui.ctx().pixels_per_point(), ui.text_style_height(&egui::TextStyle::Body)].map(f32::to_bits);
+    let key = (ws.root.clone(), sizes, advanced, crate::i18n::language());
+    let mut heights = std::mem::take(&mut app.feed_heights);
+    if heights.key.as_ref() != Some(&key) {
+        heights = FeedHeights { key: Some(key), heights: Vec::new() };
+    }
+    heights.heights.resize(items.len(), None);
+    let whole = needs_whole_feed(ui);
     for (i, item) in items.iter().enumerate() {
         questions_up_to(app, ui, i);
-        ui.push_id(i, |ui| match item {
+        // The last item may still be growing.
+        let mark = size_mark(item).filter(|_| i + 1 < items.len());
+        if let Some((_, h)) = heights.heights[i].filter(|(m, _)| !whole && mark == Some(*m)) {
+            let size = Vec2::new(width, h);
+            if !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size)) {
+                // One id, as drawing it takes, so the items after it keep theirs.
+                ui.allocate_space(size);
+                ui.add_space(chat::MESSAGE_GAP);
+                continue;
+            }
+        }
+        let drawn = ui.push_id(i, |ui| match item {
             FeedItem::User(text) => chat::user_bubble(ui, text.text(), false),
             FeedItem::Step { text, .. } => chat::activity_row(ui, RichText::new(text).color(t.text_dim).size(theme::SMALL)),
             FeedItem::Paused => chat::activity_row(ui, RichText::new(tr("Paused.")).color(t.text_dim).size(theme::SMALL)),
@@ -1461,7 +1848,7 @@ fn draw_items(
             FeedItem::Work { .. } => {}
             // Pinned above the prompt box instead (see `checklist`).
             FeedItem::Plan(_) | FeedItem::PlanDismissed => {}
-            FeedItem::Ask { request, answer } => {
+            FeedItem::Ask { request, answer, .. } => {
                 if let Some(a) = ask_card(app, ui, request, answer.as_deref()) {
                     answers.push(a);
                 }
@@ -1503,12 +1890,17 @@ fn draw_items(
                                     ui.ctx().copy_text(cmd.to_string());
                                 }
                             });
+                            if let Some(words) = app.last_run.get(&ws.root).and_then(crate::usage::RunTally::words) {
+                                ui.add(egui::Label::new(RichText::new(words).color(t.text_dim).size(theme::SMALL)).wrap());
+                            }
                         }
                     });
             }
         });
+        heights.heights[i] = size_mark(item).map(|m| (m, drawn.response.rect.height()));
         ui.add_space(chat::MESSAGE_GAP);
     }
+    app.feed_heights = heights;
     questions_up_to(app, ui, usize::MAX);
 }
 
@@ -1645,6 +2037,10 @@ fn ask_card(app: &mut CraftApp, ui: &mut Ui, r: &Request, answered: Option<&str>
             ui.label(RichText::new(trf("You answered: {a}", &[("a", a)])).color(t.text_faint));
             return;
         }
+        if app.workspace.as_ref().is_some_and(|ws| app.conversation_jobs.answers.contains_key(&(ws.root.clone(), r.id.clone()))) {
+            ui.label(tr("Sending your answer…"));
+            ui.disable();
+        }
         if approval {
             ui.label(
                 RichText::new(tr("This is outside what the builder may do on its own. Nothing happens until you say so."))
@@ -1676,12 +2072,8 @@ fn ask_card(app: &mut CraftApp, ui: &mut Ui, r: &Request, answered: Option<&str>
             ui.add_space(theme::space::XS);
             ui.horizontal(|ui| {
                 let text = app.state.answers.entry(r.id.clone()).or_default();
-                let resp = ui.add(
-                    egui::TextEdit::singleline(text)
-                        .hint_text(tr("Or type your answer…"))
-                        .desired_width(ui.available_width() - 120.0)
-                        .frame(widgets::text_field_frame(&t)),
-                );
+                let w = ui.available_width() - 120.0;
+                let resp = ui.add(widgets::field(ui, text, "Or type your answer…").desired_width(w));
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let ready = !text.trim().is_empty();
                 if (widgets::primary_icon(ui, Some("send"), "Send", ready).clicked() || enter) && ready {
@@ -1728,7 +2120,7 @@ fn claims_list(ui: &mut Ui, c: &CheckResult, t: &Tokens) {
         });
     };
     for claim in c.claims.iter().filter(|x| !x.passed) {
-        let text = if claim.detail.is_empty() { claim.title.clone() } else { format!("{} — {}", claim.title, claim.detail) };
+        let text = if claim.detail.is_empty() { claim.title.clone() } else { format!("{}: {}", claim.title, claim.detail) };
         row(ui, "triangle-alert", t.warning, text);
     }
     for u in &c.unknowns {
@@ -1818,7 +2210,10 @@ fn waiting_notes(app: &mut CraftApp, ui: &mut Ui, waiting: &[Note], t: &Tokens) 
                 }
                 // Said once, under the last note.
                 if i + 1 == waiting.len() {
-                    if widgets::link(ui, "Send now").on_hover_text(tr("Stops the current step and sends your notes straight away.")).clicked() {
+                    if widgets::link_sized(ui, "Send now", theme::SMALL)
+                        .on_hover_text(tr("Stops the current step and sends your notes straight away."))
+                        .clicked()
+                    {
                         app.pause();
                     }
                     let line = if waiting.len() == 1 {
@@ -1837,17 +2232,25 @@ fn waiting_notes(app: &mut CraftApp, ui: &mut Ui, waiting: &[Note], t: &Tokens) 
     }
 }
 
-fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waiting: Option<&Note>) {
+/// The heights the composer has to fit in: the pane's, and the most its draft and its pinned
+/// plan's steps may take.
+struct Room {
+    pane: f32,
+    text: f32,
+    plan: f32,
+}
+
+fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waiting: Option<&Note>, room: &Room) -> f32 {
     let running = app.running();
     if let Some(steps) = plan(&app.state.feed).filter(|p| running || p.iter().any(|s| s.status != PlanStatus::Done)) {
         let began = app.open_run().filter(|_| running).map(RebuildRun::started);
         let mut fold = false;
-        let shown_id = egui::Id::new("plan-steps-shown");
+        let shown_id = egui::Id::new(PLAN_SHOWN);
         let mut height = app.state.plan_height;
         ui.allocate_ui(Vec2::new(width, 0.0), |ui| {
             let shown = ui.data(|d| d.get_temp::<f32>(shown_id)).unwrap_or(PLAN_HEIGHT);
             plan_divider(ui, t, &mut height, shown);
-            fold = checklist(ui, steps, t, began, !running, height.unwrap_or(PLAN_HEIGHT), shown_id);
+            fold = checklist(ui, steps, t, began, !running, height.unwrap_or(PLAN_HEIGHT).min(room.plan), shown_id);
         });
         app.state.plan_height = height;
         if fold {
@@ -1864,6 +2267,20 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
                 trf("Waiting for other builds to finish: {n} in line.", &[("n", &n.to_string())])
             };
             ui.label(RichText::new(line).color(t.text_dim).size(theme::SMALL));
+        });
+        ui.add_space(theme::space::XS);
+    }
+    // Ghidra's analysis goes on after Pause, so nothing is lost: this is the way to stop it (#948).
+    if let Some(root) = app.workspace.as_ref().map(|w| w.root.clone()).filter(|r| craft_anything_engine::tools::deep::analysing_for(r)) {
+        ui.horizontal_wrapped(|ui| {
+            icons::show(ui, "activity", theme::icon::MD, t.accent_ink);
+            ui.label(RichText::new(tr("Ghidra is analysing the original. Pausing doesn't stop it, so nothing is lost.")).color(t.text_dim).size(theme::SMALL));
+            if widgets::link(ui, "Stop the analysis")
+                .on_hover_text(tr("Ghidra stays off for this project until your next request, which starts it again from the beginning. Until then, decompiling uses the built-in engine."))
+                .clicked()
+            {
+                app.act("engines_analysis_stop", serde_json::json!({"project": root}), tr("Stop the analysis"));
+            }
         });
         ui.add_space(theme::space::XS);
     }
@@ -1890,6 +2307,9 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
             let asked = app.workspace.as_ref().and_then(|w| app.asked.get(&w.root)).map_or(&[][..], Vec::as_slice);
             crate::just_ask::prompts(&app.state.feed, asked)
         };
+        // Looked up here so the check of shown strings (`cargo xtask i18n-coverage`) sees it;
+        // the paperclip button looks it up again, which leaves a translated tooltip as it is.
+        let attach_tip = tr("Attach pictures or videos (or drop them here; paste pictures)");
         let out = prompt_box::show(
             ui,
             &mut app.state.project_input,
@@ -1897,8 +2317,10 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
             prompt_box::PromptBox {
                 name: "Ask for a change",
                 hint,
-                rows: (1, 8),
-                attach: Some("Attach pictures (or drop or paste them here)"),
+                min_rows: 2,
+                viewport_height: prompt_box::ViewportHeight::Pane(room.pane),
+                text_height_limit: Some(room.text),
+                attach: Some(&attach_tip),
                 previews: &previews,
                 // The one way to pause (Continue picks up where it stopped).
                 stop_button: running.then_some("Pause"),
@@ -1945,7 +2367,9 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
             }
         }
         questions_switch(app, ui);
-    });
+        out.text_height
+    })
+    .inner
 }
 
 /// Send what's in the prompt box: a question (the switch, or /btw) is answered without building.
@@ -1987,8 +2411,8 @@ fn questions_switch(app: &mut CraftApp, ui: &mut Ui) {
     ui.add_space(theme::space::XS);
     let (sending, asking) = (["Change it", "Just ask"], ["Ask me", "Decide yourself"]);
     let title = widgets::label_galley(ui, &tr(QUESTIONS_TITLE), theme::SMALL, t.text_dim).size().x;
-    // The approvals menu's link, the space before it and one more item gap.
-    let approvals = widgets::label_galley(ui, &tr("Approvals"), theme::BODY, t.text).size().x + 8.0;
+    // The approvals menu's link, the space after it and one more item gap.
+    let approvals = widgets::label_galley(ui, &tr("Approvals"), theme::BODY, t.text).size().x + theme::space::SM;
     // Room for the gaps and for enough of the hint to read: squeezed to nothing it sat on the title.
     let gaps = ui.spacing().item_spacing.x * 4.0 + theme::space::XXL;
     let title = title + approvals;
@@ -1996,11 +2420,23 @@ fn questions_switch(app: &mut CraftApp, ui: &mut Ui) {
     let fits =
         widgets::segmented_width(ui, &sending, theme::ControlSize::Small) + widgets::segmented_width(ui, &asking, theme::ControlSize::Small) + title + gaps
             <= ui.available_width();
-    let hint = |ui: &mut Ui| {
-        ui.add(egui::Label::new(RichText::new(tr("or start with /btw to just ask")).color(t.text_faint).size(theme::SMALL)).truncate());
+    // Shown whole, never cut short ("or start with /b…" names no command): beside the switches
+    // when it fits, else on a line of its own under them.
+    let hint = RichText::new(tr("or start with /btw to just ask")).color(t.text_faint).size(theme::SMALL);
+    let hint_width = widgets::label_galley(ui, hint.text(), theme::SMALL, t.text_faint).size().x + ui.spacing().item_spacing.x;
+    let mut hint_shown = false;
+    let mut beside = |ui: &mut Ui| {
+        if hint_width <= ui.available_width() {
+            ui.label(hint.clone());
+            hint_shown = true;
+        }
     };
     let right = egui::Layout::right_to_left(egui::Align::Center);
     ui.horizontal(|ui| {
+        // The approvals menu starts the row, at the end away from Send: under Send, a click a
+        // little low opened it instead of sending (#2435).
+        crate::approvals::menu(app, ui, &root);
+        ui.add_space(theme::space::SM);
         // What sending does: ask for a change, or just ask about the build.
         if let Some(i) = widgets::segmented(ui, &sending, usize::from(app.state.just_ask), theme::ControlSize::Small) {
             app.state.just_ask = i == 1;
@@ -2008,15 +2444,18 @@ fn questions_switch(app: &mut CraftApp, ui: &mut Ui) {
         if fits {
             ui.with_layout(right, |ui| {
                 questions_controls(app, ui, now, &root, &t);
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), hint);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| beside(ui));
             });
         } else {
-            hint(ui);
+            beside(ui);
         }
     });
     if !fits {
         ui.add_space(theme::space::XS);
         ui.horizontal(|ui| ui.with_layout(right, |ui| questions_controls(app, ui, now, &root, &t)));
+    }
+    if !hint_shown {
+        ui.add(egui::Label::new(hint).wrap());
     }
 }
 
@@ -2024,9 +2463,6 @@ const QUESTIONS_TITLE: &str = "Builder's questions:";
 
 fn questions_controls(app: &mut CraftApp, ui: &mut Ui, now: craft_anything_engine::workspace::Questions, root: &Path, t: &Tokens) {
     use craft_anything_engine::workspace::Questions;
-    // Right to left: the approvals menu at the end of the row.
-    crate::approvals::menu(app, ui, root);
-    ui.add_space(theme::space::SM);
     {
         let sel = usize::from(now == Questions::Decide);
         if let Some(i) = widgets::segmented(ui, &["Ask me", "Decide yourself"], sel, theme::ControlSize::Small) {
@@ -2060,11 +2496,13 @@ pub enum PictureTarget {
     Project(PathBuf),
 }
 
-/// The first picture over 20 MB, by display name. Reads file sizes, so run it on a worker.
-fn oversized_picture_name(files: &[PathBuf]) -> Option<String> {
+/// The first picture over 20 MB (or, with `videos`, video over 100 MB), by display name. Reads
+/// file sizes, so run it on a worker.
+fn oversized_name(files: &[PathBuf], videos: bool) -> Option<String> {
+    use craft_anything_engine::workspace::{attachment_too_large, picture_too_large};
     files
         .iter()
-        .find(|f| craft_anything_engine::workspace::picture_too_large(f))
+        .find(|f| if videos { attachment_too_large(f) } else { picture_too_large(f) })
         .map(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.display().to_string()))
 }
 
@@ -2076,8 +2514,8 @@ pub struct Draft {
 }
 
 impl CraftApp {
-    /// Pictures for the next message on the open project (pictures only, once each). The size
-    /// check runs on a worker.
+    /// Pictures and videos for the next message on the open project (once each). The size check
+    /// runs on a worker.
     pub fn attach(&mut self, files: Vec<PathBuf>) {
         if !files.is_empty() {
             let root = self.workspace.as_ref().map(|w| w.root.clone());
@@ -2128,7 +2566,7 @@ impl CraftApp {
                 if files.is_empty() {
                     return Err(tr("There's no picture on the clipboard to paste."));
                 }
-                let refused = oversized_picture_name(&files);
+                let refused = oversized_name(&files, false);
                 Ok(Done::Pasted { project, files, refused })
             });
             // A message sent before the picture is in waits for it (`send_message`).
@@ -2230,8 +2668,8 @@ impl CraftApp {
                 return self.toast(format!("{} {}", tr("Couldn't attach the pictures:"), e), true);
             }
         };
-        let message = prompt_box::with_attachments(&text, &files, &ws.root);
-        let shown = [text.clone(), prompt_box::attached_line(files.len())].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+        let message = craft_anything_engine::workspace::with_attachments(&text, &files, &ws.root);
+        let shown = [text.clone(), prompt_box::attached_line(&files)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
         match self.open_run() {
             Some(run) if run.is_running() => {
                 // It joins the feed when the builder reads it; until then it can be taken back.
@@ -2260,10 +2698,15 @@ impl CraftApp {
     /// Start another run on the open project: with a message (already shown in the app's feed;
     /// `shown` puts it in the saved one, with `pictures`), or none to try again.
     fn resume(&mut self, message: Option<String>, shown: Option<String>, pictures: Vec<PathBuf>) {
+        self.resume_with_notes(message, shown, pictures, Vec::new());
+    }
+
+    fn resume_with_notes(&mut self, message: Option<String>, shown: Option<String>, pictures: Vec<PathBuf>, carried_notes: Vec<rebuild::notes::Carried>) {
         let Some(ws) = self.workspace.clone() else { return };
-        let mut ws = Workspace::open(&ws.root).unwrap_or(ws);
-        let Some(backend) = self.builder_now(&mut ws, None) else { return self.need_builder(false) };
-        self.start_run(ws, Some(backend), message, shown, pictures);
+        let ws = Workspace::open(&ws.root).unwrap_or(ws);
+        let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
+        let opts = RunOptions { carried_notes, ..self.run_options(Some(backend), message, shown, pictures) };
+        self.start_run_with(ws, opts);
     }
 }
 
@@ -2271,6 +2714,654 @@ impl CraftApp {
 mod tests {
     use super::*;
     use craft_anything_ai::AgentEvent;
+
+    fn settle_conversation(app: &mut CraftApp) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while (app.conversation_jobs.reading.is_some() || !app.conversation_jobs.answers.is_empty()) && std::time::Instant::now() < deadline {
+            app.take_finished_jobs();
+            app.poll_run();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.conversation_jobs.reading.is_none(), "the conversation read finished");
+        assert!(app.conversation_jobs.answers.is_empty(), "the answer write finished");
+    }
+
+    fn wait_for_job(app: &mut CraftApp, job: u64) -> crate::jobs::Finished<Done> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let mut answer = None;
+            for done in app.jobs.poll() {
+                if done.job == job {
+                    answer = Some(done);
+                } else {
+                    app.handle_done(done);
+                }
+            }
+            if let Some(done) = answer {
+                return done;
+            }
+            assert!(std::time::Instant::now() < deadline, "the selected worker finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn app_with_runs(runs: &rebuild::StandIns) -> CraftApp {
+        use craft_anything_ai::{AiConfig, BackendConfig, BackendEntry, BackendKind};
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let backend =
+            BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+        let mut cfg = AiConfig::default();
+        cfg.upsert(BackendEntry { config: backend.clone(), options: Default::default() });
+        app.hub.save_config(&cfg).unwrap();
+        app.backends = vec![backend];
+        app.settings.build.parallel = 1;
+        app.runs = rebuild::RunSet::new(1).with_starter(runs.starter());
+        app
+    }
+
+    #[test]
+    fn calling_a_build_done_during_loading_displays_the_saved_completion_once() {
+        use craft_anything_engine::{CallOptions, Caller};
+        for snapshot_after_save in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let mut ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+            ws.set_status(Status::Stopped, "Paused.").unwrap();
+            let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+            let params = serde_json::json!({"project": ws.root});
+            let finish =
+                |app: &CraftApp| app.engine.call("project_build_finish", params.clone(), CallOptions::new(Caller::Cli)).unwrap().to_json()["result"].clone();
+            let result = snapshot_after_save.then(|| finish(&app));
+            app.open_workspace(ws.clone());
+            let job = app.conversation_jobs.reading.as_ref().unwrap().job.unwrap();
+            let old_read = wait_for_job(&mut app, job);
+            let result = result.unwrap_or_else(|| finish(&app));
+            app.acted(0, "project_build_finish", &params, Ok(result));
+            app.handle_done(old_read);
+            settle_conversation(&mut app);
+            let completions = app
+                .state
+                .feed
+                .iter()
+                .filter(|item| {
+                    matches!(item, FeedItem::Step { step: Step::Done, text }
+                if text == craft_anything_engine::tools::project_tools::CALLED_DONE)
+                })
+                .count();
+            assert_eq!(completions, 1, "the same saved completion is neither lost nor appended twice");
+            assert_eq!(app.workspace.as_ref().unwrap().manifest.status, Status::Ready);
+        }
+    }
+
+    #[test]
+    fn a_failed_conversation_worker_retries_once_and_retains_known_history() {
+        for fail_again in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(d.path(), "Notes", "Keep this history", TargetRef::None).unwrap();
+            let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+            app.open_workspace(ws.clone());
+            if fail_again {
+                settle_conversation(&mut app);
+                app.read_conversation(&ws);
+            }
+            let first = app.conversation_jobs.reading.as_ref().unwrap().job.unwrap();
+            let stale = wait_for_job(&mut app, first);
+            app.handle_done(crate::jobs::Finished { job: first, result: Err("Conversation worker failed.".into()) });
+            let retry = app.conversation_jobs.reading.as_ref().unwrap().job.unwrap();
+            assert_ne!(retry, first, "the failed read gets one new worker");
+            app.handle_done(stale);
+            if fail_again {
+                let stale = wait_for_job(&mut app, retry);
+                app.handle_done(crate::jobs::Finished { job: retry, result: Err("Conversation worker failed again.".into()) });
+                app.handle_done(stale);
+                assert!(app.conversation_jobs.reading.is_none(), "a repeated failure cannot start an endless retry loop");
+            } else {
+                settle_conversation(&mut app);
+            }
+            assert_eq!(app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(user) if user.text() == "Keep this history")).count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_replacement_read_keeps_unsaved_rows_until_the_run_adopts_them() {
+        for queued in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+            let runs = rebuild::StandIns::new();
+            let mut app = app_with_runs(&runs);
+            let mut starter = runs.starter();
+            let mut first = true;
+            app.runs = rebuild::RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+                if ws.manifest.name == "Alpha" && first {
+                    first = false;
+                    return Err(craft_anything_engine::evidence::ToolError::invalid("First start refused."));
+                }
+                starter(hub, ws, opts)
+            }));
+            app.created(ws.clone(), "Add search".into(), "Agent".into(), None, true, feed::for_display(&ws));
+            let old_job = app.conversation_jobs.reading.as_ref().unwrap().job.unwrap();
+            let old_read = wait_for_job(&mut app, old_job);
+            // Exercise the locale-refresh route without changing the process-wide catalog
+            // while other tests are using it. The original worker completion stays withheld.
+            app.conversation_jobs.language = Some("previous test language".into());
+            app.poll_run();
+            assert_ne!(app.conversation_jobs.reading.as_ref().unwrap().job, Some(old_job));
+            app.handle_done(old_read);
+            settle_conversation(&mut app);
+            let count = |app: &CraftApp, text: &str| app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(user) if user.text() == text)).count();
+            assert_eq!(count(&app, "Make Alpha"), 1);
+            assert_eq!(count(&app, "Add search"), 1, "a replacement read preserves the unsaved follow-up");
+            assert_eq!(
+                app.state.feed.iter().filter(|item| matches!(item, FeedItem::Error { message, .. } if message == "First start refused.")).count(),
+                1,
+                "a replacement read preserves the local start error"
+            );
+
+            let other = queued.then(|| Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap());
+            if let Some(other) = &other {
+                app.runs.start(&app.hub, other.clone(), RunOptions::default()).unwrap();
+            }
+            app.read_conversation(&ws);
+            app.follow_up(Some("Add search".into()));
+            settle_conversation(&mut app);
+            assert_eq!(count(&app, "Add search"), 1, "an accepted run or queue replaces the unsaved copy");
+            if let Some(other) = other {
+                runs.finish(&other.root);
+                app.poll_run();
+                settle_conversation(&mut app);
+                assert_eq!(count(&app, "Add search"), 1, "the newly started run adopts the queued copy once");
+            }
+            app.runs.stop_all();
+        }
+    }
+
+    #[test]
+    fn pausing_a_queued_follow_up_does_not_restore_it_when_reopened() {
+        for previous_run in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let a = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+            let b = Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
+            let runs = rebuild::StandIns::new();
+            let mut app = app_with_runs(&runs);
+            if previous_run {
+                app.runs.start(&app.hub, a.clone(), RunOptions::default()).unwrap();
+                runs.finish(&a.root);
+                app.poll_run();
+            }
+            app.runs.start(&app.hub, b.clone(), RunOptions::default()).unwrap();
+            app.open_workspace(a.clone());
+            settle_conversation(&mut app);
+            app.follow_up(Some("Cancel this follow-up".into()));
+            assert_eq!(app.queue_position(), Some(1));
+            app.read_conversation(&a);
+            settle_conversation(&mut app);
+            assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::User(user) if user.text() == "Cancel this follow-up")));
+            app.pause();
+            assert_eq!(app.queue_position(), None);
+            app.open_workspace(b.clone());
+            settle_conversation(&mut app);
+            app.open_workspace(a);
+            settle_conversation(&mut app);
+            assert!(
+                !app.state.feed.iter().any(|item| matches!(item, FeedItem::User(user) if user.text() == "Cancel this follow-up")),
+                "an explicitly unqueued follow-up cannot reappear from the display cache"
+            );
+            assert_eq!(app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(user) if user.text() == "Make Alpha")).count(), 1);
+            app.runs.stop_all();
+        }
+    }
+
+    #[test]
+    fn an_answer_refresh_preserves_a_queued_message_until_a_run_adopts_it() {
+        for fail_start in [false, true] {
+            for pictures in [false, true] {
+                let d = tempfile::tempdir().unwrap();
+                let shown =
+                    ["Repeat these words".to_string(), prompt_box::attached_line(&if pictures { vec![PathBuf::from("reference.png")] } else { Vec::new() })]
+                        .into_iter()
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                let a = Workspace::create(d.path(), "Alpha", &shown, TargetRef::None).unwrap();
+                let b = Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
+                let runs = if fail_start { rebuild::StandIns::new().failing("Alpha") } else { rebuild::StandIns::new() };
+                let mut app = app_with_runs(&runs);
+                app.runs.start(&app.hub, b.clone(), RunOptions::default()).unwrap();
+                app.open_workspace(a.clone());
+                settle_conversation(&mut app);
+                let files = if pictures { vec![a.root.join("reference.png")] } else { Vec::new() };
+                if pictures {
+                    std::fs::write(&files[0], b"test picture").unwrap();
+                    app.deliver(a.root.clone(), "Repeat these words".into(), Vec::new(), Ok(files.clone()));
+                } else {
+                    app.follow_up(Some("Repeat these words".into()));
+                }
+                assert_eq!(app.queue_position(), Some(1));
+                app.open_workspace(b.clone());
+                settle_conversation(&mut app);
+                app.open_workspace(a.clone());
+                settle_conversation(&mut app);
+                let inbox = Inbox::new(a.inbox_dir());
+                let id = inbox.post(RequestKind::Question, "Which colour?", "", Vec::new(), true, None).unwrap();
+                app.answer_request(&id, Answer { text: Some("Blue".into()), ..Default::default() }, "Blue".into());
+                let answer_job = app.conversation_jobs.answers[&(a.root.clone(), id.clone())];
+                let answer = wait_for_job(&mut app, answer_job);
+                app.handle_done(answer);
+                let read = app.conversation_jobs.reading.as_ref().unwrap().job.unwrap();
+                let snapshot = wait_for_job(&mut app, read);
+                runs.finish(&b.root);
+                app.poll_run();
+                app.handle_done(snapshot);
+                settle_conversation(&mut app);
+                assert_eq!(
+                    app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(user) if user.text() == shown)).count(),
+                    2,
+                    "an equal historical message and the new request are both shown exactly once"
+                );
+                assert!(app.state.feed.contains(&FeedItem::User(UserItem::new(shown.clone(), files))));
+                if fail_start {
+                    assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("No coding agent"))));
+                }
+                app.read_conversation(&a);
+                settle_conversation(&mut app);
+                assert_eq!(
+                    app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(user) if user.text() == shown)).count(),
+                    2,
+                    "another refresh neither hides the failed queued request nor duplicates an adopted request"
+                );
+                app.runs.stop_all();
+            }
+        }
+    }
+
+    #[test]
+    fn attaching_refreshes_replies_saved_after_the_creation_snapshot() {
+        for start in ["running", "queued", "failed"] {
+            let d = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+            let inbox = Inbox::new(ws.inbox_dir());
+            let id = inbox.post(RequestKind::Question, "Which colour?", "", Vec::new(), true, None).unwrap();
+            let stale = feed::for_display(&ws);
+            inbox.answer_recorded(&ws, &id, &Answer { text: Some("Blue".into()), ..Default::default() }, "Blue").unwrap();
+            let runs = if start == "failed" { rebuild::StandIns::new().failing("Alpha") } else { rebuild::StandIns::new() };
+            let mut app = app_with_runs(&runs);
+            if start == "queued" {
+                let other = Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
+                app.runs.start(&app.hub, other, RunOptions::default()).unwrap();
+            }
+            app.created(ws.clone(), "Add search".into(), "Agent".into(), None, true, stale);
+            settle_conversation(&mut app);
+            assert!(
+                app.state.feed.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: Some(answer), .. }
+                if request.id == id && answer == "Blue")),
+                "the worker's older pending card must be refreshed"
+            );
+            assert!(!app.state.feed.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: None, .. } if request.id == id)));
+            assert_eq!(app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(user) if user.text() == "Add search")).count(), 1);
+            if start == "failed" {
+                assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("No coding agent"))));
+            }
+            app.runs.stop_all();
+        }
+    }
+
+    #[test]
+    fn a_delayed_answer_does_not_change_the_newly_opened_project_or_its_draft() {
+        let d = tempfile::tempdir().unwrap();
+        let a = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+        let b = Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
+        let inbox = Inbox::new(a.inbox_dir());
+        let id = inbox.post(RequestKind::Question, "Which colour?", "", Vec::new(), true, None).unwrap();
+        let held = craft_anything_platform::fs::open_lock_file(&inbox.dir().join(format!("{id}.request.lock")), true).unwrap();
+        held.lock().unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.workspace = Some(a.clone());
+        app.state.feed = feed::for_display(&a);
+        app.state.answers.insert(id.clone(), "Blue".into());
+        app.answer_request(&id, Answer { text: Some("Blue".into()), ..Default::default() }, "Blue".into());
+        assert_eq!(app.conversation_jobs.answers.len(), 1, "the UI returned while the real request lock is held");
+        assert!(!inbox.dir().join(format!("{id}.answer.json")).exists());
+        app.answer_request(&id, Answer { text: Some("Red".into()), ..Default::default() }, "Red".into());
+        assert_eq!(app.conversation_jobs.answers.len(), 1, "another click cannot start a competing answer");
+        app.open_workspace(b.clone());
+        app.state.answers.insert(id.clone(), "A newer draft".into());
+        held.unlock().unwrap();
+        settle_conversation(&mut app);
+        assert_eq!(app.workspace.as_ref().unwrap().root, b.root);
+        assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::User(text) if text.text() == "Make Beta")));
+        assert!(!app.state.feed.iter().any(|item| matches!(item, FeedItem::Ask { request, .. } if request.id == id)));
+        assert_eq!(app.state.answers.get(&id).map(String::as_str), Some("A newer draft"));
+        let sent: Answer = serde_json::from_slice(&std::fs::read(inbox.dir().join(format!("{id}.answer.json"))).unwrap()).unwrap();
+        assert_eq!(sent.text.as_deref(), Some("Blue"), "the original destination gets the original answer once");
+    }
+
+    #[test]
+    fn an_answer_save_failure_keeps_the_draft_and_can_be_retried() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let inbox = Inbox::new(ws.inbox_dir());
+        let id = inbox.post(RequestKind::Question, "Which colour?", "", Vec::new(), true, None).unwrap();
+        let path = ws.root.join(feed::FEED_FILE);
+        std::fs::create_dir(&path).unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.workspace = Some(ws.clone());
+        app.state.feed = feed::for_display(&ws);
+        app.state.answers.insert(id.clone(), "Blue".into());
+        let answer = Answer { text: Some("Blue".into()), ..Default::default() };
+        app.answer_request(&id, answer.clone(), "Blue".into());
+        settle_conversation(&mut app);
+        assert_eq!(app.state.answers.get(&id).map(String::as_str), Some("Blue"));
+        assert!(!inbox.dir().join(format!("{id}.answer.json")).exists(), "unsaved words cannot be delivered");
+        assert!(app.state.toasts.iter().any(|(_, error)| *error), "the failed save is reported");
+        assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: None, .. } if request.id == id)));
+        std::fs::remove_dir(&path).unwrap();
+        app.answer_request(&id, answer, "Blue".into());
+        settle_conversation(&mut app);
+        assert!(!app.state.answers.contains_key(&id));
+        assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: Some(text), .. } if request.id == id && text == "Blue")));
+    }
+
+    #[test]
+    fn live_events_during_a_conversation_read_follow_its_snapshot_once() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let runs = rebuild::StandIns::new();
+        app.runs = rebuild::RunSet::new(1).with_starter(runs.starter());
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        runs.send(&ws.root, RunEvent::Agent(AgentEvent::TextDelta { text: "Before".into() }));
+        app.open_workspace(ws.clone());
+        assert!(app.conversation_jobs.reading.is_some());
+        app.poll_run();
+        let job = app.conversation_jobs.reading.as_ref().unwrap().job.unwrap();
+        let snapshot = wait_for_job(&mut app, job);
+        runs.send(&ws.root, RunEvent::Agent(AgentEvent::TextDelta { text: " after".into() }));
+        app.poll_run();
+        assert!(!app.conversation_jobs.reading.as_ref().unwrap().events.is_empty(), "the later delta is buffered after the snapshot");
+        app.handle_done(snapshot);
+        settle_conversation(&mut app);
+        let messages: Vec<_> = app
+            .state
+            .feed
+            .iter()
+            .filter_map(|item| match item {
+                FeedItem::Agent { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(messages, ["Before after"], "events neither disappear nor replay twice across the worker boundary");
+        app.runs.stop_all();
+    }
+
+    #[test]
+    fn opening_a_live_conversation_does_not_wait_for_an_answer_save() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let runs = rebuild::StandIns::new();
+        app.runs = rebuild::RunSet::new(1).with_starter(runs.starter());
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        let inbox = Inbox::new(ws.inbox_dir());
+        let id = inbox.post(RequestKind::Question, "Which colour?", "", Vec::new(), true, None).unwrap();
+        runs.send(&ws.root, RunEvent::Ask(inbox.pending().pop().unwrap()));
+        app.workspace = Some(ws.clone());
+        app.poll_run();
+        std::thread::scope(|scope| {
+            let (locked, ready) = std::sync::mpsc::channel();
+            let (observed, release) = std::sync::mpsc::channel();
+            let lock_path = ws.root.join(feed::FEED_LOCK);
+            let holder = scope.spawn(move || {
+                let held = craft_anything_platform::fs::open_lock_file(&lock_path, true).unwrap();
+                held.lock().unwrap();
+                locked.send(()).unwrap();
+                // A blocking UI must not deadlock the test: release after the watchdog and
+                // report that the pending snapshot was never observed while the lock held.
+                let observed = release.recv_timeout(std::time::Duration::from_secs(10));
+                held.unlock().unwrap();
+                observed
+            });
+            ready.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            app.answer_request(&id, Answer { text: Some("Blue".into()), ..Default::default() }, "Blue".into());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if app.runs.get_mut(&ws.root).unwrap().try_snapshot().is_none() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "the answer worker reached its save");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            app.workspace = None;
+            app.open_workspace(ws.clone());
+            app.poll_run();
+            let pending = app.conversation_jobs.reading.as_ref().is_some_and(|read| read.job.is_none());
+            let unpublished = !inbox.dir().join(format!("{id}.answer.json")).exists();
+            let _ = observed.send((pending, unpublished));
+            let (pending, unpublished) = holder.join().unwrap().expect("the UI must report its pending snapshot before the lock is released");
+            assert!(pending, "a busy snapshot waits for another frame");
+            assert!(unpublished, "the answer remains unpublished while its feed save is locked");
+        });
+        settle_conversation(&mut app);
+        assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: Some(text), .. } if request.id == id && text == "Blue")));
+        app.runs.stop_all();
+    }
+
+    #[test]
+    fn an_answer_refresh_keeps_turn_usage_and_completion_bookkeeping_once() {
+        for finish in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+            let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+            let runs = rebuild::StandIns::new();
+            app.runs = rebuild::RunSet::new(1).with_starter(runs.starter());
+            app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+            let inbox = Inbox::new(ws.inbox_dir());
+            let id = inbox.post(RequestKind::Question, "Which colour?", "", Vec::new(), true, None).unwrap();
+            runs.send(&ws.root, RunEvent::Ask(inbox.pending().pop().unwrap()));
+            app.workspace = Some(ws.clone());
+            app.poll_run();
+            app.answer_request(&id, Answer { text: Some("Blue".into()), ..Default::default() }, "Blue".into());
+            let job = app.conversation_jobs.answers[&(ws.root.clone(), id)];
+            let finished = wait_for_job(&mut app, job);
+            runs.send(
+                &ws.root,
+                RunEvent::Agent(AgentEvent::TurnDone {
+                    backend: "stand-in".into(),
+                    input_tokens: 17,
+                    output_tokens: 9,
+                    tokens_unknown: false,
+                    cost_usd: Some(0.25),
+                    cost_is_estimate: false,
+                }),
+            );
+            if finish {
+                runs.finish(&ws.root);
+            }
+            // The job result precedes poll_run in the real frame. Its refresh must not eat
+            // the turn or Finished event while replacing the displayed conversation.
+            app.handle_done(finished);
+            app.poll_run();
+            settle_conversation(&mut app);
+            app.poll_run();
+            assert_eq!((app.session_usage.input_tokens, app.session_usage.output_tokens), (17, 9));
+            assert_eq!(app.last_run[&ws.root].words().as_deref(), Some("This run used 26 tokens, about $0.25."));
+            assert_eq!(app.usage[&ws.root].working(), !finish);
+            assert!(!app.asking.contains(&ws.root), "a delivered answer or completed run clears attention");
+            app.runs.stop_all();
+        }
+    }
+
+    #[test]
+    fn a_queued_start_failure_is_not_replaced_by_a_previous_runs_snapshot() {
+        use craft_anything_ai::{AiConfig, BackendConfig, BackendEntry, BackendKind};
+        for via_answer in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let a = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+            let b = Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
+            let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+            let backend =
+                BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+            let mut cfg = AiConfig::default();
+            cfg.upsert(BackendEntry { config: backend, options: Default::default() });
+            app.hub.save_config(&cfg).unwrap();
+            app.settings.build.parallel = 1;
+            let runs = rebuild::StandIns::new();
+            let mut starter = runs.starter();
+            let mut started_a = false;
+            app.runs = rebuild::RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+                if ws.manifest.name == "Alpha" {
+                    if started_a {
+                        return Err(craft_anything_engine::evidence::ToolError::invalid("Queued start refused."));
+                    }
+                    started_a = true;
+                }
+                starter(hub, ws, opts)
+            }));
+            app.runs.start(&app.hub, a.clone(), RunOptions::default()).unwrap();
+            runs.finish(&a.root);
+            app.poll_run();
+            let previous = app.runs.get(&a.root).unwrap().started();
+            app.runs.start(&app.hub, b.clone(), RunOptions::default()).unwrap();
+            assert!(matches!(app.runs.start(&app.hub, a.clone(), RunOptions::default()), Ok(Started::Queued { .. })));
+            app.open_workspace(a.clone());
+            assert!(app.conversation_jobs.reading.is_some());
+            let answer = if via_answer {
+                let inbox = Inbox::new(a.inbox_dir());
+                let id = inbox.post(RequestKind::Question, "Which colour?", "", Vec::new(), true, None).unwrap();
+                app.answer_request(&id, Answer { text: Some("Blue".into()), ..Default::default() }, "Blue".into());
+                let job = app.conversation_jobs.answers[&(a.root.clone(), id)];
+                Some(wait_for_job(&mut app, job))
+            } else {
+                None
+            };
+            runs.finish(&b.root);
+            if let Some(answer) = answer {
+                app.handle_done(answer);
+            }
+            app.poll_run();
+            assert_eq!(app.runs.get(&a.root).unwrap().started(), previous, "the failed start retains the previous run");
+            settle_conversation(&mut app);
+            assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("Queued start refused"))));
+        }
+    }
+
+    /// Every item used to be drawn on every frame, so a long conversation made each frame slow
+    /// (#2448). What needs the items out of view still gets them, and nothing moves.
+    #[test]
+    fn a_long_conversation_draws_what_is_in_view() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Game", "Make a game", TargetRef::None).unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Experienced, true));
+        app.workspace = Some(ws);
+        app.state.screen = Screen::Project;
+        app.state.feed.push(FeedItem::Plan(Vec::new()));
+        for i in 0..200 {
+            app.state.feed.push(FeedItem::Agent { text: format!("Answer {i} with some `code` in it."), streaming: false });
+            app.state.feed.push(FeedItem::Work { tools: vec![(format!("tool_{i}"), Some(true)); 3], notes: Vec::new() });
+        }
+        let ctx = egui::Context::default();
+        CraftApp::setup_context(&ctx);
+        // How many widgets the frame made, and the text it showed with where each piece is.
+        let mut frame = |events: Vec<egui::Event>, remove_first: bool| {
+            if remove_first {
+                app.state.feed.remove(0);
+            }
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 820.0)));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| app.show(ui));
+            out.textures_delta.clear();
+            let shown: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos.x.round(), t.pos.y.round())),
+                    _ => None,
+                })
+                .filter(|(text, ..)| text.contains("tool ") || text.starts_with("Answer"))
+                .collect();
+            (ctx.viewport(|v| v.prev_pass.widgets.layers().map(|(_, w)| w.len()).sum::<usize>()), shown)
+        };
+        for _ in 0..8 {
+            frame(Vec::new(), false);
+        }
+        let (in_view, shown) = frame(Vec::new(), false);
+        assert!(!shown.is_empty());
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        // Keyboard navigation can go to any item.
+        let (all, shown_whole) = frame(vec![key(egui::Key::Tab)], false);
+        assert!(in_view * 5 < all, "{in_view} of {all} widgets");
+        assert_eq!(shown, shown_whole, "what's in view stays where it is");
+        ctx.memory_mut(|m| m.stop_text_input());
+        assert!(frame(Vec::new(), false).0 * 5 < all);
+        // A folded checklist is replaced: what follows it moves up, and keeps its own heights.
+        frame(Vec::new(), true);
+        frame(Vec::new(), false);
+        let (_, shown) = frame(Vec::new(), false);
+        assert_eq!(shown, frame(vec![key(egui::Key::Tab)], false).1);
+        // A screen reader reads all of it.
+        ctx.enable_accesskit();
+        assert!(frame(Vec::new(), false).0 * 2 > all);
+    }
+
+    #[test]
+    fn automatically_forwarded_notes_keep_their_saved_identities() {
+        use craft_anything_ai::{AiConfig, BackendConfig, BackendEntry, BackendKind};
+        use craft_anything_platform::sync::Mutex;
+        use std::sync::Arc;
+        for opened in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+            let engine = Arc::new(craft_anything_engine::Engine::new(craft_anything_engine::testing::session()));
+            let mut app = crate::demo::app(engine);
+            let backend =
+                BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+            app.backends = vec![backend.clone()];
+            let mut cfg = AiConfig::default();
+            cfg.upsert(BackendEntry { config: backend, options: Default::default() });
+            app.hub.save_config(&cfg).unwrap();
+            let fake = rebuild::StandIns::new();
+            let mut start = fake.starter();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let requests = seen.clone();
+            app.runs = rebuild::RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+                requests.lock().unwrap().push((opts.message.clone(), opts.carried_notes.clone()));
+                start(hub, ws, opts)
+            }));
+            if opened {
+                app.open_workspace(ws.clone());
+            }
+            app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+            let mut left = rebuild::notes::Left {
+                text: "Make the header blue".into(),
+                shown: "Use this blue".into(),
+                pictures: vec![ws.root.join("blue.png")],
+                added: None,
+            };
+            let id = app.runs.get(&ws.root).unwrap().add_note(left.text.clone(), left.shown.clone(), left.pictures.clone());
+            left.added = Some(app.runs.get(&ws.root).unwrap().waiting().into_iter().find(|note| note.id == id).unwrap().added);
+            fake.finish(&ws.root);
+            app.poll_run();
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "the waiting note starts a follow-up");
+            assert_eq!(seen[1].0.as_deref(), Some(left.text.as_str()));
+            assert_eq!(seen[1].1, [rebuild::notes::Carried { id, note: left }]);
+        }
+    }
+
+    /// Counting again after a reset reads the new record but keeps a running build's clock.
+    #[test]
+    fn a_reset_keeps_a_running_builds_clock() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(craft_anything_engine::workspace::USAGE_FILE), b"{ not json").unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let mut clock = crate::usage::ProjectClock::load(d.path());
+        clock.saved_again(d.path(), true);
+        app.usage.insert(d.path().to_path_buf(), clock);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let before = app.usage[d.path()].elapsed();
+        craft_anything_engine::workspace::ProjectUsage::reset(d.path()).unwrap();
+        app.usage_reset(Ok(serde_json::json!({"project": d.path()})));
+        let clock = &app.usage[d.path()];
+        assert!(clock.working() && !clock.unreadable, "the new record is read");
+        assert!(clock.elapsed() >= before, "the build's time so far isn't lost");
+    }
 
     #[test]
     fn the_app_starts_with_the_persons_settings_while_the_engine_is_busy() {
@@ -2325,6 +3416,47 @@ mod tests {
         assert!(app.state.project_input.is_empty() && app.state.project_attachments.is_empty(), "the message went");
         assert!(app.jobs.running().any(|j| j.title == "Attach pictures"), "with its picture");
         assert!(app.pasting().is_none(), "a next paste can start");
+    }
+
+    /// A video goes in the project's prompt box under its own limit: one over 100 MB is refused
+    /// by name, one over a picture's 20 MB is attached, and the message goes with it.
+    #[test]
+    fn a_video_is_attached_up_to_100_mb_and_sent_with_the_message() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let root = ws.root.clone();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.open_workspace(ws);
+        app.state.screen = Screen::Project;
+        let wait = |app: &mut CraftApp, done: &dyn Fn(&CraftApp) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done(app) && std::time::Instant::now() < deadline {
+                app.take_finished_jobs();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let long = d.path().join("long.mov");
+        std::fs::File::create(&long).unwrap().set_len(100 * 1024 * 1024 + 1).unwrap();
+        app.attach(vec![long]);
+        wait(&mut app, &|a| !a.state.toasts.is_empty());
+        assert!(app.state.toasts.iter().any(|(t, error)| *error && t.contains("long.mov") && t.contains("videos up to 100 MB")), "{:?}", app.state.toasts);
+        assert!(app.state.project_attachments.is_empty(), "a refused video isn't attached");
+
+        let clip = d.path().join("bug.mp4");
+        std::fs::File::create(&clip).unwrap().set_len(30 * 1024 * 1024).unwrap();
+        let shot = d.path().join("shot.png");
+        std::fs::write(&shot, b"\x89PNG\r\n\x1a\n").unwrap();
+        app.attach(vec![clip.clone(), shot.clone()]);
+        wait(&mut app, &|a| a.state.project_attachments.len() == 2);
+        assert_eq!(app.state.project_attachments, vec![clip, shot], "a 30 MB video is within its limit");
+        app.state.project_input = "It crashes here".into();
+        app.send_message();
+        let sent =
+            |a: &CraftApp| a.state.feed.iter().any(|f| matches!(f, FeedItem::User(t) if t.text() == "It crashes here\n(1 picture and 1 video attached)"));
+        wait(&mut app, &sent);
+        assert!(sent(&app), "{:?}", app.state.feed);
+        assert!(root.join("attachments/video-1.mp4").is_file(), "the video is kept in the project like a picture");
+        assert!(root.join("attachments/picture-1.png").is_file());
     }
 
     /// Checking a Make picture finishes after the person opened a project: it still belongs to the
@@ -2614,7 +3746,7 @@ mod tests {
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         assert!(app.projects.is_empty());
-        app.created(ws.clone(), "A notes app".into(), "test-backend".into(), None, None, false);
+        app.created(ws.clone(), "A notes app".into(), "test-backend".into(), None, false, Vec::new());
         assert!(!app.projects.is_empty(), "project is added to app.projects immediately");
         assert_eq!(app.projects[0].root, ws.root);
     }
@@ -2646,7 +3778,10 @@ mod tests {
         .unwrap();
         ws.manifest.stack = "Godot".into();
         ws.save().unwrap();
-        craft_anything_ai::rebuild::feed::save(&ws.root, &[FeedItem::User(UserItem::Text("earlier message".into()))]).unwrap();
+        let mut original = craft_anything_ai::rebuild::feed::load_for_write(&ws);
+        original.clear();
+        original.push(FeedItem::User(UserItem::Text("earlier message".into())));
+        craft_anything_ai::rebuild::feed::save(&ws.root, &mut original).unwrap();
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         let local = BackendConfig {
             name: "Local".into(),
@@ -2662,7 +3797,7 @@ mod tests {
         cfg.upsert(BackendEntry { config: local, options: Default::default() });
         app.hub.save_config(&cfg).unwrap();
         // "Off" isn't a backend: the attached project must use the builder it saved instead.
-        app.created(ws.clone(), "add a jump".into(), "Off".into(), None, None, true);
+        app.created(ws.clone(), "add a jump".into(), "Off".into(), None, true, feed::for_display(&ws));
         assert!(app.state.feed.iter().any(|i| matches!(i, FeedItem::User(u) if u.text() == "earlier message")), "the saved feed is kept: {:?}", app.state.feed);
         assert!(app.state.feed.iter().any(|i| matches!(i, FeedItem::User(u) if u.text() == "add a jump")), "the new request is appended: {:?}", app.state.feed);
         let saved_feed = craft_anything_ai::rebuild::feed::load(&ws);
@@ -2678,101 +3813,6 @@ mod tests {
         assert!(saved.generate_assets, "the saved asset setting is kept");
         assert_eq!(saved.stack, "Godot", "the saved stack is kept");
         app.runs.stop_all();
-    }
-
-    /// A request typed in Make for a folder that already holds a project builds with the AI the
-    /// person picked (in Make, else at the top), not the one the project was first built with.
-    #[test]
-    fn an_attached_project_builds_with_the_ai_picked_now() {
-        use craft_anything_ai::{AiConfig, BackendConfig, BackendEntry, BackendKind};
-        let local = |name: &str| BackendConfig {
-            name: name.into(),
-            kind: BackendKind::OpenaiCompatible,
-            model: "qwen3:8b".into(),
-            // Nothing listens there: the run only has to start.
-            base_url: Some("http://127.0.0.1:0/v1".into()),
-            ssh_host: None,
-            enabled: true,
-        };
-        let start = |top: Option<&str>, make: Option<&str>| {
-            let d = tempfile::tempdir().unwrap();
-            let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-            ws.set_person(|m| m.builder = Some("Saved".into())).unwrap();
-            let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
-            app.backends = vec![local("Saved"), local("Top"), local("Make")];
-            let mut cfg = AiConfig::default();
-            for b in &app.backends {
-                cfg.upsert(BackendEntry { config: b.clone(), options: Default::default() });
-            }
-            app.hub.save_config(&cfg).unwrap();
-            app.state.backend = top.map(str::to_string);
-            app.created(ws.clone(), "add a jump".into(), "Saved".into(), make.map(str::to_string), None, true);
-            app.runs.stop_all();
-            Workspace::open(&ws.root).unwrap().manifest.builder
-        };
-        assert_eq!(start(Some("Top"), None).as_deref(), Some("Top"), "the AI picked at the top builds, and the project keeps it");
-        assert_eq!(start(Some("Top"), Some("Make")).as_deref(), Some("Make"), "an AI picked in Make comes first");
-        assert_eq!(start(Some("Gone"), None).as_deref(), Some("Saved"), "a pick that can't build leaves the saved one");
-    }
-
-    /// Saving the AI picked now keeps what a run that finished after `ws` was read saved.
-    #[test]
-    fn saving_the_ai_picked_now_keeps_a_finished_runs_status() {
-        use craft_anything_ai::{AiConfig, BackendConfig, BackendEntry, BackendKind};
-        let d = tempfile::tempdir().unwrap();
-        let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-        ws.set_person(|m| m.builder = Some("Saved".into())).unwrap();
-        let mut stale = ws.clone();
-        ws.set_status(Status::Ready, "The run finished.").unwrap();
-        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
-        app.backends = ["Saved", "Top"]
-            .iter()
-            .map(|name| BackendConfig {
-                name: (*name).into(),
-                kind: BackendKind::OpenaiCompatible,
-                model: "qwen3:8b".into(),
-                base_url: Some("http://127.0.0.1:0/v1".into()),
-                ssh_host: None,
-                enabled: true,
-            })
-            .collect();
-        let mut cfg = AiConfig::default();
-        for b in &app.backends {
-            cfg.upsert(BackendEntry { config: b.clone(), options: Default::default() });
-        }
-        app.hub.save_config(&cfg).unwrap();
-        app.state.backend = Some("Top".into());
-        assert_eq!(app.builder_now(&mut stale, None).as_deref(), Some("Top"));
-        let disk = Workspace::open(&ws.root).unwrap().manifest;
-        assert_eq!(disk.builder.as_deref(), Some("Top"), "the pick is saved");
-        assert_eq!(disk.status, Status::Ready, "the finished run's status stays");
-        assert_eq!(disk.note, "The run finished.");
-    }
-
-    /// A request made in Make for a project that is already building starts nothing, so it leaves
-    /// the builder that project is building with alone.
-    #[test]
-    fn a_request_for_a_project_already_building_keeps_its_builder() {
-        let d = tempfile::tempdir().unwrap();
-        let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-        ws.set_person(|m| m.builder = Some("Claude Code".into())).unwrap();
-        let stand_ins = craft_anything_ai::rebuild::StandIns::new();
-        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
-        app.runs = craft_anything_ai::rebuild::RunSet::new(1).with_starter(stand_ins.starter());
-        let agent = |name: &str, model: &str| craft_anything_ai::BackendConfig {
-            name: name.into(),
-            kind: craft_anything_ai::BackendKind::AgentCli,
-            model: model.into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
-        };
-        app.backends = vec![agent("Claude Code", "claude-code"), agent("Codex", "codex")];
-        app.created(ws.clone(), "add a jump".into(), "Claude Code".into(), None, None, true);
-        assert!(app.runs.is_running(&ws.root));
-        app.created(ws.clone(), "add a score".into(), "Codex".into(), Some("Codex".into()), None, true);
-        assert_eq!(stand_ins.backends(), [Some("Claude Code".into())], "no second run starts");
-        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.builder.as_deref(), Some("Claude Code"), "the running build's AI stays saved");
     }
 }
 

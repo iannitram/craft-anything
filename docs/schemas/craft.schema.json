@@ -154,6 +154,13 @@
     "target": {
       "$ref": "#/$defs/TargetRef"
     },
+    "toolchain": {
+      "description": "The toolchain a move to `stack` was confirmed with (\"Gradle\", for a Java port that wrote\nbuild.gradle.kts beside an old pom.xml), when the stack has more than one; none: not recorded.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "updated_ms": {
       "type": "integer",
       "format": "uint64",
@@ -165,6 +172,17 @@
       "format": "uint32",
       "default": 0,
       "minimum": 0
+    },
+    "website_language": {
+      "description": "The person's most recent explicit website-language request, after it reached the builder.\nNone predates this record or means no language was explicitly requested.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WebsiteLanguage"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "required": [
@@ -261,6 +279,10 @@
             "null"
           ],
           "format": "double"
+        },
+        "skipped": {
+          "type": "boolean",
+          "default": false
         },
         "unknowns": {
           "type": "array",
@@ -403,6 +425,39 @@
           },
           "required": [
             "kind"
+          ]
+        }
+      ]
+    },
+    "WebsiteLanguage": {
+      "description": "The latest explicit language instruction handed to a website's builder. `Original` is kept\nexplicitly: clearing the field would revive a language named in the initial request.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "original"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "requested"
+            },
+            "tag": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "tag"
           ]
         }
       ]

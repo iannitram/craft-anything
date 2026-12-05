@@ -17,6 +17,7 @@ thiserror = { workspace = true }
 iced-x86 = { workspace = true }
 yaxpeax-arm = { workspace = true }
 yaxpeax-arch = { workspace = true }
+wasmparser = { workspace = true }
 
 [dev-dependencies]
 craft-anything-testkit = { workspace = true }

@@ -87,6 +87,7 @@ pub struct Process {
     label: Option<String>,
     remediation: Option<String>,
     hands_off: bool,
+    behind: bool,
 }
 
 impl std::fmt::Debug for Process {
@@ -159,6 +160,7 @@ impl Process {
             label: None,
             remediation: None,
             hands_off: false,
+            behind: false,
         }
     }
 
@@ -217,6 +219,17 @@ impl Process {
     /// drop or the deadline, then all of it is stopped. A failed exit still ends the run at once.
     pub fn hands_off(mut self) -> Self {
         self.hands_off = true;
+        self
+    }
+
+    /// Keep the program's windows behind every other window, without activating them, for as long
+    /// as it runs (Windows; elsewhere it opens as usual): for a run we picture while the person
+    /// works, so its window rarely lands on top of what they're doing (a program that takes focus
+    /// keeps it). Starting it waits for a helper, usually about a second and at most 15 s; the
+    /// wait counts against the run's time limit and ends at a cancel, and a helper that can't
+    /// start leaves the program to open as usual.
+    pub fn behind_other_windows(mut self) -> Self {
+        self.behind = true;
         self
     }
 
@@ -297,6 +310,22 @@ impl Process {
     /// Start the child and supervise it on a background thread.
     pub fn spawn(self) -> Result<RunningProcess, ToolError> {
         let name = self.display();
+        // Ready before the program starts, so its first window is lowered as it shows. The wait
+        // is part of the run: it ends at a cancel and comes off the wall-clock limit.
+        let warmup = Instant::now();
+        let behind: Option<Box<crate::behind::KeepBehind>> = if self.behind {
+            match crate::behind::start(self.wall, self.cancel.as_ref()) {
+                #[cfg(windows)]
+                crate::behind::Started::Ready(b) => Some(b),
+                crate::behind::Started::Unavailable => None,
+                #[cfg(windows)]
+                crate::behind::Started::Cancelled => return Err(ToolError::cancelled()),
+            }
+        } else {
+            None
+        };
+        // What's left of the limit to enforce; messages still name the limit as configured.
+        let budget = if self.behind { self.wall.saturating_sub(warmup.elapsed()) } else { self.wall };
         let (program, lead) = crate::which::launch_target(&self.program);
         let mut wrap = CommandWrap::with_new(&program, |cmd| {
             cmd.args(&lead).args(&self.args);
@@ -329,6 +358,10 @@ impl Process {
         wrap.wrap(process_wrap::std::JobObject).wrap(process_wrap::std::CreationFlags(windows::Win32::System::Threading::CREATE_NO_WINDOW));
         let mut child = spawn_retrying(|| wrap.spawn()).map_err(|e| spawn_error(&name, &self.program, self.cwd.as_deref(), e, self.remediation.as_deref()))?;
         let pid = child.id();
+        #[cfg(windows)]
+        if let Some(b) = &behind {
+            b.watch(pid);
+        }
         let start = Instant::now();
         let activity = Arc::new(AtomicU64::new(0));
 
@@ -366,6 +399,7 @@ impl Process {
             name: name.clone(),
             start,
             wall: self.wall,
+            budget,
             idle: self.idle,
             hands_off: self.hands_off,
             cancel: self.cancel.clone(),
@@ -382,7 +416,7 @@ impl Process {
         if let Err(e) = spawned {
             return Err(ToolError::new(ErrorCode::ProgramFailed, format!("Could not start a thread to watch {name}: {e}")));
         }
-        Ok(RunningProcess { pid, name, stdin: user_stdin, kill, rx, result: None, hands_off: self.hands_off })
+        Ok(RunningProcess { pid, name, stdin: user_stdin, kill, rx, result: None, hands_off: self.hands_off, _behind: behind })
     }
 }
 
@@ -622,6 +656,8 @@ pub struct RunningProcess {
     rx: Receiver<Result<Output, ToolError>>,
     result: Option<Result<Output, ToolError>>,
     hands_off: bool,
+    /// The helper keeping its windows behind ([`Process::behind_other_windows`]), stopped with it.
+    _behind: Option<Box<crate::behind::KeepBehind>>,
 }
 
 impl std::fmt::Debug for RunningProcess {
@@ -652,6 +688,20 @@ impl RunningProcess {
         self.kill();
         self.pull(Some(d));
         self.result.is_some()
+    }
+
+    /// Ask the program to close, wait at most `grace` for it to end, then kill the whole group and
+    /// wait as [`RunningProcess::kill_and_wait`] does. A helper the program had launchd start isn't
+    /// in its group, so only the program's own quit can stop it before it's left holding the
+    /// program's files. `owner` is the process in its group that should be asked, when that isn't
+    /// the one started (a launcher's child that owns the window); `None` asks the one started.
+    /// Only that process is asked, so a launcher waiting on it doesn't end first, which would
+    /// kill the group before its shutdown is done. Returns whether the end was confirmed in time.
+    pub fn close_and_wait(&mut self, owner: Option<u32>, grace: Duration, d: Duration) -> bool {
+        if !self.is_finished() && ask_to_close(owner.unwrap_or(self.pid)) {
+            self.pull(Some(grace));
+        }
+        self.kill_and_wait(d)
     }
 
     fn pull(&mut self, block: Option<Duration>) {
@@ -699,6 +749,32 @@ impl RunningProcess {
         self.pull(Some(d));
         self.result.as_ref()
     }
+}
+
+/// An app quits as if the person chose Quit; anything else gets SIGTERM. Returns whether the
+/// request went out.
+#[cfg(target_os = "macos")]
+fn ask_to_close(pid: u32) -> bool {
+    let app = i32::try_from(pid).ok().and_then(objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier);
+    app.is_some_and(|app| app.terminate()) || terminate(pid)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn ask_to_close(pid: u32) -> bool {
+    terminate(pid)
+}
+
+/// Asking on Windows means posting WM_CLOSE to the program's windows, which needs `unsafe` and the
+/// workspace forbids it, so the program is killed straight away (ROADMAP R2.4).
+#[cfg(windows)]
+fn ask_to_close(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn terminate(pid: u32) -> bool {
+    use nix::sys::signal::{Signal, kill};
+    i32::try_from(pid).is_ok_and(|pid| kill(nix::unistd::Pid::from_raw(pid), Signal::SIGTERM).is_ok())
 }
 
 impl Drop for RunningProcess {
@@ -816,7 +892,10 @@ struct Supervisor {
     child: Box<dyn ChildWrapper>,
     name: String,
     start: Instant,
+    /// The wall-clock limit as configured, for messages.
     wall: Duration,
+    /// What's left of it once the program starts (less a keep-behind helper's start), enforced.
+    budget: Duration,
     idle: Option<Duration>,
     hands_off: bool,
     cancel: Option<Cancel>,
@@ -899,7 +978,7 @@ impl Supervisor {
                 return handed_off.map_or(Stop::Cancelled, Stop::Exited);
             }
             let elapsed = self.start.elapsed();
-            if elapsed >= self.wall {
+            if elapsed >= self.budget {
                 return Stop::Wall;
             }
             if let Some(idle) = self.idle {
@@ -1892,6 +1971,17 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    /// A run kept behind other windows still runs where there's no helper, and its time limit is
+    /// still reported as the one set, not what was left of it once the helper had its turn.
+    #[test]
+    fn a_run_kept_behind_reports_its_limit_as_set() {
+        let out = Process::new("sh").args(["-c", "echo hi"]).behind_other_windows().run().unwrap();
+        assert!(out.success && out.stdout_text().contains("hi"));
+        let err = Process::new("sleep").arg("30").timeout(Duration::from_secs(1)).behind_other_windows().run().unwrap_err();
+        assert_eq!(err.code, ErrorCode::TimedOut);
+        assert_eq!(err.details.unwrap()["timeout_ms"], 1000);
+    }
+
     /// #152, #95: a program that is there but can't start (an npm script whose `node` is missing)
     /// said "isn't installed or isn't on your PATH". It names the file and what to look at; a
     /// program that really isn't there still says so.
@@ -1981,6 +2071,48 @@ mod tests {
         let out = Process::new("cat").timeout(Duration::from_secs(5)).run().unwrap();
         assert!(out.success);
         assert!(out.stdout.is_empty());
+    }
+
+    /// R2.4: a pictured program was killed outright, so it never got to stop what it started
+    /// outside its group. Asked to close, it runs its own shutdown before the kill.
+    #[test]
+    fn a_program_asked_to_close_runs_its_shutdown_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let tidied = dir.path().join("tidied");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut p = Process::new("sh")
+            .args(["-c", "trap ': > tidied; exit 0' TERM; echo ready; while :; do sleep 1; done"])
+            .cwd(dir.path())
+            .on_stdout_line(move |l| {
+                let _ = tx.send(l.to_string());
+            })
+            .spawn()
+            .unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)).ok().as_deref(), Some("ready"));
+        assert!(p.close_and_wait(None, Duration::from_secs(10), Duration::from_secs(5)));
+        assert!(tidied.exists(), "it was killed before it could run its shutdown");
+    }
+
+    /// The window's owner can be a launcher's child: it's the one asked, and the launcher, which
+    /// waits for it, doesn't end first and take the group (and the child's shutdown) with it.
+    #[test]
+    fn a_launchers_child_asked_to_close_runs_its_shutdown_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let tidied = dir.path().join("tidied");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let child = "trap 'sleep 1; : > tidied; exit 0' TERM; echo \\$\\$; while :; do sleep 1; done";
+        let mut p = Process::new("sh")
+            .args(["-c", &format!("sh -c \"{child}\" & wait")])
+            .cwd(dir.path())
+            .on_stdout_line(move |l| {
+                let _ = tx.send(l.to_string());
+            })
+            .spawn()
+            .unwrap();
+        let owner: u32 = rx.recv_timeout(Duration::from_secs(20)).unwrap().trim().parse().unwrap();
+        assert_ne!(owner, p.pid(), "the child is another process");
+        assert!(p.close_and_wait(Some(owner), Duration::from_secs(10), Duration::from_secs(5)));
+        assert!(tidied.exists(), "it was killed before it could run its shutdown");
     }
 
     #[test]

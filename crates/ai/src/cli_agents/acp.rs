@@ -10,6 +10,7 @@
 use super::{McpCommand, display_for};
 use crate::model::Stop;
 use crate::{AgentEvent, Conversation, FailureKind, TurnFailure};
+use craft_anything_engine::tools::interaction_tools::CommandShell;
 use craft_anything_platform::sync::Mutex;
 use craft_anything_platform::{RunningProcess, StdinMode};
 use serde_json::{Value, json};
@@ -34,6 +35,8 @@ pub const ACP_AGENTS: &[(&str, &[&str])] = &[
     // Flags that belong to this mode (`--model`, `--no-leader`) go between `agent` and `stdio`.
     ("grok", &["agent"]),
     ("devin", &["acp"]),
+    // Its model goes by `session/set_config_option`, so it has no row in `ACP_MODEL_FLAGS`.
+    ("kimi-code", &["acp"]),
 ];
 
 /// Agents whose ACP mode takes the backend's model (`cli_model`), and the flag after the ACP
@@ -100,7 +103,7 @@ pub type Approver = Arc<dyn Fn(&str, &Value) -> bool + Send + Sync>;
 /// our tool server limits itself) is allowed. There is no project to check paths against in a chat,
 /// so nothing of the agent's own is let through.
 pub fn clean_room_chat_approver() -> Approver {
-    Arc::new(|tool, _input| !matches!(tool, "Read" | "Write" | "Bash" | "WebFetch"))
+    Arc::new(|tool, _input| !(matches!(tool, "Read" | "Write" | "WebFetch") || CommandShell::of_tool(tool).is_some()))
 }
 
 /// Session metadata only: no prompt is sent to discover a model's selectable settings.
@@ -122,11 +125,18 @@ fn policy_action(call: &Value) -> (String, Value) {
     };
     match call.get("kind").and_then(Value::as_str).unwrap_or("other") {
         "edit" | "delete" | "move" => ("Write".into(), json!({"file_path": path})),
-        "execute" => ("Bash".into(), json!({"command": command})),
+        // The agent picks the shell (cmd on Windows, perhaps), so its command isn't read as Bash
+        // would read it.
+        "execute" => (CommandShell::Unknown.approval_name().into(), json!({"command": command})),
         "read" | "search" => ("Read".into(), json!({"file_path": path})),
         "fetch" => ("WebFetch".into(), call.get("rawInput").cloned().unwrap_or(Value::Null)),
         "think" | "switch_mode" => ("TodoWrite".into(), Value::Null),
-        _ => (s("/title").unwrap_or_else(|| "an unnamed tool".into()), call.get("rawInput").cloned().unwrap_or(Value::Null)),
+        _ => {
+            let title = s("/title").unwrap_or_else(|| "an unnamed tool".into());
+            // A title that names a shell (`Bash`) runs in one we don't know.
+            let tool = if CommandShell::of_tool(&title).is_some() { CommandShell::Unknown.approval_name().into() } else { title };
+            (tool, call.get("rawInput").cloned().unwrap_or(Value::Null))
+        }
     }
 }
 
@@ -1486,7 +1496,12 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
         assert_eq!(sent(&c.answer(call_id, false))[0]["result"]["outcome"]["optionId"], "no");
 
         let run = |kind: &str, raw: Value| policy_action(&json!({"kind": kind, "title": "t", "rawInput": raw}));
-        assert_eq!(run("execute", json!({"command": "npm run build"})), ("Bash".to_string(), json!({"command": "npm run build"})));
+        // #2535: the agent's shell isn't known to be POSIX, so its commands aren't asked about as Bash.
+        assert_eq!(run("execute", json!({"command": "npm run build"})), ("Shell".to_string(), json!({"command": "npm run build"})));
+        assert_eq!(run("other", json!({"command": "cat craft.json"})).0, "t");
+        let titled = |title: &str| policy_action(&json!({"kind": "other", "title": title, "rawInput": {"command": "cat craft.json"}})).0;
+        assert_eq!(titled("Bash"), "Shell", "a title can't make a command Bash");
+        assert_eq!(titled("Cmd"), "Shell");
         assert_eq!(run("execute", json!({"command": ["cargo", "build"]})).1, json!({"command": "cargo build"}));
         assert_eq!(run("read", json!({"path": "/a"})).0, "Read");
         assert_eq!(run("fetch", json!({"url": "https://x"})).0, "WebFetch");

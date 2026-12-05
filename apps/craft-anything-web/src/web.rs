@@ -5,6 +5,7 @@ use wasm_bindgen::JsCast as _;
 
 const CANVAS_ID: &str = "craft_anything_canvas";
 const LOADING_ID: &str = "craft_anything_loading";
+const STATUS_ID: &str = "craft_anything_status";
 
 pub fn start() {
     eframe::WebLogger::init(log::LevelFilter::Info).ok();
@@ -93,6 +94,10 @@ struct Shell {
 
 impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.viewer.ui(ui);
+        if let Some(message) = self.viewer.ui(ui)
+            && let Some(status) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id(STATUS_ID))
+        {
+            status.set_text_content(Some(message));
+        }
     }
 }

@@ -15,6 +15,13 @@ In short:
 - **Never crash, safe Rust only, every external program through `craft_anything_platform::process`,
   no secrets or personal data anywhere.** Everything is our own work: no code, names or wording copied from other projects.
 
+**Wide pull requests.** A PR with no roadmap line that changes several areas at once, or bundles a
+file format, a policy or a removed tool with a feature, isn't merged as it is. Maintainers work out
+what it sets out to do, add those goals to the roadmap as separate lines, and reply with what would
+make it mergeable: usually one PR per line, on current `main`. Its author may claim those lines
+first. When the work is picked up, a commit from the PR that reviews clean may be cherry-picked,
+with its author credited (`Co-authored-by`).
+
 Before you ask for review:
 
 ```sh

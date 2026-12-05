@@ -32,16 +32,18 @@ pub fn built_program(app: &Path) -> Option<PathBuf> {
 /// What the environment says about where Cargo builds: `CARGO_TARGET_DIR`,
 /// `CARGO_BUILD_TARGET_DIR` and Cargo's home folder (`CARGO_HOME`, else `~/.cargo`), whose
 /// `config.toml` (or older `config`) applies when no config closer to the project sets
-/// `build.target-dir`. Given separately so a test doesn't depend on the process environment.
+/// `build.target-dir`. Given separately so a test doesn't depend on the process environment:
+/// the default sets nothing, as though none of these were set and Cargo had no home folder.
 #[derive(Debug, Clone, Default)]
-struct CargoEnv {
-    target_dir: Option<std::ffi::OsString>,
-    build_target_dir: Option<std::ffi::OsString>,
-    home: Option<PathBuf>,
+pub struct CargoEnv {
+    pub target_dir: Option<std::ffi::OsString>,
+    pub build_target_dir: Option<std::ffi::OsString>,
+    /// Cargo's home folder, absolute.
+    pub home: Option<PathBuf>,
 }
 
 impl CargoEnv {
-    fn of_process() -> CargoEnv {
+    pub fn of_process() -> CargoEnv {
         let set = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
         CargoEnv {
             target_dir: set("CARGO_TARGET_DIR"),
@@ -407,7 +409,12 @@ pub fn absolute_program(program: &Path) -> PathBuf {
 /// project opens in the Godot it was built with, an Electron app in the Electron it installed.
 /// Other toolchains may declare an interpreted/runner launch when no packaged program exists.
 pub fn launch(app: &Path, godot: Option<&Path>) -> Option<(PathBuf, Vec<String>)> {
-    launch_with(app, godot, built_program)
+    launch_in(app, godot, &CargoEnv::of_process())
+}
+
+/// [`launch`] with the environment given.
+pub fn launch_in(app: &Path, godot: Option<&Path>, env: &CargoEnv) -> Option<(PathBuf, Vec<String>)> {
+    launch_with(app, godot, |app| built_program_in(app, env))
 }
 
 /// [`launch`] for a copy of a build (a pin): a Rust program is looked for only in target
@@ -431,7 +438,7 @@ pub fn launch_now(app: &Path, godot: Option<&Path>) -> Option<(PathBuf, Vec<Stri
     launch_with(app, godot, built_program_now)
 }
 
-fn launch_with(app: &Path, godot: Option<&Path>, rust_program: fn(&Path) -> Option<PathBuf>) -> Option<(PathBuf, Vec<String>)> {
+fn launch_with(app: &Path, godot: Option<&Path>, rust_program: impl FnOnce(&Path) -> Option<PathBuf>) -> Option<(PathBuf, Vec<String>)> {
     if app.join("project.godot").is_file() {
         let root = std::path::absolute(app).ok()?;
         return godot_launch(&root, godot?);
@@ -460,10 +467,425 @@ pub fn npm_script(app: &Path, script: &str) -> Option<String> {
     pkg.get("scripts")?.get(script)?.as_str().map(str::to_string)
 }
 
-/// The crates `app`'s Cargo.toml depends on; none without a readable one.
+/// The crates `app`'s Cargo.toml depends on for this computer's build target, by package name
+/// (`engine = { package = "bevy" }` is bevy): the top-level `[dependencies]` plus every
+/// `[target.…dependencies]` table Cargo selects here, whether its key is a `cfg(…)` expression or
+/// the host's target triple. A table for another target, or one whose `cfg` this code can't read
+/// (a feature, say), is left out, so a dependency for a platform this build doesn't target isn't
+/// treated as installed. Empty without a readable Cargo.toml. The build target is the host's: a
+/// Cargo `build.target` or `--target` isn't read.
 pub fn cargo_dependencies(app: &Path) -> Vec<String> {
     let manifest: Option<toml::Table> = std::fs::read_to_string(app.join("Cargo.toml")).ok().and_then(|t| t.parse().ok());
-    manifest.as_ref().and_then(|m| m.get("dependencies")?.as_table()).map(|d| d.keys().cloned().collect()).unwrap_or_default()
+    let Some(manifest) = manifest else { return Vec::new() };
+    let mut deps = cargo_dependency_names(manifest.get("dependencies"));
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        for (key, table) in targets {
+            if cargo_target_matches(key) {
+                deps.extend(cargo_dependency_names(table.get("dependencies")));
+            }
+        }
+    }
+    deps
+}
+
+/// The package names a Cargo dependency table lists, by `package` when it renames one.
+fn cargo_dependency_names(table: Option<&toml::Value>) -> Vec<String> {
+    table
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|deps| deps.iter())
+        .map(|(key, spec)| spec.get("package").and_then(toml::Value::as_str).unwrap_or(key).to_string())
+        .collect()
+}
+
+/// Whether a `[target.<key>]` table applies to the build Cargo runs on this computer: a `cfg(…)`
+/// expression Rust would select here, or a target triple with this host's architecture, OS,
+/// vendor and environment. An unreadable predicate doesn't apply, so another target's dependency
+/// can't look installed.
+fn cargo_target_matches(key: &str) -> bool {
+    let key = key.trim();
+    if let Some(inner) = key.strip_prefix("cfg(").and_then(|s| s.strip_suffix(')')) {
+        return cfg_matches(inner, 0).unwrap_or(false);
+    }
+    target_triple_matches(key)
+}
+
+/// Whether a `cfg(…)` predicate holds on this computer. `None` for a predicate this code doesn't
+/// read (a feature, a target feature, one Cargo may add later), so the caller leaves the table out
+/// rather than guess. Bounded so a deeply nested manifest can't exhaust the stack.
+fn cfg_matches(expr: &str, depth: usize) -> Option<bool> {
+    const MAX_DEPTH: usize = 32;
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let expr = expr.trim();
+    if let Some(open) = expr.find('(') {
+        let name = expr.get(..open).unwrap_or_default().trim();
+        let inner = expr.get(open.saturating_add(1)..).and_then(|s| s.strip_suffix(')'))?;
+        let op = match name {
+            "all" => CfgOp::All,
+            "any" => CfgOp::Any,
+            "not" => CfgOp::Not,
+            _ => return None,
+        };
+        let args = cfg_args(inner);
+        if op == CfgOp::Not {
+            let [arg] = args.as_slice() else { return None };
+            return cfg_matches(arg, depth + 1).map(|value| !value);
+        }
+        if args.is_empty() {
+            return Some(op == CfgOp::All);
+        }
+        let mut unknown = false;
+        for arg in &args {
+            match cfg_matches(arg, depth + 1) {
+                Some(false) if op == CfgOp::All => return Some(false),
+                Some(true) if op == CfgOp::Any => return Some(true),
+                Some(_) => {}
+                None => unknown = true,
+            }
+        }
+        return if unknown { None } else { Some(op == CfgOp::All) };
+    }
+    if let Some((key, value)) = expr.split_once('=') {
+        let value = value.trim().strip_prefix('"')?.strip_suffix('"')?;
+        return cfg_value(key.trim(), value);
+    }
+    match expr {
+        "windows" => Some(cfg!(windows)),
+        "unix" => Some(cfg!(unix)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CfgOp {
+    All,
+    Any,
+    Not,
+}
+
+/// The top-level arguments of `all(…)`/`any(…)`, split at commas outside nested predicates and
+/// quoted values. Empty entries are dropped, so `any()` and `all()` have no arguments.
+fn cfg_args(inner: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut start = 0usize;
+    for (i, c) in inner.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth = depth.saturating_add(1),
+            ')' if !quoted => depth = depth.saturating_sub(1),
+            ',' if !quoted && depth == 0 => {
+                let arg = inner.get(start..i).unwrap_or_default().trim();
+                if !arg.is_empty() {
+                    out.push(arg);
+                }
+                start = i.saturating_add(c.len_utf8());
+            }
+            _ => {}
+        }
+    }
+    let arg = inner.get(start..).unwrap_or_default().trim();
+    if !arg.is_empty() {
+        out.push(arg);
+    }
+    out
+}
+
+/// The value of a `key = "value"` predicate on this computer; `None` for a key or value this code
+/// doesn't read.
+fn cfg_value(key: &str, value: &str) -> Option<bool> {
+    match key {
+        "target_os" => Some(value == std::env::consts::OS),
+        "target_arch" => Some(value == std::env::consts::ARCH),
+        "target_family" => Some(match value {
+            "unix" => cfg!(unix),
+            "windows" => cfg!(windows),
+            "wasm" => cfg!(target_family = "wasm"),
+            _ => return None,
+        }),
+        "target_env" => Some(match value {
+            "" => cfg!(target_env = ""),
+            "gnu" => cfg!(target_env = "gnu"),
+            "msvc" => cfg!(target_env = "msvc"),
+            "musl" => cfg!(target_env = "musl"),
+            "sgx" => cfg!(target_env = "sgx"),
+            "uclibc" => cfg!(target_env = "uclibc"),
+            "newlib" => cfg!(target_env = "newlib"),
+            "macabi" => cfg!(target_env = "macabi"),
+            "mlibc" => cfg!(target_env = "mlibc"),
+            "nto70" => cfg!(target_env = "nto70"),
+            "nto71" => cfg!(target_env = "nto71"),
+            "nto71_iosock" => cfg!(target_env = "nto71_iosock"),
+            "ohos" => cfg!(target_env = "ohos"),
+            "p1" => cfg!(target_env = "p1"),
+            "p2" => cfg!(target_env = "p2"),
+            "p3" => cfg!(target_env = "p3"),
+            "relibc" => cfg!(target_env = "relibc"),
+            "sim" => cfg!(target_env = "sim"),
+            "v5" => cfg!(target_env = "v5"),
+            _ => return None,
+        }),
+        "target_abi" => Some(match value {
+            // Most desktop and server targets have no ABI suffix; embedded and Apple targets
+            // name theirs here, and Cargo selects target tables by this key too.
+            "" => cfg!(target_abi = ""),
+            "abi64" => cfg!(target_abi = "abi64"),
+            "abiv2" => cfg!(target_abi = "abiv2"),
+            "abiv2hf" => cfg!(target_abi = "abiv2hf"),
+            "eabi" => cfg!(target_abi = "eabi"),
+            "eabihf" => cfg!(target_abi = "eabihf"),
+            "elfv1" => cfg!(target_abi = "elfv1"),
+            "elfv2" => cfg!(target_abi = "elfv2"),
+            "fortanix" => cfg!(target_abi = "fortanix"),
+            "ilp32" => cfg!(target_abi = "ilp32"),
+            "ilp32e" => cfg!(target_abi = "ilp32e"),
+            "llvm" => cfg!(target_abi = "llvm"),
+            "macabi" => cfg!(target_abi = "macabi"),
+            "pauthtest" => cfg!(target_abi = "pauthtest"),
+            "sim" => cfg!(target_abi = "sim"),
+            "softfloat" => cfg!(target_abi = "softfloat"),
+            "spe" => cfg!(target_abi = "spe"),
+            "uwp" => cfg!(target_abi = "uwp"),
+            "x32" => cfg!(target_abi = "x32"),
+            _ => return None,
+        }),
+        "target_vendor" => Some(match value {
+            "apple" => cfg!(target_vendor = "apple"),
+            "pc" => cfg!(target_vendor = "pc"),
+            "unknown" => cfg!(target_vendor = "unknown"),
+            "fortanix" => cfg!(target_vendor = "fortanix"),
+            "nvidia" => cfg!(target_vendor = "nvidia"),
+            "sony" => cfg!(target_vendor = "sony"),
+            "sun" => cfg!(target_vendor = "sun"),
+            "wrs" => cfg!(target_vendor = "wrs"),
+            "amd" => cfg!(target_vendor = "amd"),
+            "espressif" => cfg!(target_vendor = "espressif"),
+            "ibm" => cfg!(target_vendor = "ibm"),
+            "kmc" => cfg!(target_vendor = "kmc"),
+            "mti" => cfg!(target_vendor = "mti"),
+            "nintendo" => cfg!(target_vendor = "nintendo"),
+            "openwrt" => cfg!(target_vendor = "openwrt"),
+            "risc0" => cfg!(target_vendor = "risc0"),
+            "unikraft" => cfg!(target_vendor = "unikraft"),
+            "uwp" => cfg!(target_vendor = "uwp"),
+            "vex" => cfg!(target_vendor = "vex"),
+            "win7" => cfg!(target_vendor = "win7"),
+            _ => return None,
+        }),
+        "target_pointer_width" => Some(match value {
+            "16" => cfg!(target_pointer_width = "16"),
+            "32" => cfg!(target_pointer_width = "32"),
+            "64" => cfg!(target_pointer_width = "64"),
+            _ => return None,
+        }),
+        "target_endian" => Some(match value {
+            "little" => cfg!(target_endian = "little"),
+            "big" => cfg!(target_endian = "big"),
+            _ => return None,
+        }),
+        "target_has_atomic" => Some(match value {
+            "8" => cfg!(target_has_atomic = "8"),
+            "16" => cfg!(target_has_atomic = "16"),
+            "32" => cfg!(target_has_atomic = "32"),
+            "64" => cfg!(target_has_atomic = "64"),
+            "128" => cfg!(target_has_atomic = "128"),
+            "ptr" => cfg!(target_has_atomic = "ptr"),
+            _ => return None,
+        }),
+        _ => None,
+    }
+}
+
+/// Whether a target triple names this computer's build target. The triple's architecture, OS,
+/// vendor and environment are compared with the host's; a part this code can't read keeps the
+/// table out, so another target's dependency isn't counted.
+fn target_triple_matches(triple: &str) -> bool {
+    let mut parts = triple.split('-');
+    let (Some(arch), Some(vendor), Some(os)) = (parts.next(), parts.next(), parts.next()) else { return false };
+    let os = match os {
+        "darwin" => "macos",
+        "win32" => "windows",
+        other => other,
+    };
+    if os != std::env::consts::OS || !arch_matches(arch) {
+        return false;
+    }
+    if host_target_vendor().is_some_and(|host| vendor != host) {
+        return false;
+    }
+    match (parts.next(), host_target_env()) {
+        (Some(env), Some(host)) if !env_matches(env, host) => false,
+        (Some(_), None) => false,
+        _ => true,
+    }
+}
+
+/// Whether a target triple's environment segment is this host's. `gnu` also covers the ARM EABI
+/// spellings of the same environment (`gnueabihf`, `gnueabi`), and `musl` its `musleabi` ones; an
+/// ABI this code doesn't know (`gnux32`, `gnuabiv2`) doesn't match.
+fn env_matches(triple: &str, host: &str) -> bool {
+    triple == host || triple.strip_prefix(host).is_some_and(|rest| rest.starts_with("eabi"))
+}
+
+/// Whether a target triple's architecture names this computer's.
+fn arch_matches(arch: &str) -> bool {
+    let host = std::env::consts::ARCH;
+    arch == host
+        || (host == "x86" && matches!(arch, "i386" | "i586" | "i686"))
+        || (host == "arm" && arch.starts_with("arm"))
+        || (host == "aarch64" && arch == "arm64")
+}
+
+fn host_target_vendor() -> Option<&'static str> {
+    if cfg!(target_vendor = "apple") {
+        Some("apple")
+    } else if cfg!(target_vendor = "pc") {
+        Some("pc")
+    } else if cfg!(target_vendor = "unknown") {
+        Some("unknown")
+    } else if cfg!(target_vendor = "fortanix") {
+        Some("fortanix")
+    } else if cfg!(target_vendor = "nvidia") {
+        Some("nvidia")
+    } else if cfg!(target_vendor = "sony") {
+        Some("sony")
+    } else if cfg!(target_vendor = "sun") {
+        Some("sun")
+    } else if cfg!(target_vendor = "wrs") {
+        Some("wrs")
+    } else {
+        None
+    }
+}
+
+fn host_target_env() -> Option<&'static str> {
+    if cfg!(target_env = "gnu") {
+        Some("gnu")
+    } else if cfg!(target_env = "msvc") {
+        Some("msvc")
+    } else if cfg!(target_env = "musl") {
+        Some("musl")
+    } else if cfg!(target_env = "sgx") {
+        Some("sgx")
+    } else if cfg!(target_env = "uclibc") {
+        Some("uclibc")
+    } else if cfg!(target_env = "newlib") {
+        Some("newlib")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod cargo_target_tests {
+    use super::{cargo_dependencies, cargo_target_matches, env_matches};
+
+    fn app(manifest: &str) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Cargo.toml"), manifest).unwrap();
+        d
+    }
+
+    #[test]
+    fn cargo_dependencies_follow_the_build_target() {
+        let (active, inactive) = if cfg!(windows) { ("cfg(windows)", "cfg(unix)") } else { ("cfg(unix)", "cfg(windows)") };
+        let d = app(&format!(
+            "[dependencies]\nserde = \"1\"\n[target.'{active}'.dependencies]\neframe = {{ package = \"eframe\", version = \"0.37\" }}\n[target.'{inactive}'.dependencies]\nbevy = \"0.15\"\n[target.'cfg(target_os = \"none\")'.dependencies]\nnothere = \"1\"\n"
+        ));
+        let deps = cargo_dependencies(d.path());
+        assert!(deps.contains(&"serde".to_string()));
+        assert!(deps.contains(&"eframe".to_string()), "the active target's table counts");
+        assert!(!deps.contains(&"bevy".to_string()), "another target's table doesn't");
+        assert!(!deps.contains(&"nothere".to_string()), "an unreadable cfg doesn't");
+    }
+
+    #[test]
+    fn cargo_dependencies_follow_empty_target_env_predicates() {
+        let d = app(r#"
+[target.'cfg(target_env = "")'.dependencies]
+bevy = "0.15"
+[target.'cfg(not(target_env = ""))'.dependencies]
+eframe = "0.37"
+"#);
+        let expected = if cfg!(target_env = "") { "bevy" } else { "eframe" };
+        assert_eq!(cargo_dependencies(d.path()), [expected]);
+    }
+
+    /// Cargo selects a target table by the build's ABI as well as by `target_env`; most targets
+    /// report an empty ABI, while embedded targets report `eabi`/`eabihf` and Mac Catalyst
+    /// `macabi`. The empty value is a known ABI, not an unreadable predicate.
+    #[test]
+    fn cargo_dependencies_follow_target_abi_predicates() {
+        let d = app(r#"
+[target.'cfg(target_abi = "")'.dependencies]
+bevy = "0.15"
+[target.'cfg(not(target_abi = ""))'.dependencies]
+eframe = "0.37"
+"#);
+        let expected = if cfg!(target_abi = "") { "bevy" } else { "eframe" };
+        assert_eq!(cargo_dependencies(d.path()), [expected]);
+    }
+
+    #[test]
+    fn cfg_target_tables_follow_rusts_predicates() {
+        assert_eq!(cargo_target_matches("cfg(windows)"), cfg!(windows));
+        assert_eq!(cargo_target_matches("cfg(unix)"), cfg!(unix));
+        assert!(cargo_target_matches("cfg(any(windows, unix))"));
+        assert_eq!(cargo_target_matches("cfg(not(windows))"), !cfg!(windows));
+        assert_eq!(cargo_target_matches("cfg(not (windows))"), !cfg!(windows), "a space before the parenthesis");
+        assert_eq!(cargo_target_matches("cfg(all(windows, target_env = \"msvc\"))"), cfg!(all(windows, target_env = "msvc")));
+        assert_eq!(cargo_target_matches("cfg(target_abi = \"\")"), cfg!(target_abi = ""));
+        assert_eq!(cargo_target_matches("cfg(not(target_abi = \"\"))"), !cfg!(target_abi = ""));
+        assert_eq!(cargo_target_matches("cfg(target_abi = \"eabihf\")"), cfg!(target_abi = "eabihf"));
+        assert!(!cargo_target_matches("cfg(target_abi = \"future-abi\")"), "an ABI this code can't read stays out");
+        assert_eq!(cargo_target_matches("cfg(target_env = \"ohos\")"), cfg!(target_env = "ohos"));
+        assert_eq!(cargo_target_matches("cfg(not(target_env = \"ohos\"))"), !cfg!(target_env = "ohos"));
+        assert_eq!(cargo_target_matches("cfg(not(target_env = \"p2\"))"), !cfg!(target_env = "p2"));
+        assert_eq!(cargo_target_matches("cfg(target_vendor = \"espressif\")"), cfg!(target_vendor = "espressif"));
+        assert_eq!(cargo_target_matches("cfg(not(target_vendor = \"espressif\"))"), !cfg!(target_vendor = "espressif"));
+        assert_eq!(cargo_target_matches("cfg(not(target_vendor = \"win7\"))"), !cfg!(target_vendor = "win7"));
+        assert!(!cargo_target_matches("cfg(target_os = \"none\")"));
+        assert!(!cargo_target_matches("cfg(feature = \"x\")"));
+        assert!(!cargo_target_matches("cfg(target_feature = \"sse2\")"));
+        let os = format!("cfg(target_os = \"{}\")", std::env::consts::OS);
+        assert!(cargo_target_matches(&os), "{os}");
+        assert!(env_matches("gnueabihf", "gnu"));
+        assert!(env_matches("musleabi", "musl"));
+        assert!(!env_matches("gnux32", "gnu"));
+        assert!(!env_matches("gnuabiv2", "gnu"));
+    }
+
+    fn host_triple_like() -> String {
+        let os = if cfg!(target_os = "macos") { "darwin" } else { std::env::consts::OS };
+        let vendor = if cfg!(target_vendor = "apple") {
+            "apple"
+        } else if cfg!(target_vendor = "pc") {
+            "pc"
+        } else {
+            "unknown"
+        };
+        let env = if cfg!(target_env = "msvc") {
+            "-msvc"
+        } else if cfg!(target_env = "gnu") {
+            "-gnu"
+        } else {
+            ""
+        };
+        format!("{}-{}-{}{}", std::env::consts::ARCH, vendor, os, env)
+    }
+
+    #[test]
+    fn a_target_triple_for_this_computer_counts_and_another_does_not() {
+        let host = host_triple_like();
+        let other = if cfg!(windows) { "x86_64-unknown-linux-gnu" } else { "x86_64-pc-windows-msvc" };
+        let d = app(&format!("[target.'{host}'.dependencies]\neframe = \"0.37\"\n[target.'{other}'.dependencies]\nbevy = \"0.15\"\n"));
+        let deps = cargo_dependencies(d.path());
+        assert!(deps.contains(&"eframe".to_string()), "{host}");
+        assert!(!deps.contains(&"bevy".to_string()), "{other}");
+    }
 }
 
 fn uses_electron(app: &Path) -> bool {

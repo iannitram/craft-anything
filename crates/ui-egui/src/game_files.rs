@@ -2,7 +2,7 @@
 //! inside one, and save pictures as PNG files, after the person confirms they may unpack the game.
 //! Everything runs through the engine's `game_*` tools; this screen only shows and asks.
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use crate::state::{GameFiles, GameJob, Modal, PendingPicture};
 use crate::theme::{self, Tokens};
 use crate::{CraftApp, Pick, icons, widgets};
@@ -178,7 +178,7 @@ fn archives(app: &mut CraftApp, ui: &mut Ui, w: f32) {
     }
 }
 
-fn open_archive(app: &mut CraftApp, path: String, kind: String) {
+pub(crate) fn open_archive(app: &mut CraftApp, path: String, kind: String) {
     let g = &mut app.state.game;
     g.supersede(GameJob::Listing);
     g.open = Some(path.clone());
@@ -193,7 +193,7 @@ fn open_archive(app: &mut CraftApp, path: String, kind: String) {
         "unreal_iostore" => ("game_iostore_list", json!({"path": path, "limit": 2000})),
         _ => ("game_unity_bundle_list", json!({"path": path, "limit": 2000})),
     };
-    let job = app.act(tool, params, tr("Read a game's files"));
+    let job = app.act_detached(tool, params, tr("Read a game's files"));
     app.state.game.start(job, GameJob::Listing);
 }
 
@@ -214,12 +214,7 @@ fn contents(app: &mut CraftApp, ui: &mut Ui) {
         ui.label(RichText::new(tr("Pictures can't be saved from IoStore containers yet; you can see what's inside.")).color(t.text_faint).size(theme::CAPTION));
         ui.add_space(theme::space::SM);
     }
-    let r = ui.add(
-        egui::TextEdit::singleline(&mut app.state.game.filter)
-            .hint_text(tr("Filter by name"))
-            .desired_width(320.0)
-            .frame(widgets::text_field_frame_compact(&t)),
-    );
+    let r = ui.add(widgets::field(ui, &mut app.state.game.filter, "Filter by name").desired_width(320.0));
     widgets::named(r, "Filter the files");
     ui.add_space(theme::space::SM);
     let needle = app.state.game.filter.trim().to_lowercase();
@@ -231,7 +226,7 @@ fn contents(app: &mut CraftApp, ui: &mut Ui) {
     }
     let mut save = None;
     for r in &rows {
-        ui.horizontal(|ui| {
+        widgets::control_line(ui, |ui| {
             ui.label(RichText::new(row_name(r)).size(theme::SMALL));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if saves && widgets::secondary(ui, Some("download"), "Save picture").clicked() {
@@ -245,7 +240,7 @@ fn contents(app: &mut CraftApp, ui: &mut Ui) {
     let total = app.state.game.rows.len();
     if total > rows.len() && needle.is_empty() {
         ui.label(
-            RichText::new(format!("{} {} {}", tr("Showing"), rows.len(), tr("— use the filter to find the rest."))).color(t.text_faint).size(theme::CAPTION),
+            RichText::new(trf("Showing {n}. Use the filter to find the rest.", &[("n", &rows.len().to_string())])).color(t.text_faint).size(theme::CAPTION),
         );
     }
     if let Some(item) = save {
@@ -326,8 +321,8 @@ pub fn folder_picked(app: &mut CraftApp, folder: PathBuf) {
         pending.current = false;
     }
     app.state.game = GameFiles { folder: Some(folder), looking: true, permitted: app.state.game.permitted.clone(), jobs, ..Default::default() };
-    let archives = app.act("game_archives_list", json!({"path": path.clone()}), tr("Find a game's files"));
-    let triage = app.act("core_target_triage", json!({"path": path}), tr("Look at a game"));
+    let archives = app.act_detached("game_archives_list", json!({"path": path.clone()}), tr("Find a game's files"));
+    let triage = app.act_detached("core_target_triage", json!({"path": path}), tr("Look at a game"));
     app.state.game.start(archives, GameJob::FolderScan);
     app.state.game.start(triage, GameJob::Triage);
 }
@@ -342,12 +337,12 @@ pub fn save_to(app: &mut CraftApp, mut output: PathBuf) {
     match p.kind.as_str() {
         "unreal_pak" => {
             let params = json!({"path": p.archive, "file": p.item["path"], "output": output, "permission": true});
-            app.act("game_unreal_texture_export", params, tr("Save a picture"));
+            app.act_detached("game_unreal_texture_export", params, tr("Save a picture"));
         }
         "unity_assets" | "unity_bundle" => {
             // A bundle's rows say which serialized file inside it holds the object.
             let params = json!({"path": p.archive, "file": p.item["file"], "path_id": p.item["path_id"], "output": output});
-            app.act("game_unity_asset_export", params, tr("Save a picture"));
+            app.act_detached("game_unity_asset_export", params, tr("Save a picture"));
         }
         _ => {}
     }

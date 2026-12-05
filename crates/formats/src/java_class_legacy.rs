@@ -562,7 +562,7 @@ fn parse_code(info: &[u8], pool: &[Const]) -> Option<Code> {
     let mut exceptions = Vec::new();
     for _ in 0..n_exc.min(MAX_ITEMS) {
         let (Some(start_pc), Some(end_pc), Some(handler_pc), Some(catch)) = (c.u16(), c.u16(), c.u16(), c.u16()) else { break };
-        exceptions.push(ExceptionEntry { start_pc, end_pc, handler_pc, catch_type: (catch != 0).then(|| class_name_at(pool, catch)) });
+        exceptions.push(ExceptionEntry { start_pc, end_pc, handler_pc, catch_type: (catch != 0).then(|| internal_to_dotted(&class_name_at(pool, catch))) });
     }
     let mut line_numbers = Vec::new();
     let (attrs, _) = read_attrs(&mut c, pool);
@@ -585,7 +585,7 @@ fn parse_exceptions_attr(info: &[u8], pool: &[Const]) -> Vec<String> {
     let mut out = Vec::new();
     for _ in 0..n.min(MAX_ITEMS) {
         let Some(i) = c.u16() else { break };
-        out.push(class_name_at(pool, i));
+        out.push(internal_to_dotted(&class_name_at(pool, i)));
     }
     out
 }

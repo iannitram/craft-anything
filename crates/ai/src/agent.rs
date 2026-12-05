@@ -52,6 +52,9 @@ pub trait ToolHost: Send + Sync {
     fn toolsets(&self) -> Vec<Toolset> {
         Toolset::ALL.to_vec()
     }
+    /// Detach a build workspace's `investigation.cany` from the engine session before a non-build
+    /// chat reads or writes investigation state (#2341).
+    fn detach_workspace_investigation(&self) {}
 }
 
 /// The real host: the engine.
@@ -139,6 +142,10 @@ impl ToolHost for EngineHost {
             }
             Err(e) => format!("(couldn't load: {})", e.message),
         }
+    }
+
+    fn detach_workspace_investigation(&self) {
+        self.0.session().detach_workspace_investigation();
     }
 
     fn clean_room(&self) -> bool {
@@ -284,12 +291,25 @@ pub struct LoopConfig {
     /// there are claimed and added after the results, so the builder reads them at its next step,
     /// as a coding agent's hook hands them over. `None`: notes wait for the turn to end.
     pub notes: Option<std::path::PathBuf>,
+    /// Detach any build workspace `investigation.cany` attached to the engine session before
+    /// reading or writing investigation state in this chat (#2341).
+    pub detach_workspace_investigation: bool,
 }
 
 impl Default for LoopConfig {
     /// Deep, so a conversation started without an explicit mode keeps the old, safe behavior.
     fn default() -> Self {
-        Self { beginner: false, prices: BTreeMap::new(), transcript: None, deep: true, context_tokens: 0, lean_for_local: false, logs: None, notes: None }
+        Self {
+            beginner: false,
+            prices: BTreeMap::new(),
+            transcript: None,
+            deep: true,
+            context_tokens: 0,
+            lean_for_local: false,
+            logs: None,
+            notes: None,
+            detach_workspace_investigation: false,
+        }
     }
 }
 
@@ -502,6 +522,9 @@ impl AgentLoop {
         self.stop.reset();
         let cancel = CancelToken::default();
         *self.cancel.lock().unwrap_or_else(PoisonError::into_inner) = cancel.clone();
+        if self.cfg.detach_workspace_investigation {
+            self.host.detach_workspace_investigation();
+        }
         if let Some(text) = text {
             self.host.journal("user_message", json!({"text": crate::journal_text(text)}));
         }
@@ -516,6 +539,11 @@ impl AgentLoop {
         loop {
             if self.stop.is_stopped() {
                 self.emit(AgentEvent::Status { text: "Stopped.".into() });
+                break;
+            }
+            if turns >= max_turns && self.cfg.lean_for_local {
+                // A builder still at work isn't failing: the build's checks say what is left (#2251).
+                self.emit(AgentEvent::Status { text: format!("The builder used its {max_turns} steps for this turn. Checking what it has built so far…") });
                 break;
             }
             if turns >= max_turns {
@@ -752,6 +780,7 @@ impl AgentLoop {
         } else {
             text
         };
+        self.emit(AgentEvent::Raw { kind: crate::raw::RawKind::Summary, call_id: None, text: crate::raw::scrub(&text) });
         let before = self.history.len();
         self.history = context::summarised(&self.history, cut, &text);
         self.host.journal("context", json!({"action": "summary", "messages_before": before, "messages_after": self.history.len()}));
@@ -877,6 +906,7 @@ impl AgentLoop {
             }
             self.emit(AgentEvent::ToolStarted { call_id: id.clone(), tool: name.clone(), input: input.clone() });
             let (content, ok, summary, evidence_id) = self.run_one(id, name, input.clone());
+            self.emit(AgentEvent::Raw { kind: crate::raw::RawKind::ToolResult, call_id: Some(id.clone()), text: crate::raw::scrub(&content) });
             self.emit(AgentEvent::ToolFinished { call_id: id.clone(), tool: name.clone(), ok, summary, evidence_id });
             out.push(Block::ToolResult { tool_use_id: id.clone(), content, is_error: !ok });
         }
@@ -1310,6 +1340,9 @@ pub(crate) mod tests {
             if id == "look" && input.get("large").and_then(Value::as_bool) == Some(true) {
                 return Ok(ToolOutput::Value(json!({"content": "n".repeat(8000)})));
             }
+            if id == "look" && input.get("leak").and_then(Value::as_bool) == Some(true) {
+                return Ok(ToolOutput::Value(json!({"a": "y".repeat(300), "note": "password: hunter2"})));
+            }
             Ok(ToolOutput::Value(json!({"ran": id})))
         }
         fn journal(&self, kind: &str, entry: Value) {
@@ -1408,6 +1441,64 @@ pub(crate) mod tests {
         assert!(matches!(events.last(), Some(AgentEvent::TurnDone { input_tokens: 60, .. })));
         // cost known for the priced model id
         assert!(matches!(events.last(), Some(AgentEvent::TurnDone { cost_usd: Some(_), .. })));
+    }
+
+    /// #547: the raw stream gets each tool's result as the model was given it, in full (not the
+    /// one-line summary the chat shows) and with secrets hidden, before the tool is marked done.
+    #[test]
+    fn a_tool_result_reaches_the_raw_stream_in_full_and_redacted() {
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let turns = VecDeque::from([
+            turn(vec![Block::ToolUse { id: "t1".into(), name: "look".into(), input: json!({"leak": true}) }], StopReason::ToolUse),
+            turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn),
+        ]);
+        let slot = ModelSlot {
+            name: "Fake".into(),
+            model: Box::new(Scripted { turns, seen: Arc::default() }),
+            local: false,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 0,
+            tools: Default::default(),
+        };
+        let mut c = ApiConversation::start(host, vec![slot], LoopConfig { beginner: true, ..LoopConfig::default() }).unwrap();
+        c.send("look");
+        let events = drain_until_done(&mut c, |_, _| {});
+        let raw = events.iter().position(|e| matches!(e, AgentEvent::Raw { kind: crate::raw::RawKind::ToolResult, call_id: Some(id), .. } if id == "t1"));
+        let finished = events.iter().position(|e| matches!(e, AgentEvent::ToolFinished { call_id, .. } if call_id == "t1"));
+        assert!(raw.is_some() && raw < finished, "{events:?}");
+        let text = raw.and_then(|i| events.get(i)).map(|e| match e {
+            AgentEvent::Raw { text, .. } => text.clone(),
+            _ => String::new(),
+        });
+        let text = text.unwrap_or_default();
+        assert!(text.contains(&"y".repeat(300)), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+
+    /// #2251: a builder that uses all its steps ends its turn, so the build goes on to its checks;
+    /// a chat that does the same still says it stopped without an answer.
+    #[test]
+    fn a_builder_out_of_steps_ends_its_turn_and_a_chat_fails() {
+        for builder in [true, false] {
+            let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+            let looks = (0..3).map(|i| turn(vec![Block::ToolUse { id: format!("{i}"), name: "look".into(), input: json!({}) }], StopReason::ToolUse));
+            let script = Scripted { turns: looks.collect(), seen: Arc::default() };
+            let slot = ModelSlot {
+                name: "Fake".into(),
+                model: Box::new(script),
+                local: false,
+                effort: None,
+                max_turns: 2,
+                context_tokens: 0,
+                tools: Default::default(),
+            };
+            let mut c = ApiConversation::start(host, vec![slot], LoopConfig { lean_for_local: builder, ..Default::default() }).unwrap();
+            c.send("Build it");
+            let events = drain_until_done(&mut c, |_, _| {});
+            assert!(matches!(events.last(), Some(AgentEvent::TurnDone { .. })), "{events:?}");
+            assert_eq!(events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), !builder, "{events:?}");
+        }
     }
 
     /// #399: a model that never gets its code to compile kept going for 400 steps and 9.4M tokens.

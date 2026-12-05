@@ -30,8 +30,8 @@ pub struct GhidraSettings {
     pub language_id: Option<String>,
     /// A Ghidra compiler-spec id to pair with `language_id` (e.g. `gcc`, `default`, `windows`).
     pub compiler_spec: Option<String>,
-    /// Memory for Ghidra in GB (4 to 31). More makes its first look at a big program faster.
-    /// `None`: half this computer's memory.
+    /// Memory for Ghidra in GB (1 to 31). More makes its first look at a big program faster; less
+    /// keeps a small computer or container usable. `None`: half this computer's memory (4 to 31).
     pub memory_gb: Option<u64>,
 }
 
@@ -97,6 +97,9 @@ pub struct Settings {
     /// `system` (follow the system's light or dark appearance, the default), `studio` (dark) or
     /// `studio-light`.
     pub theme: String,
+    /// App zoom, independent of the OS display scale. Absent until explicitly set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_scale: Option<f32>,
     /// UI language (BCP 47), empty = system.
     pub language: String,
     pub first_run_done: bool,
@@ -159,11 +162,24 @@ pub struct BuildSettings {
     pub picture_good_enough: Option<f64>,
     /// Projects that may build at the same time; more wait their turn (at least 1).
     pub parallel: usize,
+    /// Hold every page of a website build to an accessibility floor of its own: controls without
+    /// a name, pictures with no `alt` attribute and a missing page language fail a claim even
+    /// when the original has them too. Off by default: then only what the build makes worse
+    /// than the original is flagged.
+    pub a11y_floor: bool,
 }
 
 impl Default for BuildSettings {
     fn default() -> Self {
-        BuildSettings { good_enough: 90.0, max_rounds: 6, web_widths: vec![1440, 768, 390], max_pages: 4, picture_good_enough: None, parallel: 2 }
+        BuildSettings {
+            good_enough: 90.0,
+            max_rounds: 6,
+            web_widths: vec![1440, 768, 390],
+            max_pages: 4,
+            picture_good_enough: None,
+            parallel: 2,
+            a11y_floor: false,
+        }
     }
 }
 
@@ -185,18 +201,44 @@ pub struct AssetSettings {
     /// The picture model, by its id in the asset table (`nano-banana-pro`, `flux-dev`…); `None` = the
     /// table's default.
     pub image_model: Option<String>,
+    /// The ComfyUI server pictures are made on when the picture model is `comfyui`.
+    pub comfyui: ComfyUiSettings,
 }
 
 impl Default for AssetSettings {
     fn default() -> Self {
-        AssetSettings { budget_usd: crate::workspace::ASSET_BUDGET_USD, image_model: None }
+        AssetSettings { budget_usd: crate::workspace::ASSET_BUDGET_USD, image_model: None, comfyui: ComfyUiSettings::default() }
     }
+}
+
+/// A ComfyUI server of the person's own: where it is, which checkpoint makes the pictures, and
+/// an optional API-format workflow file that replaces the built-in graph.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComfyUiSettings {
+    /// `http://host:port`. Empty = not set up.
+    pub address: String,
+    /// The checkpoint's file name as the server lists it.
+    pub checkpoint: String,
+    /// A workflow exported in API format; `None` = the built-in text-to-image graph.
+    pub workflow: Option<String>,
 }
 
 impl AssetSettings {
     /// The budget for a new project; a negative or non-number value gives the built-in default.
     pub fn budget(&self) -> f64 {
         if self.budget_usd.is_finite() && self.budget_usd >= 0.0 { self.budget_usd } else { crate::workspace::ASSET_BUDGET_USD }
+    }
+
+    /// Pictures come from the person's own ComfyUI server: it's the picture model, with the same
+    /// two fields the asset tools need before they send anything (an address and a checkpoint).
+    pub fn comfyui_ready(&self) -> bool {
+        self.comfyui_chosen() && !self.comfyui.address.trim().is_empty() && !self.comfyui.checkpoint.trim().is_empty()
+    }
+
+    /// ComfyUI is the picture model, set up or not.
+    pub fn comfyui_chosen(&self) -> bool {
+        self.image_model.as_deref() == Some(craft_anything_engines::assets::comfyui::ID)
     }
 }
 
@@ -207,6 +249,7 @@ impl Default for Settings {
             mode: Mode::Beginner,
             deep_mode: false,
             theme: "system".into(),
+            ui_scale: None,
             language: String::new(),
             first_run_done: false,
             engines: EngineSettings::default(),
@@ -318,9 +361,21 @@ pub fn read_settings(text: &str) -> Result<Settings, String> {
     table.try_into::<Settings>().map_err(|e| e.to_string())
 }
 
-/// Where settings, logs and the engine store live: `CRAFT_ANYTHING_CONFIG_DIR`, then a portable
-/// `portable.txt` marker next to the executable, then the platform config dir.
+static CONFIG_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Locks [`config_dir`] to an app-validated directory (such as a Nightly launch profile) for the
+/// lifetime of the process without mutating environment variables.
+pub fn set_config_dir_override(dir: PathBuf) -> Result<(), PathBuf> {
+    CONFIG_DIR_OVERRIDE.set(dir)
+}
+
+/// Where settings, logs and the engine store live: a process-locked override (Nightly profile),
+/// `CRAFT_ANYTHING_CONFIG_DIR`, then a portable `portable.txt` marker next to the executable,
+/// then the platform config dir.
 pub fn config_dir() -> PathBuf {
+    if let Some(dir) = CONFIG_DIR_OVERRIDE.get() {
+        return dir.clone();
+    }
     if let Some(dir) = std::env::var_os("CRAFT_ANYTHING_CONFIG_DIR") {
         return PathBuf::from(dir);
     }
@@ -360,10 +415,18 @@ impl Settings {
         v
     }
 
+    /// Whether `root` is already listed by the projects folder or one of `project_folders`
+    /// (either listed directly, or sitting directly inside one of them), using normalized paths.
+    pub fn lists_project(&self, root: &Path) -> bool {
+        let root = crate::workspace::normalized(root);
+        let parent = root.parent();
+        self.project_locations().into_iter().map(|l| crate::workspace::normalized(&l)).any(|l| l == root || parent == Some(l.as_path()))
+    }
+
     /// Keep a project started in a picked folder in the list. Returns whether the list changed:
     /// false when one of the locations already shows it (it is one, or sits directly in one).
     pub fn remember_project(&mut self, root: &Path) -> bool {
-        let shown = self.project_locations().iter().any(|l| l == root || root.parent() == Some(l.as_path()));
+        let shown = self.lists_project(root);
         if !shown {
             self.project_folders.push(root.to_path_buf());
         }
@@ -559,9 +622,32 @@ impl Settings {
         }
     }
 
-    /// The Java runtime Ghidra runs on (`None`: let Ghidra find its own).
+    /// Whether the Ghidra folder set in Settings selects an install other than `launcher`. Once a
+    /// guided setup has `launcher` ready, that folder would still win the search, so it stops
+    /// selecting anything (the other copy stays on disk). `engines_install` and the app's own
+    /// dialog ask this, so both switch to the same install.
+    pub fn ghidra_folder_selects_other(&self, launcher: &Path) -> bool {
+        self.engines.ghidra.install_dir.is_some() && self.ghidra_launcher().as_deref() != Some(launcher)
+    }
+
+    /// The one verdict on Ghidra that every listing shows (`engines_list`, the Settings page, the
+    /// doctor, `Requires::Ghidra`): usable or not, found where, on which Java. All four take
+    /// theirs from here, so none can disagree with what Deep mode does. A test session
+    /// (`engines.only_configured`) keeps to the settings and the store, as everywhere here.
+    pub fn ghidra_status(&self) -> craft_anything_engines::ghidra::get::GhidraStatus {
+        craft_anything_engines::ghidra::get::status_limited(
+            self.engines.ghidra.install_dir.as_deref(),
+            self.engines.ghidra.java_home.as_deref(),
+            &self.engine_store_dir(),
+            !self.engines.only_configured,
+        )
+    }
+
+    /// The Java runtime Ghidra runs on (`None`: let Ghidra find its own). The floor follows the
+    /// Ghidra that would run: a kept 12.1.4 takes the managed Java 21 beside a Java 25.
     pub fn ghidra_java(&self) -> Option<PathBuf> {
-        craft_anything_engines::ghidra::get::java_home(self.engines.ghidra.java_home.as_deref(), &self.engine_store_dir())
+        let launcher = self.ghidra_launcher();
+        craft_anything_engines::ghidra::get::java_home(launcher.as_deref(), self.engines.ghidra.java_home.as_deref(), &self.engine_store_dir())
     }
 
     /// Where an external engine is on this computer, honouring every setting that can name one:
@@ -633,6 +719,17 @@ fn read_waiting(path: &Path, waits: &[Duration], mut read: impl FnMut(&Path) -> 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn ui_scale_round_trips_without_migrating_older_settings() {
+        let old: super::Settings = toml::from_str("version = 1").unwrap();
+        assert_eq!(old.ui_scale, None);
+        assert!(!toml::to_string(&old).unwrap().contains("ui_scale"));
+
+        let saved = super::Settings { ui_scale: Some(1.5), ..old };
+        let reloaded: super::Settings = toml::from_str(&toml::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(reloaded.ui_scale, Some(1.5));
+    }
+
+    #[test]
     fn build_settings_have_safe_widths_and_old_configs_get_defaults() {
         let b = BuildSettings { web_widths: vec![10, 1280, 99_999, 375, 200], ..BuildSettings::default() };
         assert_eq!(b.widths(), [1280, 375], "widths a capture can't take are dropped");
@@ -680,6 +777,54 @@ auto_mode = true
         assert!(!text.contains("only_configured"), "{text}");
         let loaded: Settings = toml::from_str(&text).unwrap();
         assert!(!loaded.engines.only_configured);
+    }
+
+    /// The one verdict, everywhere: `ghidra_status` and `engine_path` agree on whether Ghidra is
+    /// usable and where it is, so no listing can contradict the Settings page or Deep mode. (The
+    /// `engines_list` tool takes both from the same calls, so it cannot drift apart.)
+    #[test]
+    fn the_ghidra_verdict_is_the_same_in_every_listing() {
+        use craft_anything_engines::ghidra::get::GhidraState;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Settings::default();
+        s.engines.store_dir = Some(dir.path().join("engines"));
+        s.engines.only_configured = true;
+        // Nothing set up: not found, and no listing claims otherwise.
+        assert_eq!(s.ghidra_status().state, GhidraState::NotFound, "{:?}", s.ghidra_status());
+        assert_eq!(s.engine_path("ghidra"), None);
+        // A managed 12.2 install with a good Java: ready, and both say the same launcher.
+        let launcher_name = if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" };
+        let managed = dir.path().join("engines").join("ghidra").join("ghidra_12.2_PUBLIC").join("support");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(managed.join(launcher_name), "").unwrap();
+        let jdk = dir.path().join("jdk-25");
+        std::fs::create_dir_all(jdk.join("bin")).unwrap();
+        std::fs::write(jdk.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }), "").unwrap();
+        std::fs::write(jdk.join("release"), "JAVA_VERSION=\"25.0.1\"\n").unwrap();
+        s.engines.ghidra.java_home = Some(jdk);
+        let st = s.ghidra_status();
+        assert_eq!(st.state, GhidraState::Ready, "{st:?}");
+        assert_eq!(st.install.as_ref().map(|i| i.launcher.as_path()), s.engine_path("ghidra").as_deref());
+        // A Java too old for this release doesn't hide the launcher (a listing still says where
+        // Ghidra is), but the state says Deep mode can't use it yet.
+        let old = dir.path().join("jdk-21");
+        std::fs::create_dir_all(old.join("bin")).unwrap();
+        std::fs::write(old.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }), "").unwrap();
+        std::fs::write(old.join("release"), "JAVA_VERSION=\"21.0.5\"\n").unwrap();
+        s.engines.ghidra.java_home = Some(old);
+        let st = s.ghidra_status();
+        assert_eq!(st.state, GhidraState::JavaTooOld, "{st:?}");
+        assert!(s.engine_path("ghidra").is_some(), "the launcher is still listed");
+        // A kept legacy install stays usable and says its real version — in a store of its own:
+        // with 12.2 beside it, the newest version wins and the Java floor follows it.
+        s.engines.store_dir = Some(dir.path().join("legacy-engines"));
+        s.engines.ghidra.install_dir = None;
+        let legacy = dir.path().join("legacy-engines").join("ghidra").join("ghidra_12.1.4_PUBLIC").join("support");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join(launcher_name), "").unwrap();
+        let st = s.ghidra_status();
+        assert_eq!(st.state, GhidraState::Legacy, "{st:?}");
+        assert_eq!(st.install.as_ref().unwrap().version_hint.as_ref().map(|v| v.to_string()).as_deref(), Some("12.1.4"));
     }
 
     #[test]
@@ -1176,13 +1321,21 @@ default = "Claude Code"
 
     #[test]
     fn projects_are_listed_from_more_folders_and_a_picked_one_is_remembered() {
-        let mut s = Settings { projects_dir: Some(PathBuf::from("/p")), ..Settings::default() };
-        assert_eq!(s.project_locations(), [PathBuf::from("/p")]);
+        let mut s = Settings { projects_dir: Some(PathBuf::from("/p/.")), ..Settings::default() };
+        assert_eq!(s.project_locations(), [PathBuf::from("/p/.")]);
         assert!(!s.remember_project(Path::new("/p/notes")), "already listed: it's in the projects folder");
         assert!(s.remember_project(Path::new("/work/mine")));
         assert!(!s.remember_project(Path::new("/work/mine")), "once");
-        s.project_folders.push(PathBuf::from("/p"));
-        assert_eq!(s.project_locations(), [PathBuf::from("/p"), PathBuf::from("/work/mine")], "each place once");
+        assert!(!s.remember_project(Path::new("/work/./mine/")), "normalized duplicate is not added again");
+        assert!(s.lists_project(Path::new("/p/notes")));
+        assert!(s.lists_project(Path::new("/work/mine")));
+        assert!(s.lists_project(Path::new("/work/./mine/")));
+        assert!(!s.lists_project(Path::new("/other/app")));
+        s.project_folders.push(PathBuf::from("/extra/./folder/"));
+        assert!(s.lists_project(Path::new("/extra/folder/demo")), "normalized stored project_folder matches child");
+        s.project_folders.pop();
+        s.project_folders.push(PathBuf::from("/p/."));
+        assert_eq!(s.project_locations(), [PathBuf::from("/p/."), PathBuf::from("/work/mine")], "each place once");
         // Saved and read back, with the answer about a picked folder's files.
         s.existing_files = Some(crate::workspace::ExistingFiles::StartFrom);
         let back = read_settings(&toml::to_string(&s).unwrap()).unwrap();

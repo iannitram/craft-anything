@@ -133,17 +133,17 @@ pub fn apple_date_iso(secs: f64) -> String {
     if !secs.is_finite() || secs.abs() > MAX_APPLE_DATE_SECS as f64 {
         return format!("{secs}");
     }
-    // Separate the fraction before adding the epoch offset, which would otherwise lose
-    // precision for small intervals. Microseconds avoid displaying the floating-point noise
-    // of contemporary dates as nanosecond precision. Floor keeps pre-epoch fractions in the
-    // preceding second.
-    let whole = secs.floor();
-    let mut micros = ((secs - whole) * 1_000_000.0).round() as u32;
-    let mut unix = whole as i64 + 978_307_200;
-    if micros == 1_000_000 {
-        unix += 1;
-        micros = 0;
-    }
+    // Split off the whole seconds before scaling, which would otherwise lose precision for
+    // small intervals. Microseconds avoid displaying the floating-point noise of contemporary
+    // dates as nanosecond precision. The fraction keeps its sign, so the microsecond count can
+    // be added to the epoch without borrowing across a second, and a fraction exactly between
+    // two microseconds takes the even one, as `datetime.timedelta` does: 2.5e-6 is 2 µs and
+    // -1.5e-6 is -2 µs. Rounding the signed count also carries 999_999.5 µs into the next
+    // second by itself.
+    let whole = secs.trunc();
+    let total = whole as i128 * 1_000_000 + ((secs - whole) * 1_000_000.0).round_ties_even() as i128 + 978_307_200 * 1_000_000;
+    let unix = total.div_euclid(1_000_000);
+    let micros = total.rem_euclid(1_000_000);
     let days = unix.div_euclid(86_400);
     let rem = unix.rem_euclid(86_400);
     // Civil date from days since 1970-01-01.

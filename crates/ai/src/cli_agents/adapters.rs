@@ -12,8 +12,10 @@ mod devin;
 mod dsh;
 mod grok;
 mod hermes;
+mod kimi_code;
 mod maki;
 mod opencode;
+mod zcode;
 pub use aider::Aider;
 pub use antigravity::Antigravity;
 pub use copilot::Copilot;
@@ -21,8 +23,10 @@ pub use devin::Devin;
 pub use dsh::DeepSeekHarness;
 pub use grok::Grok;
 pub use hermes::Hermes;
+pub use kimi_code::KimiCode;
 pub use maki::Maki;
 pub use opencode::OpenCode;
+pub use zcode::ZCode;
 
 /// What a run's arguments are built from.
 pub struct ArgsCx<'a> {
@@ -43,6 +47,10 @@ pub struct ArgsCx<'a> {
     /// Where the message was written, for an adapter that [reads it from a file](AgentAdapter::reads_message_file);
     /// None over SSH, or when the file couldn't be written, and the message goes in argv.
     pub message_file: Option<&'a Path>,
+    /// Where an adapter that [writes its own files for a run](AgentAdapter::run_files) puts them:
+    /// a folder of that run's own, which the caller deletes when the run is over. `None`: this
+    /// run keeps nothing, or the folder couldn't be made.
+    pub run_dir: Option<&'a Path>,
 }
 
 /// One way of driving an agent CLI.
@@ -205,14 +213,31 @@ pub trait AgentAdapter: Send + Sync {
     fn reads_message_file(&self) -> bool {
         false
     }
+    /// Whether a run of this adapter writes files of its own that must not outlive it: a tool
+    /// server given as a config file, or an overlay carrying the chosen model. When true, the
+    /// runner makes a private folder for the run and deletes it when the run is over — a stopped
+    /// run included — and hands its path over as [`ArgsCx::run_dir`]. `false`: nothing is written.
+    fn run_files(&self) -> bool {
+        false
+    }
     /// What goes in on stdin when [`prompt_on_stdin`](AgentAdapter::prompt_on_stdin) says so:
     /// the message, with the preamble in front for an agent that takes no separate one.
     fn stdin_text(&self, _preamble: &str, prompt: &str) -> String {
         prompt.to_string()
     }
-    /// The process for a local run of `program` (an adapter may clean its environment).
+    /// The process for a local run of `program` (an adapter may clean its environment). Its help
+    /// probe and connection test start the program this way too.
     fn process(&self, program: &str) -> Process {
         Process::new(program)
+    }
+    /// The arguments a connection test runs the program with, printing its first line.
+    fn version_args(&self) -> &'static [&'static str] {
+        &["--version"]
+    }
+    /// Refuse a run whose arguments (after `program`) the command line can't hold, for an agent
+    /// that only takes its message in argv, before anything starts (#402).
+    fn check_argv(&self, _program: &str, _args: &[String]) -> Result<(), ToolError> {
+        Ok(())
     }
     /// Whether it still names an account it was signed in to, so a sign-in that doesn't work any
     /// more has expired (or was signed out) rather than never happened.
@@ -223,6 +248,12 @@ pub trait AgentAdapter: Send + Sync {
     /// tell; leave version-only results unchanged and let the run report any sign-in problem.
     fn signed_in(&self, _program: &str) -> Option<bool> {
         None
+    }
+    /// What its sign-in check says: signed in or not, and, for an agent whose status says so,
+    /// whether it uses a plan or a key and which account (#170). The default knows only
+    /// [`signed_in`](AgentAdapter::signed_in).
+    fn sign_in(&self, program: &str) -> Option<crate::billing::SignIn> {
+        self.signed_in(program).map(crate::billing::SignIn::bare)
     }
     /// The plain-words fix when sign-in preflight or ACP startup fails. Login stays in the CLI.
     fn sign_in_fix(&self) -> Option<String> {
@@ -311,7 +342,8 @@ impl Default for AgentAdapters {
 }
 
 impl AgentAdapters {
-    /// The built-in coding agents, including the ACP-only Copilot and Grok Build adapters and Devin's.
+    /// The built-in coding agents, including the ACP-only Copilot, Grok Build and Kimi Code
+    /// adapters and Devin's.
     pub fn built_in() -> AgentAdapters {
         AgentAdapters {
             adapters: vec![
@@ -327,6 +359,8 @@ impl AgentAdapters {
                 Arc::new(Grok),
                 Arc::new(DeepSeekHarness),
                 Arc::new(Devin),
+                Arc::new(KimiCode),
+                Arc::new(ZCode::new()),
             ],
         }
     }
@@ -388,6 +422,10 @@ const CHANGING_TOOLS: &[&str] =
 /// Claude Code's tools that read files, refused outright in Clean room (#564): its defaults let it
 /// read in its own folder and refuse elsewhere only until a release or a setting changes that.
 const READING_TOOLS: &[&str] = &["Read", "Glob", "Grep", "LS", "NotebookRead"];
+
+/// How a Claude Code builder waits for the background subagents it started: Claude Code wakes it
+/// with each one's result, and after its last turn waits for them (`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`).
+const SUBAGENT_WAIT: &str = "While background subagents work, don't wait for them with sleep loops or by checking their output files, and don't keep your turn open for them: carry on with other work or end your turn. Each one's result comes back to you as a notification when it finishes, and the run waits for them.";
 
 /// Claude Code answering a question about a build: the builder's session copied
 /// (`--fork-session`) and the copy not kept, no tool server, and only Read, Glob and Grep (none in
@@ -486,7 +524,18 @@ impl AgentAdapter for ClaudeCode {
             return question_args(a, cx);
         }
         let mcp_json = json!({"mcpServers": {MCP_NAME: {"command": cx.mcp.command, "args": cx.mcp.args}}}).to_string();
-        a.extend(["-p".into(), "--output-format".into(), "stream-json".into(), "--verbose".into(), "--append-system-prompt".into(), cx.preamble.to_string()]);
+        // A builder with subagents was left to sleep in loops or poll their output files (#2428).
+        let preamble = if cx.builder && !cx.reads_checked {
+            format!(
+                "{}
+
+{SUBAGENT_WAIT}",
+                cx.preamble
+            )
+        } else {
+            cx.preamble.to_string()
+        };
+        a.extend(["-p".into(), "--output-format".into(), "stream-json".into(), "--verbose".into(), "--append-system-prompt".into(), preamble]);
         // Omit --model unless config.toml names one: users may have custom models configured in
         // Claude Code, and forcing a hardcoded default blocks them.
         if let Some(model) = cx.options.cli_model.as_deref().filter(|m| !m.trim().is_empty()) {
@@ -497,10 +546,12 @@ impl AgentAdapter for ClaudeCode {
         }
         // Deep builders keep subagents (#1105): a subagent has only these tools and the session's
         // permissions. Clean room leaves them out, since its reads must all reach our approval tool.
+        // ToolSearch reads nothing and grants nothing: it lets Claude Code load our tools' schemas
+        // when they're needed. Left out, every schema goes into every turn's context.
         let tools = match (cx.builder, cx.reads_checked) {
-            (true, false) => "Bash,PowerShell,Read,Write,Edit,MultiEdit,Glob,Grep,TodoWrite,NotebookEdit,Agent",
-            (true, true) => "Bash,PowerShell,Read,Write,Edit,MultiEdit,Glob,Grep,TodoWrite,NotebookEdit",
-            (false, _) => "",
+            (true, false) => "Bash,PowerShell,Read,Write,Edit,MultiEdit,Glob,Grep,TodoWrite,NotebookEdit,Agent,ToolSearch",
+            (true, true) => "Bash,PowerShell,Read,Write,Edit,MultiEdit,Glob,Grep,TodoWrite,NotebookEdit,ToolSearch",
+            (false, _) => "ToolSearch",
         };
         a.extend(["--tools".into(), tools.into()]);
         if cx.builder {
@@ -604,11 +655,13 @@ impl AgentAdapter for ClaudeCode {
                 p.saw_result = true;
                 p.cost_usd = v.get("total_cost_usd").and_then(Value::as_f64);
                 if let Some(u) = v.get("usage") {
+                    p.usage_reported = true;
                     p.input_tokens = u
                         .get("input_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0)
-                        .saturating_add(u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0));
+                        .saturating_add(u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0))
+                        .saturating_add(u.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0));
                     p.output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
                 }
                 if v.get("is_error").and_then(Value::as_bool).unwrap_or(false) && no_such_session(v) {
@@ -665,6 +718,12 @@ impl AgentAdapter for ClaudeCode {
     }
 
     fn signed_in(&self, program: &str) -> Option<bool> {
+        self.sign_in(program).map(|s| s.signed_in)
+    }
+
+    /// `claude auth status --json`, read for sign-in, plan or key, and account (see
+    /// [`crate::billing::claude_sign_in`]).
+    fn sign_in(&self, program: &str) -> Option<crate::billing::SignIn> {
         let out = match self.process(program).args(["auth", "status", "--json"]).timeout(Duration::from_secs(15)).stdout_cap(64 * 1024).run() {
             Ok(out) => out,
             Err(e) => {
@@ -687,11 +746,12 @@ impl AgentAdapter for ClaudeCode {
                 return None;
             }
         };
-        let signed = v.get("loggedIn").and_then(Value::as_bool);
+        let status = crate::billing::claude_sign_in(&v);
+        let signed = status.as_ref().map(|s| s.signed_in);
         if signed != Some(true) {
             log::debug!("claude auth status --json: exit {:?}, {} bytes on stdout, loggedIn: {signed:?}", out.code, text.len());
         }
-        signed
+        status
     }
 
     /// The account its `.claude.json` names (`oauthAccount`), kept there while the sign-in itself
@@ -909,11 +969,26 @@ impl AgentAdapter for Codex {
 
     /// Ask the selected CLI, not its auth file or keychain; discard raw status output.
     fn signed_in(&self, program: &str) -> Option<bool> {
+        self.sign_in(program).map(|s| s.signed_in)
+    }
+
+    /// `codex login status` names a ChatGPT sign-in or an API key, never an account.
+    fn sign_in(&self, program: &str) -> Option<crate::billing::SignIn> {
+        // `login status` knows only an OpenAI sign-in; another provider uses its own key (#2490).
+        if codex_has_another_provider() {
+            return None;
+        }
         let out = Process::new(program).args(["login", "status"]).timeout(Duration::from_secs(10)).stdout_cap(16 * 1024).run().ok()?;
-        codex_login_status(out.success, &out.stdout_text(), &out.stderr_text())
+        let (stdout, stderr) = (out.stdout_text(), out.stderr_text());
+        let signed_in = codex_login_status(out.success, &stdout, &stderr)?;
+        let billing = signed_in.then(|| crate::billing::codex_billing(&format!("{stdout}\n{stderr}"))).flatten();
+        Some(crate::billing::SignIn { signed_in, billing, account: None })
     }
 
     fn sign_in_fix(&self) -> Option<String> {
+        if codex_has_another_provider() {
+            return Some("Codex's config.toml picks another model provider: check that provider's API key, then test it again in Settings → AI.".into());
+        }
         Some("Run the selected Codex program with `login` in a terminal, choose Sign in with ChatGPT, then test it again in Settings → AI.".into())
     }
 
@@ -1043,6 +1118,7 @@ impl AgentAdapter for Codex {
             ("turn.completed", _) => {
                 p.saw_result = true;
                 if let Some(u) = v.get("usage") {
+                    p.usage_reported = true;
                     p.input_tokens = p.input_tokens.saturating_add(u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0));
                     p.output_tokens = p.output_tokens.saturating_add(u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0));
                 }
@@ -1088,6 +1164,20 @@ fn codex_models(json: &str) -> Vec<String> {
     c.models.retain(|m| m.visibility == "list" && !m.slug.trim().is_empty());
     c.models.sort_by_key(|m| m.priority);
     c.models.into_iter().map(|m| m.slug).collect()
+}
+
+/// Whether the `config.toml` in Codex's home (`$CODEX_HOME`, else `~/.codex`) picks another provider.
+fn codex_has_another_provider() -> bool {
+    let home = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from).or_else(|| dirs::home_dir().map(|h| h.join(".codex")));
+    home.and_then(|h| std::fs::read_to_string(h.join("config.toml")).ok()).is_some_and(|c| codex_uses_another_provider(&c))
+}
+
+/// Whether Codex's `config.toml` picks a model provider other than OpenAI, in the profile it
+/// selects or at its top level.
+fn codex_uses_another_provider(config: &str) -> bool {
+    let Ok(doc) = config.parse::<toml::Table>() else { return false };
+    let profile = doc.get("profile").and_then(toml::Value::as_str).and_then(|p| doc.get("profiles")?.get(p)?.get("model_provider"));
+    profile.or_else(|| doc.get("model_provider")).and_then(toml::Value::as_str).is_some_and(|p| p != "openai")
 }
 
 /// Unknown output (including future CLI formats) is not a claim that the account is connected.
@@ -1186,6 +1276,7 @@ impl AgentAdapter for GeminiCli {
             "result" => {
                 p.saw_result = true;
                 if let Some(st) = v.get("stats") {
+                    p.usage_reported = true;
                     p.input_tokens = st.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                     p.output_tokens = st.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
                 }
@@ -1356,7 +1447,20 @@ mod codex_model_tests {
 
 #[cfg(test)]
 mod codex_login_tests {
-    use super::codex_login_status;
+    use super::{codex_login_status, codex_uses_another_provider};
+
+    /// #2490: a Codex set up with another provider reads as signed out to `codex login status`.
+    #[test]
+    fn only_codex_with_another_provider_skips_the_sign_in_check() {
+        let other = "model_provider = \"proxy\"\n[model_providers.proxy]\nbase_url = \"https://example.invalid/v1\"\n";
+        assert!(codex_uses_another_provider(other));
+        assert!(!codex_uses_another_provider("model = \"gpt-5\"\n"), "no provider is OpenAI's");
+        assert!(!codex_uses_another_provider("model_provider = \"openai\"\n"));
+        assert!(!codex_uses_another_provider("model_provider = [\n"), "a config Codex can't read either");
+        let profiles = "model_provider = \"proxy\"\nprofile = \"work\"\n[profiles.work]\nmodel_provider = \"openai\"\n";
+        assert!(!codex_uses_another_provider(profiles), "the selected profile's provider wins");
+        assert!(codex_uses_another_provider("profile = \"local\"\n[profiles.local]\nmodel_provider = \"ollama\"\n"));
+    }
 
     #[test]
     fn login_status_reads_both_streams_without_inferring_success_from_exit_alone() {

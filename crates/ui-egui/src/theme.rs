@@ -281,17 +281,21 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// The medium and semibold families: Figtree's own weight first, then a script's bold face from
-/// craft-fonts where it has one, then the whole proportional stack. Without the bold fallback a
-/// heading in Japanese or Chinese fell back to that script's regular face, so it looked lighter
-/// than the Latin beside it (#1808).
+/// The medium and semibold families: Figtree's own weight first, then the app's own faces, then a
+/// script's bold face from craft-fonts where it has one, then the craft-fonts regular faces.
+/// Without the bold fallback a heading in Japanese or Chinese fell back to that script's regular
+/// face, so it looked lighter than the Latin beside it (#1808). The app's own faces go before the
+/// bold ones because the Japanese and Chinese faces also carry Cyrillic and Greek, at full width:
+/// ahead of egui's own face, a Russian label came out half as wide again.
 fn weighted_families(base: &[String], bold: &[String]) -> Vec<(FontFamily, Vec<String>)> {
+    let (craft, own): (Vec<&String>, Vec<&String>) = base.iter().partition(|n| n.starts_with("craft:"));
     [("medium", "Figtree-Medium"), ("semibold", "Figtree-SemiBold")]
         .into_iter()
         .map(|(fam, primary)| {
             let mut stack = vec![primary.to_owned()];
+            stack.extend(own.iter().map(|n| (*n).clone()));
             stack.extend(bold.iter().cloned());
-            stack.extend(base.iter().cloned());
+            stack.extend(craft.iter().map(|n| (*n).clone()));
             (FontFamily::Name(fam.into()), stack)
         })
         .collect()
@@ -370,6 +374,16 @@ pub mod space {
     pub const XL: f32 = 24.0;
     pub const XXL: f32 = 32.0;
 }
+
+/// Logical widths at which Settings can keep its rail, control rows and label columns.
+pub mod breakpoint {
+    pub const SETTINGS_RAIL: f32 = 720.0;
+    pub const SETTINGS_CONTROLS: f32 = 400.0;
+    pub const SETTINGS_LABELS: f32 = 560.0;
+}
+
+/// Extra horizontal room reserved beside the scrolling Settings content.
+pub const SETTINGS_CONTENT_INSET: f32 = 14.0;
 
 /// Icon sizes.
 pub mod icon {
@@ -520,6 +534,9 @@ const SCROLL_THUMB_AT_REST: f32 = 0.5;
 /// How far one notch of the mouse wheel scrolls, in points. egui's own step is 40, which takes
 /// two or three turns for what a browser scrolls in one; it still eases to the new place.
 pub const WHEEL_STEP: f32 = 100.0;
+
+/// The default Project prompt viewport cap in a short pane, in points.
+pub const PROMPT_VIEWPORT_FLOOR: f32 = 208.0;
 
 /// Apply a theme: its colours, and the one set of text sizes and spacing both modes use.
 pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
@@ -927,17 +944,19 @@ mod tests {
     /// Japanese or Chinese headings aren't lighter than the Latin beside them.
     #[test]
     fn a_heading_takes_a_scripts_bold_face_before_its_regular_one() {
-        let base = vec!["Figtree".to_string(), "craft:japanese:regular".to_string()];
+        let base = vec!["Figtree".to_string(), "Ubuntu-Light".to_string(), "craft:japanese:regular".to_string()];
         let bold = vec!["craft:japanese:bold".to_string()];
         let families = weighted_families(&base, &bold);
         let stack = |name: &str| {
             families.iter().find(|(f, _)| f == &FontFamily::Name(name.into())).map(|(_, s)| s.clone()).unwrap_or_else(|| panic!("{name} is installed"))
         };
-        assert_eq!(stack("semibold"), ["Figtree-SemiBold", "craft:japanese:bold", "Figtree", "craft:japanese:regular"]);
-        assert_eq!(stack("medium"), ["Figtree-Medium", "craft:japanese:bold", "Figtree", "craft:japanese:regular"]);
+        // egui's own face (Cyrillic, Greek) stays ahead of the Japanese bold, which has full-width
+        // Cyrillic of its own.
+        assert_eq!(stack("semibold"), ["Figtree-SemiBold", "Figtree", "Ubuntu-Light", "craft:japanese:bold", "craft:japanese:regular"]);
+        assert_eq!(stack("medium"), ["Figtree-Medium", "Figtree", "Ubuntu-Light", "craft:japanese:bold", "craft:japanese:regular"]);
         // Without a bold face the stack is what it always was.
         let regular_only = weighted_families(&base, &[]);
-        assert_eq!(regular_only[1].1, ["Figtree-SemiBold", "Figtree", "craft:japanese:regular"]);
+        assert_eq!(regular_only[1].1, ["Figtree-SemiBold", "Figtree", "Ubuntu-Light", "craft:japanese:regular"]);
     }
 
     #[test]

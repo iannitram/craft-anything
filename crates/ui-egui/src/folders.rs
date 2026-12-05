@@ -8,7 +8,7 @@ use crate::theme::{self, Tokens};
 use crate::{CraftApp, Pick, widgets};
 use craft_anything_ai::rebuild::stacks;
 use craft_anything_engine::workspace::{self, ExistingFiles, FolderState, Workspace};
-use egui::{RichText, Ui, Vec2};
+use egui::{RichText, Ui};
 use std::path::PathBuf;
 
 /// The Make screen's "Saved in" line: the folder the project will be in, and a way to pick another.
@@ -38,17 +38,17 @@ pub fn make_line(app: &mut CraftApp, ui: &mut Ui) {
         ui.add_space(theme::space::XL);
         if let Some(how) = how {
             ui.label(RichText::new(how).size(theme::SMALL).color(t.text_dim));
-            if widgets::link(ui, "Change").clicked() {
+            if widgets::link_sized(ui, "Change…", theme::SMALL).clicked() {
                 app.state.modal = Some(Modal::ExistingFiles);
             }
             ui.label(RichText::new("·").size(theme::SMALL).color(t.text_faint));
         }
-        if widgets::link(ui, if picked { "Pick another folder…" } else { "Choose a folder…" }).clicked() {
+        if widgets::link_sized(ui, if picked { "Pick another folder…" } else { "Choose a folder…" }, theme::SMALL).clicked() {
             app.pick(Pick::ProjectFolder);
         }
         if picked {
             ui.label(RichText::new("·").size(theme::SMALL).color(t.text_faint));
-            if widgets::link(ui, "Use the projects folder").clicked() {
+            if widgets::link_sized(ui, "Use the projects folder", theme::SMALL).clicked() {
                 clear(app);
             }
         }
@@ -145,7 +145,6 @@ fn choose(app: &mut CraftApp, choice: ExistingFiles) {
 /// "This folder already has files": the app itself, or material to start from.
 pub fn existing_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     let t = Tokens::get(ui.ctx());
-    ui.set_width(560.0);
     let Some(folder) = app.state.make.folder.clone() else {
         *close = true;
         return;
@@ -160,31 +159,24 @@ pub fn existing_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     ui.label(RichText::new(tr("How should the builder use them?")).color(t.text));
     ui.add_space(theme::space::MD);
     let current = app.state.make.existing;
-    let size = Vec2::new(268.0, 168.0);
+    let tiles = [
+        widgets::Tile {
+            icon: "code",
+            label: "They're my app: edit them in place",
+            blurb: "The builder works on these files directly and keeps what works. Craft Anything adds a few records of its own beside them.",
+            on: current == Some(ExistingFiles::Edit),
+        },
+        widgets::Tile {
+            icon: "layers",
+            label: "Start from them",
+            blurb: "The builder reads them (code, notes, pictures) and builds the app in a new app folder beside them. Your files stay as they are.",
+            on: current == Some(ExistingFiles::StartFrom),
+        },
+    ];
     let mut chosen = None;
-    ui.horizontal(|ui| {
-        let edit = widgets::choice_tile(
-            ui,
-            size,
-            "code",
-            "They're my app: edit them in place",
-            "The builder works on these files directly and keeps what works. Craft Anything adds a few records of its own beside them.",
-            current == Some(ExistingFiles::Edit),
-        );
-        if edit.clicked() {
-            chosen = Some(ExistingFiles::Edit);
-        }
-        let start = widgets::choice_tile(
-            ui,
-            size,
-            "layers",
-            "Start from them",
-            "The builder reads them (code, notes, pictures) and builds the app in a new app folder beside them. Your files stay as they are.",
-            current == Some(ExistingFiles::StartFrom),
-        );
-        if start.clicked() {
-            chosen = Some(ExistingFiles::StartFrom);
-        }
+    ui.scope(|ui| {
+        ui.set_max_width(546.0);
+        chosen = widgets::choice_tiles(ui, &tiles, 2, 72.0).map(|i| if i == 0 { ExistingFiles::Edit } else { ExistingFiles::StartFrom });
     });
     ui.add_space(theme::space::MD);
     let mut remember = app.state.make.remember_existing;
@@ -229,9 +221,185 @@ impl CraftApp {
     }
 
     /// Settings: stop listing a folder's projects (nothing is deleted).
+    ///
+    /// If the currently open project is no longer listed under `projects_dir` or any remaining
+    /// `project_folders` entry, close it and return to Home so closing/restarting the app does not
+    /// restore it through `last_project` and silently add it back to `project_folders` (#2340).
     pub fn remove_project_folder(&mut self, folder: &std::path::Path) {
-        self.settings.project_folders.retain(|f| f != folder);
+        let target = workspace::normalized(folder);
+        self.settings.project_folders.retain(|f| workspace::normalized(f) != target);
+        if let Some(ws) = self.workspace.as_ref().filter(|ws| !self.settings.lists_project(&ws.root)) {
+            let root = ws.root.clone();
+            let typed = (std::mem::take(&mut self.state.project_input), std::mem::take(&mut self.state.project_attachments));
+            if !typed.0.trim().is_empty() || !typed.1.is_empty() {
+                self.state.unsent.insert(root, typed);
+            }
+            self.workspace = None;
+            self.preview = None;
+            self.state.feed.clear();
+            if self.state.screen == crate::state::Screen::Project {
+                self.state.screen = crate::state::Screen::Home;
+            }
+        }
         self.settings_changed();
         self.refresh_projects();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::demo;
+    use crate::state::Screen;
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+
+    struct MemStorage(std::collections::HashMap<String, String>);
+    impl eframe::Storage for MemStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&mut self) {}
+    }
+
+    fn store_prefs(prefs: &crate::Prefs) -> MemStorage {
+        let mut s = MemStorage(std::collections::HashMap::new());
+        s.0.insert(crate::PREFS_KEY.into(), serde_json::to_string(prefs).unwrap());
+        s
+    }
+
+    fn make_app(default_projects: &std::path::Path, folders: Vec<std::path::PathBuf>) -> crate::CraftApp {
+        let engine = demo::engine(craft_anything_engine::Mode::Beginner, true);
+        {
+            let mut s = engine.session();
+            s.settings.projects_dir = Some(default_projects.to_path_buf());
+            s.settings.project_folders = folders;
+        }
+        let mut app = demo::app(engine);
+        app.settings.projects_dir = Some(default_projects.to_path_buf());
+        app
+    }
+
+    /// #2340: clicking "Stop listing" on the active external project (or the listed parent folder
+    /// containing it) closes the now-unlisted project so a restart does not reopen and re-add it,
+    /// while stopping an unrelated folder leaves a project inside `projects_dir` open.
+    #[test]
+    fn stopping_a_listed_project_folder_closes_unlisted_active_project_and_stays_unlisted_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_projects = dir.path().join("default-projects");
+        let external_parent = dir.path().join("external");
+        let ws = Workspace::create(&external_parent, "Picked", "Build a clock", TargetRef::None).unwrap();
+
+        // Direct project folder listed and open: "Stop listing" (even via a non-normalized path)
+        // closes it, clears preview/feed, stashes unsent input without leaking it to a new project,
+        // and clears `last_project`.
+        let mut app = make_app(&default_projects, Vec::new());
+        app.open_workspace(ws.clone());
+        assert_eq!(app.state.screen, Screen::Project);
+        assert!(app.settings.project_folders.contains(&ws.root), "opening an external project lists it");
+        app.preview = Some("http://127.0.0.1:4321".into());
+        app.state.feed.push(crate::state::FeedItem::User(crate::state::UserItem::Text("Hello P".into())));
+        app.state.project_input = "draft for P".into();
+
+        app.remove_project_folder(&ws.root.join("."));
+        assert!(!app.settings.project_folders.contains(&ws.root), "removed from project_folders via normalized match");
+        assert!(app.workspace.is_none(), "unlisted open project is closed");
+        assert!(app.preview.is_none(), "preview cleared when open project closes");
+        assert!(app.state.feed.is_empty(), "feed cleared when open project closes");
+        assert!(app.state.project_input.is_empty(), "project_input cleared so it cannot leak into another project");
+        assert_eq!(app.state.unsent.get(&ws.root).map(|(t, _)| t.as_str()), Some("draft for P"), "unsent draft preserved for P");
+        assert_eq!(app.state.screen, Screen::Home, "closing the open project returns to Home");
+        let saved_prefs = app.prefs();
+        assert_eq!(saved_prefs.last_project, None, "prefs no longer point at the unlisted project");
+
+        let saved_store = store_prefs(&saved_prefs);
+        let mut restarted = make_app(&default_projects, app.settings.project_folders.clone());
+        restarted.load_prefs(Some(&saved_store));
+        assert!(!restarted.settings.project_folders.contains(&ws.root), "restart must not re-add P");
+        assert!(restarted.workspace.is_none());
+
+        // Listed parent folder removed while a child project is open on another screen (e.g. Ask):
+        // closes the child workspace without forcibly overriding the active non-Project screen.
+        let mut parent_app = make_app(&default_projects, vec![external_parent.clone()]);
+        parent_app.open_workspace(ws.clone());
+        parent_app.state.screen = Screen::Ask;
+        assert_eq!(parent_app.settings.project_folders, vec![external_parent.clone()]);
+        parent_app.remove_project_folder(&external_parent);
+        assert!(parent_app.workspace.is_none(), "removing listed parent closes active child project");
+        assert_eq!(parent_app.state.screen, Screen::Ask, "non-Project screen is preserved");
+
+        // Removing an unrelated external folder keeps an active project inside `projects_dir` open.
+        let default_ws = Workspace::create(&default_projects, "Default", "Build a timer", TargetRef::None).unwrap();
+        let mut keep_app = make_app(&default_projects, vec![external_parent.clone()]);
+        keep_app.open_workspace(default_ws.clone());
+        keep_app.remove_project_folder(&external_parent);
+        assert_eq!(keep_app.workspace.as_ref().map(|w| &w.root), Some(&default_ws.root));
+        assert_eq!(keep_app.state.screen, Screen::Project);
+    }
+
+    /// #2340: if `project_folders` was edited out of `config.toml` while UI prefs still hold
+    /// `last_project`, startup restore must not silently re-add the unlisted project to
+    /// `project_folders` or the sidebar project list (even after `refresh_projects` finishes),
+    /// whereas a still-listed project is shown in the sidebar and explicit `open_workspace` still
+    /// adds an external project back.
+    #[test]
+    fn restoring_last_project_does_not_relist_unlisted_project_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_projects = dir.path().join("default-projects");
+        let external_parent = dir.path().join("external");
+        let ws = Workspace::create(&external_parent, "Picked", "Build a clock", TargetRef::None).unwrap();
+        let listed_ws = Workspace::create(&default_projects, "Listed", "Build a timer", TargetRef::None).unwrap();
+
+        let mut app = make_app(&default_projects, Vec::new());
+        let mut stale_prefs = app.prefs();
+        stale_prefs.last_project = Some(ws.root.clone());
+        let stale_store = store_prefs(&stale_prefs);
+
+        app.load_prefs(Some(&stale_store));
+        assert!(!app.settings.project_folders.contains(&ws.root), "stale last_project must not re-add an unlisted folder");
+        assert!(!app.projects.iter().any(|p| p.root == ws.root), "unlisted project is not inserted back into sidebar list");
+
+        // Running `refresh_projects()` (`Done::Projects`) must also keep the unlisted workspace out
+        // of `app.projects`.
+        app.refresh_projects();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut drained = false;
+        while std::time::Instant::now() < deadline {
+            let finished = app.jobs.poll();
+            if !finished.is_empty() {
+                for f in finished {
+                    app.handle_done(f);
+                }
+                drained = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(drained, "refresh_projects job completed");
+        assert!(!app.projects.iter().any(|p| p.root == ws.root), "Done::Projects must not re-insert unlisted workspace into sidebar");
+
+        // Restoring a project that IS still listed puts it into `app.projects` immediately.
+        let mut listed_app = make_app(&default_projects, Vec::new());
+        let mut listed_prefs = listed_app.prefs();
+        listed_prefs.last_project = Some(listed_ws.root.clone());
+        let listed_store = store_prefs(&listed_prefs);
+        listed_app.load_prefs(Some(&listed_store));
+        assert!(listed_app.projects.iter().any(|p| p.root == listed_ws.root), "listed project restored on startup appears in sidebar");
+
+        // Explicitly opening the external project again still remembers it in `project_folders`.
+        app.open_workspace(ws.clone());
+        assert!(app.settings.project_folders.contains(&ws.root));
+        assert_eq!(app.workspace.as_ref().map(|w| &w.root), Some(&ws.root));
+
+        // Stale `Done::Projects` snapshot arriving after "Stop listing" must not put the unlisted
+        // folder's project back into `app.projects`, while still keeping listed projects visible.
+        app.remove_project_folder(&ws.root);
+        app.handle_done(crate::jobs::Finished { job: 99, result: Ok(crate::Done::Projects(vec![ws.clone(), listed_ws.clone()])) });
+        assert!(!app.projects.iter().any(|p| p.root == ws.root), "stale Done::Projects snapshot must not re-add unlisted project");
+        assert!(app.projects.iter().any(|p| p.root == listed_ws.root), "still-listed project remains in sidebar");
     }
 }

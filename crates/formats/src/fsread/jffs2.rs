@@ -57,12 +57,32 @@ pub fn read(data: &[u8], limits: &Limits) -> FsImage {
                 img.complete = false;
                 break;
             }
-            // Skip 0xff erase padding / zeros to the next aligned node, else give up.
+            // Skip 0xff erase padding / zeros to the next aligned node.
             let skip = data.get(pos..).map(|s| s.iter().take(1 << 20).take_while(|&&b| b == 0xff || b == 0).count()).unwrap_or(0);
-            if skip == 0 {
-                break;
+            if skip > 0 {
+                pos = (pos + skip + 3) & !3;
+                continue;
             }
-            pos = (pos + skip + 3) & !3;
+            // Unrecognised bytes (a partially written or damaged node, bad-block
+            // markers, random data in a dump): do not stop the scan. Report the
+            // damage, flag the image incomplete, and resynchronise to the next
+            // 4-byte-aligned occurrence of the JFFS2 magic, bounded by end of
+            // data, so later erase blocks can still be recovered.
+            img.warn("jffs2: unrecognized byte, resynchronising");
+            img.complete = false;
+            let mut next = None;
+            let mut q = (pos / 4 + 1) * 4;
+            while q + 2 <= data.len() {
+                if u16_at(q) == Some(0x1985) {
+                    next = Some(q);
+                    break;
+                }
+                q += 4;
+            }
+            match next {
+                Some(n) if n > pos => pos = n,
+                _ => break,
+            }
             continue;
         }
         let nodetype = u16_at(pos + 2).unwrap_or(0);

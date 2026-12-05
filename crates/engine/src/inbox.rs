@@ -9,11 +9,13 @@
 //! join.
 
 use crate::project::write_atomic;
-use craft_anything_evidence::ToolError;
+use craft_anything_evidence::{ErrorCode, ToolError};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod delivery;
 
 /// The session's inbox folder (kept in `Session::ext`). Set by `mcp --inbox <dir>` or by the
 /// workflow that runs the in-process agent.
@@ -83,6 +85,12 @@ pub struct Inbox {
     dir: PathBuf,
 }
 
+pub(crate) enum SubmissionStatus {
+    Delivered,
+    Waiting,
+    Withdrawn,
+}
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn now_ms() -> u64 {
@@ -98,6 +106,110 @@ pub fn next_counter() -> u64 {
 /// Ids are `[0-9a-z-]` only, so they are always safe as file names.
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn no_longer_waiting() -> ToolError {
+    ToolError::new(ErrorCode::NotFound, "This question is no longer waiting.").with_remediation("Keep your reply and answer a new request from the builder.")
+}
+
+fn request_entry_exists(path: &Path) -> Result<bool, ToolError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(ToolError::io(path.display(), error)),
+    }
+}
+
+/// The caller holds the request lock. If the directory cannot unlink the request, its
+/// writable handle can still leave an empty, synced tombstone that no submitter can parse.
+fn withdraw_request(path: &Path, request: &std::fs::File) -> Result<(), ToolError> {
+    let removal_error = match std::fs::remove_file(path) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !request_entry_exists(path)? => return Ok(()),
+        Err(error) => error,
+    };
+    request.set_len(0).and_then(|()| request.sync_all()).map_err(|error| {
+        let mut error = ToolError::io(path.display(), error);
+        error.message = format!("This question could not be withdrawn: {}", error.message);
+        error.with_remediation(format!(
+            "Removing the request also failed: {removal_error}. It may still be waiting. Restore access to the inbox and withdraw it before submitting another reply."
+        ))
+    })
+}
+
+fn read_answer(path: &Path) -> Result<Option<Answer>, ToolError> {
+    read_answer_using(path, |path| craft_anything_platform::fs::read_file_capped(path, MAX_ANSWER_BYTES))
+}
+
+fn read_answer_using(path: &Path, read: impl FnOnce(&Path) -> Result<Vec<u8>, ToolError>) -> Result<Option<Answer>, ToolError> {
+    let unreadable = |mut error: ToolError| {
+        // The entry exists even when its link target disappeared. NotFound is reserved for
+        // withdrawal at the submission boundary, so callers must not swallow this failure.
+        if error.code == ErrorCode::NotFound {
+            error = ToolError::new(ErrorCode::FileError, error.message);
+        }
+        error.with_remediation("Make the saved answer readable before retrying. This submission has not changed it.")
+    };
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unreadable(ToolError::io(path.display(), error))),
+    };
+    // A directory contains no decoded answer; the existing atomic delivery will reject it.
+    if metadata.is_dir() {
+        return Ok(None);
+    }
+    let bytes = match read(path) {
+        Ok(bytes) => bytes,
+        // A waiter may remove an answer between its metadata check and this bounded read.
+        // Only a vanished entry is absence; a dangling link or other read failure stays an
+        // error. The caller can then recheck the receipt confirmed before consumption.
+        Err(error) if error.code == ErrorCode::NotFound && !request_entry_exists(path)? => return Ok(None),
+        Err(error) => return Err(unreadable(error)),
+    };
+    Ok(serde_json::from_slice(&bytes).ok())
+}
+
+/// Bound serialization as well as reading: successfully published answers must be readable,
+/// and rejecting an oversized answer must not first allocate its entire encoded JSON.
+fn encode_answer(answer: &Answer) -> Result<Vec<u8>, ToolError> {
+    struct Bounded(Vec<u8>);
+    impl std::io::Write for Bounded {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.0.len().checked_add(bytes.len()).is_none_or(|length| length as u64 > MAX_ANSWER_BYTES) {
+                return Err(std::io::Error::other("The answer exceeds its saved size limit."));
+            }
+            self.0.try_reserve(bytes.len()).map_err(std::io::Error::other)?;
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut encoded = Bounded(Vec::new());
+    serde_json::to_writer(&mut encoded, answer).map_err(|_| {
+        ToolError::new(ErrorCode::OverLimit, "This answer is too large to save safely.")
+            .with_remediation("Keep a copy and shorten the reply before sending it.")
+    })?;
+    Ok(encoded.0)
+}
+
+// A second submitter should report a busy request instead of waiting indefinitely for the
+// first. The waiter itself must let an already accepted submission finish before withdrawing.
+const ANSWER_LOCK_WAIT: Duration = Duration::from_secs(2);
+const WAIT_READ_RETRY: Duration = Duration::from_secs(2);
+const WAIT_FINALIZATION_RETRY: Duration = Duration::from_secs(2);
+const LOCK_POLL: Duration = Duration::from_millis(5);
+const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
+const MAX_ANSWER_BYTES: u64 = 64 * 1024 * 1024;
+
+fn retry_wait_read(error: &ToolError, since: &mut Option<Instant>) -> bool {
+    // The shared file readers retain an error code, not its OS ErrorKind. Access failures
+    // may clear (including Windows sharing violations), but never get the whole ask budget.
+    // Content, identity, format and size failures require repair instead of another read.
+    matches!(error.code, ErrorCode::FileError | ErrorCode::NoPermission) && since.get_or_insert_with(Instant::now).elapsed() < WAIT_READ_RETRY
 }
 
 impl Inbox {
@@ -116,6 +228,69 @@ impl Inbox {
         Ok(self.dir.join(format!("{id}.{suffix}.json")))
     }
 
+    fn request_lock_path(&self, id: &str) -> Result<PathBuf, ToolError> {
+        Ok(self.path(id, "request")?.with_extension("lock"))
+    }
+
+    fn open_request_lock(&self, id: &str) -> Result<std::fs::File, ToolError> {
+        // Older pending requests have no sidecar yet. The caller has opened their existing
+        // data file and must recheck it after locking; request IDs are never reused.
+        craft_anything_platform::fs::open_lock_file(&self.request_lock_path(id)?, true)
+    }
+
+    fn open_request_files(&self, id: &str, path: &Path) -> Result<(std::fs::File, std::fs::File), ToolError> {
+        let request = craft_anything_platform::fs::open_lock_file(path, false)?;
+        let coordination = self.open_request_lock(id)?;
+        Ok((request, coordination))
+    }
+
+    /// Only an absent entry or a synced empty tombstone proves withdrawal. A failed read
+    /// (including a Windows data-file lock held by an older client) is not that proof.
+    pub(crate) fn request_withdrawn(&self, id: &str) -> Result<bool, ToolError> {
+        let path = self.path(id, "request")?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Ok(metadata.len() == 0),
+            Ok(_) => Err(ToolError::invalid("This question isn't a regular request file.")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(ToolError::io(path.display(), error)),
+        }
+    }
+
+    /// Call only after the request is gone or tombstoned. A contender with the old handle,
+    /// or a newly created sidecar, still has to observe that irreversible terminal state.
+    fn clear_request_lock(&self, id: &str) {
+        let Ok(path) = self.request_lock_path(id) else { return };
+        if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("Couldn't remove a finished question's lock: {}", ToolError::io(path.display(), error).message);
+        }
+    }
+
+    fn answer_open_error(&self, id: &str, answer: &Answer, receipt: Option<&delivery::Receipt>, error: ToolError) -> Result<(), ToolError> {
+        // Windows can report delete-pending as an open error while a prior handle remains.
+        // Confirmed delivery still makes this exact retry successful, whatever that error was.
+        if self.already_published(id, answer, receipt)? {
+            return delivery::sync_directory(&self.dir);
+        }
+        if matches!(self.request_withdrawn(id), Ok(true)) {
+            return Err(no_longer_waiting());
+        }
+        Err(error)
+    }
+
+    fn retire_failed_wait(&self, id: &str, path: &Path, request: &std::fs::File, mut error: ToolError) -> ToolError {
+        let outcome = match withdraw_request(path, request) {
+            Ok(()) => {
+                self.clear_request_lock(id);
+                "The waiting question was withdrawn. Its answer and delivery files were kept unchanged for recovery.".to_string()
+            }
+            Err(withdrawal) => format!("The question could not be withdrawn: {} Restore access to the inbox before answering it.", withdrawal.for_people()),
+        };
+        let guidance = error.remediation.take().map_or_else(|| outcome.clone(), |previous| format!("{previous} {outcome}"));
+        error.with_remediation(guidance)
+    }
+
     /// Post a request; returns its id.
     pub fn post(
         &self,
@@ -131,6 +306,10 @@ impl Inbox {
         let id = format!("{}-{}-{n}", now_ms(), std::process::id());
         let req = Request { id: id.clone(), kind, title: title.to_string(), detail: detail.to_string(), choices, allow_text, action, created_ms: now_ms() };
         let bytes = serde_json::to_vec_pretty(&req).map_err(|e| ToolError::internal(e.to_string()))?;
+        if bytes.len() as u64 > MAX_REQUEST_BYTES {
+            return Err(ToolError::new(ErrorCode::OverLimit, "This question is too large to keep in the inbox.")
+                .with_remediation("Shorten its question, context or choices before asking again."));
+        }
         craft_anything_platform::fs::write_atomic_private(&self.path(&id, "request")?, &bytes)?;
         Ok(id)
     }
@@ -141,41 +320,386 @@ impl Inbox {
         let mut out: Vec<Request> = rd
             .flatten()
             .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".request.json")).map(str::to_string))
-            .filter(|id| valid_id(id) && !self.dir.join(format!("{id}.answer.json")).exists())
-            .filter_map(|id| std::fs::read(self.dir.join(format!("{id}.request.json"))).ok())
+            .filter(|id| valid_id(id) && !matches!(self.published(id), Ok(Some(_))))
+            .filter_map(|id| craft_anything_platform::fs::read_file_capped(&self.dir.join(format!("{id}.request.json")), MAX_REQUEST_BYTES).ok())
             .filter_map(|b| serde_json::from_slice::<Request>(&b).ok())
             .collect();
         out.sort_by_key(|r| r.created_ms);
         out
     }
 
-    /// Write the person's answer.
-    pub fn answer(&self, id: &str, answer: &Answer) -> Result<(), ToolError> {
-        let bytes = serde_json::to_vec(answer).map_err(|e| ToolError::internal(e.to_string()))?;
-        craft_anything_platform::fs::write_atomic_private(&self.path(id, "answer")?, &bytes)
+    /// Return durable publication evidence, including a receipt retained after consumption.
+    fn published(&self, id: &str) -> Result<Option<(String, Option<String>)>, ToolError> {
+        self.published_using(id, read_answer)
     }
 
-    /// Wait for the answer to `id` (polling), until `timeout` or `cancelled()`. The request and
-    /// answer files are removed once read; on timeout or cancel the request is withdrawn.
-    pub fn wait(&self, id: &str, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Option<Answer> {
-        let (req, ans) = (self.path(id, "request").ok()?, self.path(id, "answer").ok()?);
-        let start = Instant::now();
+    fn published_using(
+        &self,
+        id: &str,
+        mut read: impl FnMut(&Path) -> Result<Option<Answer>, ToolError>,
+    ) -> Result<Option<(String, Option<String>)>, ToolError> {
+        // A changed retry may replace a staged receipt before publishing its answer. This
+        // reader takes no reservation, so pair an answer only with an unchanged identity.
+        for _ in 0..3 {
+            let receipt = delivery::read(&self.dir, id)?;
+            if let Some(answer) = read(&self.path(id, "answer")?)? {
+                let current = delivery::read(&self.dir, id)?;
+                if receipt.as_ref().map(|receipt| (&receipt.submission, &receipt.answer_sha256))
+                    != current.as_ref().map(|receipt| (&receipt.submission, &receipt.answer_sha256))
+                {
+                    continue;
+                }
+                let hash = delivery::answer_hash(&answer)?;
+                if current.as_ref().is_some_and(|receipt| receipt.answer_sha256 != hash) {
+                    return Err(ToolError::new(ErrorCode::GarbledOutput, "The saved answer doesn't match its delivery record.")
+                        .with_remediation("Keep both files unchanged and restore the matching reply before retrying."));
+                }
+                return Ok(Some((hash, current.map(|receipt| receipt.submission))));
+            }
+            // The waiter confirms before removing the answer. Observe that receipt after the
+            // absent answer, rather than projecting an earlier staged snapshot as undelivered.
+            let receipt = delivery::read(&self.dir, id)?;
+            return Ok(receipt.filter(|receipt| receipt.state == delivery::State::Delivered).map(|receipt| (receipt.answer_sha256, Some(receipt.submission))));
+        }
+        Err(ToolError::new(ErrorCode::FileChanged, "This question's delivery changed while it was being read.")
+            .with_remediation("Wait for the current reply to finish saving, then retry reading its delivery status."))
+    }
+
+    /// Does publication evidence belong to this exact saved submission? Legacy rows have none.
+    pub(crate) fn submission_delivered(&self, id: &str, submission: &str) -> Result<bool, ToolError> {
+        Ok(self.published(id)?.is_some_and(|(_, recorded)| recorded.as_deref() == Some(submission)))
+    }
+
+    pub(crate) fn submission_status(&self, id: &str, submission: &str) -> Result<SubmissionStatus, ToolError> {
+        if self.submission_delivered(id, submission)? {
+            return Ok(SubmissionStatus::Delivered);
+        }
+        if !self.request_withdrawn(id)? {
+            return Ok(SubmissionStatus::Waiting);
+        }
+        // A waiter confirms the receipt before removing the request. Once it is terminal,
+        // reread that evidence rather than interpreting a concurrent delivery as withdrawal.
+        Ok(if self.submission_delivered(id, submission)? { SubmissionStatus::Delivered } else { SubmissionStatus::Withdrawn })
+    }
+
+    /// Read the staged or delivered identity without acquiring the request lock. Feed saving
+    /// already holds its own lock and must never invert the request → feed lock order.
+    pub(crate) fn current_submission(&self, id: &str) -> Result<Option<String>, ToolError> {
+        Ok(delivery::read(&self.dir, id)?.map(|receipt| receipt.submission))
+    }
+
+    fn already_published(&self, id: &str, answer: &Answer, receipt: Option<&delivery::Receipt>) -> Result<bool, ToolError> {
+        let Some((hash, submission)) = self.published(id)? else { return Ok(false) };
+        if hash == delivery::answer_hash(answer)? && receipt.is_none_or(|receipt| submission.as_deref() == Some(receipt.submission.as_str())) {
+            return Ok(true);
+        }
+        Err(no_longer_waiting())
+    }
+
+    /// Write a non-recorded answer (for example, a temporary self-check). A pending recorded
+    /// submission must use `answer_with`, so this path cannot bypass its persistence step.
+    pub fn answer(&self, id: &str, answer: &Answer) -> Result<(), ToolError> {
+        let bytes = encode_answer(answer)?;
+        self.answer_inner(id, answer, &bytes, None, |_, _| Ok(()), |path| self.open_request_files(id, path))
+    }
+
+    /// Persist a project reply before publishing it to the waiting agent.
+    pub fn answer_recorded(&self, ws: &crate::workspace::Workspace, id: &str, answer: &Answer, shown: &str) -> Result<String, ToolError> {
+        self.answer_with(id, answer, shown, |request, submission| crate::feed::record_submission(ws, request, shown, submission))
+    }
+
+    /// Reserve one request, stage its submission, persist its words, then publish its answer.
+    /// The returned identity binds the request, full answer and shown words. An identical
+    /// retry after publication succeeds without running `persist` again.
+    pub fn answer_with(
+        &self,
+        id: &str,
+        answer: &Answer,
+        shown: &str,
+        persist: impl FnOnce(&Request, &str) -> Result<(), ToolError>,
+    ) -> Result<String, ToolError> {
+        let bytes = encode_answer(answer)?;
+        let receipt = delivery::Receipt::new(id, answer, shown)?;
+        let submission = receipt.submission.clone();
+        self.answer_inner(id, answer, &bytes, Some(&receipt), |request, _| persist(request, &submission), |path| self.open_request_files(id, path))?;
+        Ok(submission)
+    }
+
+    fn answer_inner(
+        &self,
+        id: &str,
+        answer: &Answer,
+        answer_bytes: &[u8],
+        receipt: Option<&delivery::Receipt>,
+        persist: impl FnOnce(&Request, Option<&delivery::Receipt>) -> Result<(), ToolError>,
+        open_request: impl FnOnce(&Path) -> Result<(std::fs::File, std::fs::File), ToolError>,
+    ) -> Result<(), ToolError> {
+        if self.already_published(id, answer, receipt)? {
+            return delivery::sync_directory(&self.dir);
+        }
+        let request_path = self.path(id, "request")?;
+        let answer_path = self.path(id, "answer")?;
+        let (mut request_file, coordination) = match open_request(&request_path) {
+            Ok(files) => files,
+            Err(error) => return self.answer_open_error(id, answer, receipt, error),
+        };
+        let started = Instant::now();
         loop {
-            if let Ok(bytes) = std::fs::read(&ans)
-                && let Ok(a) = serde_json::from_slice::<Answer>(&bytes)
-            {
-                let _ = std::fs::remove_file(&ans);
-                let _ = std::fs::remove_file(&req);
-                return Some(a);
+            match coordination.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < ANSWER_LOCK_WAIT => std::thread::sleep(LOCK_POLL),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(ToolError::new(ErrorCode::TimedOut, "Another answer to this question is being saved.")
+                        .with_remediation("Wait for that answer to finish, then retry if the question is still waiting."));
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    drop(request_file);
+                    return self.answer_open_error(id, answer, receipt, ToolError::io(request_path.display(), error));
+                }
             }
-            if cancelled() || start.elapsed() >= timeout {
-                let _ = std::fs::remove_file(&req);
-                return None;
+        }
+        // The request data stays readable while its separate coordination file is locked.
+        // Check delivery first: a completed Windows deletion can still have open handles.
+        if self.already_published(id, answer, receipt)? {
+            drop(request_file);
+            if matches!(self.request_withdrawn(id), Ok(true)) {
+                self.clear_request_lock(id);
             }
-            std::thread::sleep(Duration::from_millis(200));
+            return delivery::sync_directory(&self.dir);
+        }
+        // A waiter may have ended this immutable request while this handle waited. Neither an
+        // old lock handle nor a recreated sidecar can make that request live again.
+        let withdrawn = match self.request_withdrawn(id) {
+            Ok(withdrawn) => withdrawn,
+            Err(error) => {
+                // Our pre-opened data handle can itself keep a Windows deletion pending.
+                drop(request_file);
+                if matches!(self.request_withdrawn(id), Ok(true)) {
+                    self.clear_request_lock(id);
+                    return Err(no_longer_waiting());
+                }
+                return Err(error);
+            }
+        };
+        if withdrawn || request_file.metadata().map_err(|error| ToolError::io(request_path.display(), error))?.len() == 0 {
+            self.clear_request_lock(id);
+            return Err(no_longer_waiting());
+        }
+        let metadata = request_file.metadata().map_err(|error| ToolError::io(request_path.display(), error))?;
+        let request_bytes = craft_anything_platform::fs::read_open_file_capped(&mut request_file, &request_path, &metadata, MAX_REQUEST_BYTES)?;
+        let request: Request =
+            serde_json::from_slice(&request_bytes).map_err(|_| ToolError::new(ErrorCode::GarbledOutput, "This question could not be read."))?;
+        if request.id != id {
+            return Err(ToolError::invalid("The saved question doesn't match its inbox id."));
+        }
+        if let Some(receipt) = receipt {
+            delivery::stage(&self.dir, receipt)?;
+        } else if delivery::read(&self.dir, id)?.is_some() {
+            return Err(ToolError::new(ErrorCode::FileError, "This question has a recorded reply awaiting delivery.")
+                .with_remediation("Retry the saved reply through the project's conversation."));
+        }
+        persist(&request, receipt)?;
+        if !request_entry_exists(&request_path)? {
+            return Err(no_longer_waiting());
+        }
+        craft_anything_platform::fs::write_atomic_private(&answer_path, answer_bytes)?;
+        delivery::sync_directory(&self.dir)
+    }
+
+    fn finish_wait_using(
+        &self,
+        id: &str,
+        request: &std::fs::File,
+        answer: Answer,
+        receipt: Option<delivery::Receipt>,
+        mut sync: impl FnMut(&Path) -> Result<(), ToolError>,
+        withdraw: impl FnOnce(&Path, &std::fs::File) -> Result<(), ToolError>,
+    ) -> Result<Answer, ToolError> {
+        // This confirms publication evidence, not acknowledgement by the caller. Confirmation
+        // or sync errors retain the answer and request for the active waiter's bounded retry.
+        receipt.map_or(Ok(()), |receipt| delivery::confirm(&self.dir, receipt))?;
+        sync(&self.dir)?;
+        // End the request before handing the answer to the caller. Even if answer cleanup
+        // fails, a later wait must not hand it out again. Do not withdraw before confirming:
+        // a failed confirmation would then leave no request for a successful wait retry.
+        if let Err(mut error) = withdraw(&self.path(id, "request")?, request) {
+            if matches!(self.request_withdrawn(id), Ok(true)) {
+                // Truncation may end the request before its sync reports an error. A later
+                // wait cannot recover this answer from a terminal request, so hand it out
+                // once now. Only this fresh path observation proves that runtime state.
+                log::warn!("The question ended, but completing its withdrawal failed: {}", error.for_people());
+            } else {
+                let guidance = "No answer was returned. Keep the saved answer and delivery record unchanged, restore access to the inbox, then retry waiting for this question.";
+                let guidance = error.remediation.take().map_or_else(|| guidance.to_string(), |previous| format!("{previous} {guidance}"));
+                return Err(error.with_remediation(guidance));
+            }
+        }
+        self.clear_request_lock(id);
+        let _ = std::fs::remove_file(self.path(id, "answer")?);
+        Ok(answer)
+    }
+
+    /// Compatibility wrapper; callers that need to report a waiting failure use `try_wait`.
+    pub fn wait(&self, id: &str, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Option<Answer> {
+        match self.try_wait(id, timeout, cancelled) {
+            Ok(answer) => answer,
+            Err(error) => {
+                log::warn!("Couldn't wait for this question: {}", error.for_people());
+                None
+            }
+        }
+    }
+
+    /// Withdrawal and acceptance share the request's sidecar OS lock. Once a save is accepted, it
+    /// finishes first: a published answer wins cancellation; a failed save permits withdrawal.
+    pub fn try_wait(&self, id: &str, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Result<Option<Answer>, ToolError> {
+        self.try_wait_using(id, timeout, cancelled, delivery::sync_directory)
+    }
+
+    fn try_wait_using(
+        &self,
+        id: &str,
+        timeout: Duration,
+        cancelled: &dyn Fn() -> bool,
+        sync: impl FnMut(&Path) -> Result<(), ToolError>,
+    ) -> Result<Option<Answer>, ToolError> {
+        self.try_wait_observing(id, timeout, cancelled, read_answer, sync, || {})
+    }
+
+    fn try_wait_observing(
+        &self,
+        id: &str,
+        timeout: Duration,
+        cancelled: &dyn Fn() -> bool,
+        mut read: impl FnMut(&Path) -> Result<Option<Answer>, ToolError>,
+        mut sync: impl FnMut(&Path) -> Result<(), ToolError>,
+        mut blocked: impl FnMut(),
+    ) -> Result<Option<Answer>, ToolError> {
+        enum Observation {
+            Withdrawn,
+            Pending,
+            Published(Answer, Option<delivery::Receipt>),
+        }
+        let (req, ans) = (self.path(id, "request")?, self.path(id, "answer")?);
+        let start = Instant::now();
+        let mut read_error_since = None;
+        let mut finalization_error_since = None;
+        loop {
+            let request = match craft_anything_platform::fs::open_lock_file(&req, false) {
+                Ok(request) => request,
+                Err(error) if error.code == ErrorCode::NotFound && !request_entry_exists(&req)? => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let coordination = match self.open_request_lock(id) {
+                Ok(file) => file,
+                Err(error) => {
+                    drop(request);
+                    return if matches!(self.request_withdrawn(id), Ok(true)) { Ok(None) } else { Err(error) };
+                }
+            };
+            let delay = match coordination.try_lock() {
+                Ok(()) => {
+                    let withdrawn = match self.request_withdrawn(id) {
+                        Ok(withdrawn) => withdrawn,
+                        Err(error) => {
+                            drop(request);
+                            if matches!(self.request_withdrawn(id), Ok(true)) {
+                                self.clear_request_lock(id);
+                                return Ok(None);
+                            }
+                            if !retry_wait_read(&error, &mut read_error_since) || cancelled() || start.elapsed() >= timeout {
+                                let request = craft_anything_platform::fs::open_lock_file(&req, false).map_err(|withdrawal| {
+                                    ToolError::new(error.code, error.message.clone()).with_remediation(format!(
+                                        "The question could not be withdrawn: {} Restore access to the inbox before answering it.",
+                                        withdrawal.for_people()
+                                    ))
+                                })?;
+                                return Err(self.retire_failed_wait(id, &req, &request, error));
+                            }
+                            drop(coordination);
+                            std::thread::sleep(Duration::from_millis(200));
+                            continue;
+                        }
+                    };
+                    if withdrawn {
+                        self.clear_request_lock(id);
+                        return Ok(None);
+                    }
+                    let observed = (|| {
+                        if request.metadata().map_err(|error| ToolError::io(req.display(), error))?.len() == 0 {
+                            return Ok(Observation::Withdrawn);
+                        }
+                        let Some(answer) = read(&ans)? else { return Ok(Observation::Pending) };
+                        let receipt = delivery::read(&self.dir, id)?;
+                        let hash = delivery::answer_hash(&answer)?;
+                        if receipt.as_ref().is_some_and(|receipt| receipt.answer_sha256 != hash) {
+                            return Err(ToolError::new(ErrorCode::GarbledOutput, "The answer doesn't match its saved delivery record."));
+                        }
+                        Ok(Observation::Published(answer, receipt))
+                    })();
+                    match observed {
+                        Ok(Observation::Withdrawn) => {
+                            self.clear_request_lock(id);
+                            return Ok(None);
+                        }
+                        Ok(Observation::Published(answer, receipt)) => {
+                            match self.finish_wait_using(id, &request, answer, receipt, &mut sync, withdraw_request) {
+                                Ok(answer) => return Ok(Some(answer)),
+                                Err(mut error) => {
+                                    // The tool callers wait only once for this ID. Retry transient
+                                    // finalization failures here, releasing the reservation below
+                                    // and re-reading publication before another attempt. A healthy
+                                    // Published read must not reset this separate, anchored budget.
+                                    if !matches!(error.code, ErrorCode::FileError | ErrorCode::NoPermission)
+                                        || finalization_error_since.get_or_insert_with(Instant::now).elapsed() >= WAIT_FINALIZATION_RETRY
+                                        || cancelled()
+                                        || start.elapsed() >= timeout
+                                    {
+                                        let guidance = format!(
+                                            "No answer was returned for inbox request {id}. Keep its saved answer and delivery record unchanged and restore access to the inbox. Recovery requires an inbox caller to wait on this same ID; asking the question or approval tool again creates a new request."
+                                        );
+                                        let guidance = match error.remediation.take() {
+                                            Some(previous) => format!("{previous} {guidance}"),
+                                            None => guidance,
+                                        };
+                                        return Err(error.with_remediation(guidance));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Observation::Pending) => {
+                            read_error_since = None;
+                            if cancelled() || start.elapsed() >= timeout {
+                                withdraw_request(&req, &request)?;
+                                self.clear_request_lock(id);
+                                return Ok(None);
+                            }
+                        }
+                        Err(error) => {
+                            // Give potentially transient access failures only their own short
+                            // budget. Permanent failures end now, even for a long-running ask.
+                            if !retry_wait_read(&error, &mut read_error_since) || cancelled() || start.elapsed() >= timeout {
+                                return Err(self.retire_failed_wait(id, &req, &request, error));
+                            }
+                        }
+                    }
+                    Duration::from_millis(200)
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    blocked();
+                    LOCK_POLL
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(ToolError::io(req.display(), error)),
+            };
+            drop(request);
+            drop(coordination);
+            std::thread::sleep(delay);
         }
     }
 }
+
+#[cfg(test)]
+mod delivery_tests;
 
 /// The folder in the inbox where tools say what they are waiting on.
 const ACTIVITY: &str = "activity";

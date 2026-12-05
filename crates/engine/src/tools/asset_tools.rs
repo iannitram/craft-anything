@@ -10,7 +10,9 @@ use crate::inbox::Inbox;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use crate::tools::interaction_tools::{Verdict, ask_approval, inbox, inside, resolve, workspace_of};
 use crate::workspace::{AssetRecord, Workspace};
-use craft_anything_engines::assets::{AssetProvider, AssetProviders, AssetRequest, Catalogue, Generated, Shape, about_usd, fal, usd};
+use craft_anything_engines::assets::{
+    AssetProvider, AssetProviders, AssetRequest, BILLED, Catalogue, Generated, ImageModel, Shape, about_usd, comfyui, fal, usd,
+};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -134,8 +136,20 @@ fn job(ctx: &Ctx<'_>) -> Result<Job, ToolError> {
     let ws = workspace_of(&inbox).ok_or_else(not_project)?;
     let keys = ctx.session.ext.get::<AssetKeys>().unwrap_or_default();
     // A session can bring its own providers (a fork, a test); otherwise the built-in ones.
-    let providers = ctx.session.ext.get::<AssetProviders>().map(|p| p.as_ref().clone()).unwrap_or_default();
-    if !providers.ids().iter().any(|id| keys.get(id).is_some()) {
+    let mut providers = ctx.session.ext.get::<AssetProviders>().map(|p| p.as_ref().clone()).unwrap_or_default();
+    // The person's ComfyUI server, when one is set up: it needs no key.
+    let comfy = &ctx.session.settings.assets.comfyui;
+    if !comfy.address.trim().is_empty() {
+        providers.register(std::sync::Arc::new(comfyui::ComfyUi::new(
+            comfy.address.trim(),
+            comfy.checkpoint.trim(),
+            comfy.workflow.as_deref().map(str::trim).filter(|w| !w.is_empty()).map(PathBuf::from),
+        )));
+    }
+    // No way to make anything (no saved key, no ComfyUI server): say so before the permission check (#923).
+    // ComfyUI chosen as the picture model says what it's missing itself, so it passes here.
+    let comfy_chosen = ctx.session.settings.assets.image_model.as_deref() == Some(comfyui::ID);
+    if !comfy_chosen && !providers.ids().into_iter().any(|id| keys.get(id).is_some() || providers.get(id).is_some_and(|p| !p.needs_key())) {
         return Err(no_key("fal.ai"));
     }
     if !ws.manifest.generate_assets {
@@ -146,6 +160,23 @@ fn job(ctx: &Ctx<'_>) -> Result<Job, ToolError> {
     Ok(Job { keys, providers, inbox, ws })
 }
 
+/// ComfyUI chosen but not set up: say where to set it up, before anything is asked.
+fn comfy_ready(s: &crate::settings::ComfyUiSettings, model: &ImageModel) -> Result<(), ToolError> {
+    if model.provider != comfyui::ID {
+        return Ok(());
+    }
+    let missing = if s.address.trim().is_empty() {
+        "address"
+    } else if s.checkpoint.trim().is_empty() {
+        "checkpoint"
+    } else {
+        return Ok(());
+    };
+    Err(ToolError::new(ErrorCode::BadSettings, format!("The ComfyUI picture model has no {missing} set.")).with_remediation(
+        "Make these assets with simple shapes and colours instead, and tell the person they can set the ComfyUI address and checkpoint in Settings → Builds.",
+    ))
+}
+
 fn no_key(provider: &str) -> ToolError {
     ToolError::new(ErrorCode::BadSettings, format!("No {provider} key is set up, so pictures and 3D models can't be generated.")).with_remediation(format!(
         "Make these assets with simple shapes and colours instead, and tell the person they can add a {provider} key in Settings → AI for realistic ones."
@@ -153,8 +184,12 @@ fn no_key(provider: &str) -> ToolError {
 }
 
 impl Job {
-    /// The key for `provider`, checked before anything is asked or spent.
+    /// The key for `provider`, checked before anything is asked or spent. A provider that needs
+    /// none (a server of the person's own) gets "".
     fn key(&self, provider: &dyn AssetProvider) -> Result<String, ToolError> {
+        if !provider.needs_key() {
+            return Ok(String::new());
+        }
         self.keys.get(provider.id()).map(str::to_string).ok_or_else(|| no_key(provider.name()))
     }
 }
@@ -195,6 +230,23 @@ fn within_budget(ctx: &mut Ctx<'_>, inbox: &Inbox, ws: &mut Workspace, cost: f64
     }
 }
 
+/// A model failure after a picture was made and paid for: hand the saved picture back as `image`
+/// so a retry doesn't pay for another one. Only a rate limit is wrapped; a call that supplied an
+/// image, or a picture that was never saved, keeps its own guidance.
+fn model_failed_after_picture(e: ToolError, picture: &Value) -> ToolError {
+    let Some(picture) = picture.as_str() else { return e };
+    let rate_limited = e.code == ErrorCode::OverLimit && e.details.as_ref().and_then(|d| d.get("status")).and_then(Value::as_u64) == Some(429);
+    if !rate_limited {
+        return e;
+    }
+    let image = if picture.starts_with("app/") { picture.to_string() } else { format!("app/{picture}") };
+    let mut err = ToolError::new(ErrorCode::OverLimit, format!("The 3D model hit fal.ai's rate limit after the picture was made and paid for: {}", e.message))
+        .with_remediation(format!("Set image to {image} and try again: the picture is already saved and paid for, so the retry won't make another one."))
+        .with_details(json!({"image": image}));
+    err.retryable = false;
+    err
+}
+
 /// Save a generated file and list it with its cost.
 fn keep(ws: &Workspace, path: &Path, rel: &str, kind: &str, made_from: &str, g: &Generated) -> Result<(), ToolError> {
     if let Some(parent) = path.parent() {
@@ -208,6 +260,30 @@ fn keep(ws: &Workspace, path: &Path, rel: &str, kind: &str, made_from: &str, g: 
         cost_usd: g.cost_usd,
         at_ms: crate::inbox::now_ms(),
     })
+}
+
+/// A generation that failed after the service made it or may have (`details.billed`): its estimate
+/// is listed with no file, so the budget counts what may have been charged. The generation's error
+/// stays the error; if the listing can't be written, it says the budget doesn't count the charge.
+fn charge_if_billed(ws: &Workspace, kind: &str, made_from: &str, estimate: f64, mut e: ToolError) -> ToolError {
+    let billed = e.details.as_ref().and_then(|d| d.get(BILLED)).and_then(Value::as_str);
+    if matches!(billed, Some("yes" | "maybe"))
+        && let Err(not_listed) = ws.record_asset(AssetRecord {
+            file: String::new(),
+            kind: kind.into(),
+            prompt: made_from.chars().take(1000).collect(),
+            cost_usd: estimate,
+            at_ms: crate::inbox::now_ms(),
+        })
+    {
+        e.message = format!(
+            "{} Its estimated cost ({}) couldn't be counted against the project's asset budget: {}",
+            e.message.trim_end(),
+            usd(estimate),
+            not_listed.message
+        );
+    }
+    e
 }
 
 fn summary(ws: &Workspace, saved: &str, cost: f64, extra: Value) -> ToolOutput {
@@ -242,12 +318,14 @@ fn assets_image_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let mut j = job(ctx)?;
     let (path, rel) = save_path(&j.ws, &p.save_as, "png")?;
     let model = Catalogue::built_in().image_model(ctx.session.settings.assets.image_model.as_deref())?;
+    comfy_ready(&ctx.session.settings.assets.comfyui, model)?;
     let req = AssetRequest::Image { model, prompt, shape };
     let provider = j.providers.for_request(&req)?;
     let key = j.key(provider.as_ref())?;
-    within_budget(ctx, &j.inbox, &mut j.ws, provider.estimate(&req)?)?;
+    let estimate = provider.estimate(&req)?;
+    within_budget(ctx, &j.inbox, &mut j.ws, estimate)?;
     ctx.report(None, "Making a picture…");
-    let g = provider.generate(&key, &req)?;
+    let g = provider.generate(&key, &req).map_err(|e| charge_if_billed(&j.ws, "image", prompt, estimate, e))?;
     keep(&j.ws, &path, &rel, "image", prompt, &g)?;
     Ok(summary(&j.ws, &rel, g.cost_usd, json!({})))
 }
@@ -270,16 +348,19 @@ fn assets_model_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let model_req = AssetRequest::Model3d { model, image_url: "", textured, faces };
     let provider = j.providers.for_request(&model_req)?;
     let key = j.key(provider.as_ref())?;
-    let mut estimate = provider.estimate(&model_req)?;
+    let model_estimate = provider.estimate(&model_req)?;
+    let mut estimate = model_estimate;
     // From a prompt, a picture is made first: with the picture model chosen in Settings.
     let mut picture_maker = None;
     if from_prompt {
         let image_model = catalogue.image_model(ctx.session.settings.assets.image_model.as_deref())?;
+        comfy_ready(&ctx.session.settings.assets.comfyui, image_model)?;
         let picture_req = AssetRequest::Image { model: image_model, prompt: &p.prompt, shape: Shape::Square };
         let picture_provider = j.providers.for_request(&picture_req)?;
         let picture_key = j.key(picture_provider.as_ref())?;
-        estimate += picture_provider.estimate(&picture_req)?;
-        picture_maker = Some((image_model, picture_provider, picture_key));
+        let picture_estimate = picture_provider.estimate(&picture_req)?;
+        estimate += picture_estimate;
+        picture_maker = Some((image_model, picture_provider, picture_key, picture_estimate));
     }
     let source = if from_prompt { None } else { Some(image_source(&j.ws, image)?) };
     within_budget(ctx, &j.inbox, &mut j.ws, estimate)?;
@@ -289,13 +370,16 @@ fn assets_model_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         Some(src) => (src, format!("from {image}")),
         None => {
             let prompt = prompt_ok(&p.prompt).map_err(|_| ToolError::invalid("give a prompt (what to make) or an image to make it from"))?;
-            let (image_model, picture_provider, picture_key) = picture_maker.ok_or_else(|| ToolError::internal("no picture model was chosen"))?;
+            let (image_model, picture_provider, picture_key, picture_estimate) =
+                picture_maker.ok_or_else(|| ToolError::internal("no picture model was chosen"))?;
             ctx.report(None, "Making a picture of it first…");
             // Image-to-3D works best from one whole object on a plain background.
             let described = format!(
                 "{prompt}. One whole object, centred and fully in view, on a plain light-grey background, soft even lighting, three-quarter view, no text."
             );
-            let g = picture_provider.generate(&picture_key, &AssetRequest::Image { model: image_model, prompt: &described, shape: Shape::Square })?;
+            let g = picture_provider
+                .generate(&picture_key, &AssetRequest::Image { model: image_model, prompt: &described, shape: Shape::Square })
+                .map_err(|e| charge_if_billed(&j.ws, "image", prompt, picture_estimate, e))?;
             let (pic_path, pic_rel) = save_path(&j.ws, &format!("{}.png", rel.trim_end_matches(".glb").trim_end_matches(".GLB")), "png")?;
             keep(&j.ws, &pic_path, &pic_rel, "image", prompt, &g)?;
             cost += g.cost_usd;
@@ -304,7 +388,9 @@ fn assets_model_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         }
     };
     ctx.report(None, "Turning it into a 3D model (a minute or two)…");
-    let g = provider.generate(&key, &AssetRequest::Model3d { model, image_url: &url, textured, faces })?;
+    let g = provider
+        .generate(&key, &AssetRequest::Model3d { model, image_url: &url, textured, faces })
+        .map_err(|e| model_failed_after_picture(charge_if_billed(&j.ws, "model", &made_from, model_estimate, e), &picture))?;
     keep(&j.ws, &path, &rel, "model", &made_from, &g)?;
     cost += g.cost_usd;
     Ok(summary(&j.ws, &rel, cost, json!({"picture": picture, "textured": textured, "faces": faces})))
@@ -424,6 +510,179 @@ mod tests {
         assert_eq!(w.assets().len(), 2);
     }
 
+    /// Rate-limits either the picture or the model, so the two points of the flow can be tested.
+    struct RateLimited {
+        picture: bool,
+    }
+
+    impl craft_anything_engines::assets::AssetProvider for RateLimited {
+        fn id(&self) -> &'static str {
+            "fal"
+        }
+        fn name(&self) -> &'static str {
+            "rate-limited"
+        }
+        fn generate(&self, _key: &str, req: &AssetRequest) -> Result<Generated, ToolError> {
+            let limited = match req {
+                AssetRequest::Image { .. } => self.picture,
+                AssetRequest::Model3d { .. } => !self.picture,
+                _ => false,
+            };
+            if limited {
+                return Err(
+                    ToolError::new(ErrorCode::OverLimit, "fal.ai is rate limiting the generation (429): slow down").with_details(json!({"status": 429}))
+                );
+            }
+            Ok(Generated { url: "https://stand-in/picture.png".into(), bytes: b"ok".to_vec(), cost_usd: req.listed_cost() })
+        }
+    }
+
+    /// A model rate limit after the picture was made must not invite a retry that pays for another
+    /// picture: hand back the saved picture as `image`.
+    #[test]
+    fn a_model_rate_limit_after_the_picture_says_to_reuse_it() {
+        let (_d, w) = ws();
+        let mut providers = AssetProviders::built_in();
+        providers.register(std::sync::Arc::new(RateLimited { picture: false }));
+        let mut session = crate::testing::session();
+        session.settings.assets.image_model = Some("flux-schnell".into());
+        let e = crate::Engine::new(session);
+        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
+        e.session().ext.insert(std::sync::Arc::new(providers));
+        let err = e
+            .call("assets_model_generate", json!({"prompt": "a crate", "save_as": "Assets/crate.glb"}), crate::CallOptions::new(crate::Caller::Mcp))
+            .err()
+            .unwrap();
+        assert_eq!(err.code, ErrorCode::OverLimit, "{err:?}");
+        assert!(!err.retryable, "a retry must not make another picture");
+        assert!(err.message.contains("picture was made and paid for"), "{err:?}");
+        assert!(err.remediation.as_deref().is_some_and(|r| r.contains("app/Assets/crate.png")), "{err:?}");
+        assert_eq!(err.details.as_ref().and_then(|d| d["image"].as_str()), Some("app/Assets/crate.png"));
+        assert!(w.app_dir().join("Assets/crate.png").exists(), "the picture is still saved");
+        assert!(!w.app_dir().join("Assets/crate.glb").exists(), "the model wasn't saved");
+        assert_eq!(w.assets().len(), 1, "only the picture was paid for");
+    }
+
+    /// Fails every generation as fal does after the request may have reached it (`maybe`) or after
+    /// the file was made and couldn't be fetched (`yes`).
+    struct Billed(&'static str);
+
+    impl craft_anything_engines::assets::AssetProvider for Billed {
+        fn id(&self) -> &'static str {
+            "fal"
+        }
+        fn name(&self) -> &'static str {
+            "billed"
+        }
+        fn generate(&self, _key: &str, _req: &AssetRequest) -> Result<Generated, ToolError> {
+            Err(ToolError::new(ErrorCode::TimedOut, "fal.ai didn't answer in time. The generation may already be running and billed.")
+                .with_details(json!({BILLED: self.0})))
+        }
+    }
+
+    /// A generation fal may have charged for counts against the budget though nothing was saved,
+    /// so the builder can't keep spending past it on failures; a failure before anything was sent
+    /// (a rate limit, above) still costs nothing.
+    #[test]
+    fn a_generation_that_may_have_been_billed_counts_against_the_budget() {
+        for (how, call, params) in [
+            ("maybe", "assets_image_generate", json!({"prompt": "a sky", "save_as": "Assets/sky.png"})),
+            ("yes", "assets_image_generate", json!({"prompt": "a sky", "save_as": "Assets/sky.png"})),
+            ("maybe", "assets_model_generate", json!({"prompt": "a crate", "save_as": "Assets/crate.glb"})),
+        ] {
+            let (_d, w) = ws();
+            let mut providers = AssetProviders::built_in();
+            providers.register(std::sync::Arc::new(Billed(how)));
+            let mut session = crate::testing::session();
+            session.settings.assets.image_model = Some("flux-schnell".into());
+            let e = crate::Engine::new(session);
+            e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+            e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
+            e.session().ext.insert(std::sync::Arc::new(providers));
+            let err = e.call(call, params, crate::CallOptions::new(crate::Caller::Mcp)).err().unwrap();
+            assert_eq!(err.code, ErrorCode::TimedOut, "the error is passed on as it came: {err:?}");
+            assert!(w.assets_spent() > 0.0, "{how} {call}: the estimate is counted");
+            assert!(w.assets().iter().all(|a| a.file.is_empty()), "nothing was saved, so no file is named");
+            assert!(!w.app_dir().join("Assets").exists() || std::fs::read_dir(w.app_dir().join("Assets")).unwrap().next().is_none());
+        }
+    }
+
+    /// A charge that can't be written to the asset list is still reported, with the provider's error
+    /// kept as the error, so nobody is told the budget covers it.
+    #[test]
+    fn a_charge_that_cannot_be_listed_says_so() {
+        let (_d, w) = ws();
+        // A folder where the list goes makes every write fail.
+        std::fs::create_dir_all(w.root.join("assets.json")).unwrap();
+        let mut providers = AssetProviders::built_in();
+        providers.register(std::sync::Arc::new(Billed("yes")));
+        let mut session = crate::testing::session();
+        session.settings.assets.image_model = Some("flux-schnell".into());
+        let e = crate::Engine::new(session);
+        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
+        e.session().ext.insert(std::sync::Arc::new(providers));
+        let err = e
+            .call("assets_image_generate", json!({"prompt": "a sky", "save_as": "Assets/sky.png"}), crate::CallOptions::new(crate::Caller::Mcp))
+            .err()
+            .unwrap();
+        assert_eq!(err.code, ErrorCode::TimedOut, "the provider's error is kept: {err:?}");
+        assert!(err.message.contains("couldn't be counted against the project's asset budget"), "{err:?}");
+    }
+
+    /// A rate limit before any picture is saved keeps the normal retry guidance.
+    #[test]
+    fn a_picture_rate_limit_before_it_is_saved_stays_retryable() {
+        let (_d, w) = ws();
+        let mut providers = AssetProviders::built_in();
+        providers.register(std::sync::Arc::new(RateLimited { picture: true }));
+        let mut session = crate::testing::session();
+        session.settings.assets.image_model = Some("flux-schnell".into());
+        let e = crate::Engine::new(session);
+        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
+        e.session().ext.insert(std::sync::Arc::new(providers));
+        let err = e
+            .call("assets_model_generate", json!({"prompt": "a crate", "save_as": "Assets/crate.glb"}), crate::CallOptions::new(crate::Caller::Mcp))
+            .err()
+            .unwrap();
+        assert_eq!(err.code, ErrorCode::OverLimit, "{err:?}");
+        assert!(err.retryable, "nothing was made or paid for yet");
+        assert!(!err.message.contains("picture was made and paid for"), "{err:?}");
+        assert!(w.assets().is_empty());
+    }
+
+    /// A rate limit when the picture was supplied keeps the normal retry guidance too.
+    #[test]
+    fn a_model_rate_limit_with_a_supplied_image_stays_retryable() {
+        let (_d, w) = ws();
+        std::fs::create_dir_all(w.app_dir().join("Assets")).unwrap();
+        std::fs::write(w.app_dir().join("Assets/source.png"), b"\x89PNG").unwrap();
+        // `image` is project-relative, so a picture in app/ carries the app/ prefix.
+        assert!(w.root.join("app/Assets/source.png").exists());
+        let mut providers = AssetProviders::built_in();
+        providers.register(std::sync::Arc::new(RateLimited { picture: false }));
+        let mut session = crate::testing::session();
+        session.settings.assets.image_model = Some("flux-schnell".into());
+        let e = crate::Engine::new(session);
+        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
+        e.session().ext.insert(std::sync::Arc::new(providers));
+        let err = e
+            .call(
+                "assets_model_generate",
+                json!({"image": "app/Assets/source.png", "save_as": "Assets/crate.glb"}),
+                crate::CallOptions::new(crate::Caller::Mcp),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(err.code, ErrorCode::OverLimit, "{err:?}");
+        assert!(err.retryable, "no picture was made for this call");
+        assert!(!err.message.contains("picture was made and paid for"), "{err:?}");
+        assert!(w.assets().is_empty());
+    }
+
     #[test]
     fn a_key_for_another_provider_doesnt_pay_this_one() {
         let (_d, w) = ws();
@@ -483,6 +742,154 @@ mod tests {
         assert!(err.err().unwrap().message.contains("faces must be 48 to 20000"), "Tripo P1's face limit");
     }
 
+    /// A stand-in ComfyUI server: accepts any job, finishes it at once and serves a few bytes.
+    fn comfy_server() -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in l.incoming().flatten() {
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if h == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                let (kind, out): (&str, Vec<u8>) = if line.starts_with("POST /prompt") {
+                    ("application/json", json!({"prompt_id": "p1"}).to_string().into_bytes())
+                } else if line.starts_with("GET /history/p1") {
+                    let image = json!({"filename": "a.png", "subfolder": "", "type": "output"});
+                    (
+                        "application/json",
+                        json!({"p1": {"status": {"status_str": "success", "completed": true}, "outputs": {"7": {"images": [image]}}}}).to_string().into_bytes(),
+                    )
+                } else if line.starts_with("GET /view") {
+                    ("image/png", b"comfy-png".to_vec())
+                } else {
+                    ("text/plain", b"no".to_vec())
+                };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", out.len());
+                let _ = stream.write_all(&out);
+            }
+        });
+        base
+    }
+
+    /// An engine for a project that may generate assets, with no key of any kind, set to make
+    /// pictures with ComfyUI at `address` (checkpoint `checkpoint`).
+    fn comfy_engine(w: &Workspace, address: &str, checkpoint: &str) -> crate::Engine {
+        let mut session = crate::testing::session();
+        session.settings.assets.image_model = Some("comfyui".into());
+        session.settings.assets.comfyui.address = address.into();
+        session.settings.assets.comfyui.checkpoint = checkpoint.into();
+        let e = crate::Engine::new(session);
+        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e
+    }
+
+    #[test]
+    fn a_picture_from_comfyui_needs_no_key_and_costs_nothing() {
+        let (_d, w) = ws();
+        let e = comfy_engine(&w, &comfy_server(), "a.safetensors");
+        let out =
+            e.call("assets_image_generate", json!({"prompt": "a crate", "save_as": "Assets/crate.png"}), crate::CallOptions::new(crate::Caller::Mcp)).unwrap();
+        let ToolOutput::Value(v) = out else { panic!("{out:?}") };
+        assert_eq!((v["saved"].as_str(), v["cost_usd"].as_f64()), (Some("Assets/crate.png"), Some(0.0)));
+        assert_eq!(std::fs::read(w.app_dir().join("Assets/crate.png")).unwrap(), b"comfy-png");
+        assert!(w.assets_spent().abs() < 1e-12 && w.assets().len() == 1, "listed, at no cost");
+    }
+
+    /// The gate is per provider: the same project with a key for nothing still refuses fal.ai's pictures.
+    #[test]
+    fn the_keyless_pass_is_only_for_a_provider_that_needs_no_key() {
+        let (_d, w) = ws();
+        let mut session = crate::testing::session();
+        session.settings.assets.comfyui.address = "http://127.0.0.1:9".into();
+        session.settings.assets.comfyui.checkpoint = "a.safetensors".into();
+        let e = crate::Engine::new(session);
+        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        // The picture model is the default (fal.ai): a ComfyUI address being set is no reason to go on without a key.
+        let err =
+            e.call("assets_image_generate", json!({"prompt": "a crate", "save_as": "crate.png"}), crate::CallOptions::new(crate::Caller::Mcp)).err().unwrap();
+        assert_eq!(err.code, ErrorCode::BadSettings);
+        assert!(err.message.contains("No fal.ai key"), "{}", err.message);
+    }
+
+    #[test]
+    fn comfyui_chosen_but_not_set_up_points_at_settings() {
+        let (_d, w) = ws();
+        for (address, checkpoint, missing) in [("", "a.safetensors", "address"), ("http://127.0.0.1:9", " ", "checkpoint")] {
+            let e = comfy_engine(&w, address, checkpoint);
+            let err = e
+                .call("assets_image_generate", json!({"prompt": "a crate", "save_as": "crate.png"}), crate::CallOptions::new(crate::Caller::Mcp))
+                .err()
+                .unwrap();
+            assert_eq!(err.code, ErrorCode::BadSettings);
+            assert!(err.message.contains(missing), "{}", err.message);
+            assert!(err.remediation.unwrap_or_default().contains("Settings → Builds"));
+            e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
+            let err = e
+                .call("assets_model_generate", json!({"prompt": "a crate", "save_as": "crate.glb"}), crate::CallOptions::new(crate::Caller::Mcp))
+                .err()
+                .unwrap();
+            assert!(err.message.contains(missing), "the picture step of a model says so too: {}", err.message);
+        }
+        assert!(w.assets().is_empty(), "nothing spent");
+    }
+
+    /// Makes the 3D model from the picture a server of the person's own made: sent as data, since
+    /// the server's address means nothing to fal.ai.
+    struct Model3dFromData;
+
+    impl craft_anything_engines::assets::AssetProvider for Model3dFromData {
+        fn id(&self) -> &'static str {
+            "fal"
+        }
+        fn name(&self) -> &'static str {
+            "stand-in"
+        }
+        fn generate(&self, _key: &str, req: &AssetRequest) -> Result<Generated, ToolError> {
+            let AssetRequest::Model3d { image_url, .. } = req else { return Err(ToolError::invalid("3D only")) };
+            assert!(image_url.starts_with("data:image/png;base64,"), "{image_url}");
+            Ok(Generated { url: String::new(), bytes: b"glb".to_vec(), cost_usd: req.listed_cost() })
+        }
+    }
+
+    #[test]
+    fn the_picture_step_of_a_3d_model_can_be_comfyui() {
+        let (_d, w) = ws();
+        let e = comfy_engine(&w, &comfy_server(), "a.safetensors");
+        let mut providers = AssetProviders::built_in();
+        providers.register(std::sync::Arc::new(Model3dFromData));
+        e.session().ext.insert(std::sync::Arc::new(providers));
+        e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
+        let out =
+            e.call("assets_model_generate", json!({"prompt": "a crate", "save_as": "Assets/crate.glb"}), crate::CallOptions::new(crate::Caller::Mcp)).unwrap();
+        let ToolOutput::Value(v) = out else { panic!("{out:?}") };
+        assert_eq!(v["picture"], "Assets/crate.png");
+        assert_eq!(std::fs::read(w.app_dir().join("Assets/crate.png")).unwrap(), b"comfy-png");
+        assert!((w.assets_spent() - 0.50).abs() < 1e-9, "the picture was free, the model wasn't: {}", w.assets_spent());
+    }
+
+    #[test]
+    fn connection_check_is_not_an_automation_tool() {
+        let e = crate::Engine::new(crate::testing::session());
+        let err = e.call("assets_comfyui_check", json!({}), crate::CallOptions::new(crate::Caller::Mcp)).unwrap_err();
+        assert_eq!(err.message, "No tool named assets_comfyui_check");
+    }
+
     #[test]
     fn nothing_is_generated_unless_the_project_allows_it() {
         let (_d, mut w) = ws();
@@ -494,6 +901,12 @@ mod tests {
             e.call("assets_image_generate", json!({"prompt": "a crate", "save_as": "crate.png"}), crate::CallOptions::new(crate::Caller::Mcp)).err().unwrap();
         assert_eq!(err.code, ErrorCode::NoPermission, "a key alone isn't the person's choice");
         assert!(err.remediation.unwrap_or_default().contains("simple shapes"));
+        // Keyless pictures must follow the same opt-in. An unset address keeps this test
+        // offline even if a regression lets the call reach provider settings validation.
+        let comfy = comfy_engine(&w, "", "test-checkpoint");
+        let err =
+            comfy.call("assets_image_generate", json!({"prompt": "a crate", "save_as": "crate.png"}), crate::CallOptions::new(crate::Caller::Mcp)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::NoPermission, "a keyless provider does not grant project permission");
         assert!(w.assets().is_empty() && Inbox::new(w.inbox_dir()).pending().is_empty(), "nothing asked or spent");
     }
 

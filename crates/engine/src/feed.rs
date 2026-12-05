@@ -2,21 +2,27 @@
 //! checklist, questions and checks. It's kept in the project folder (`feed.json`); a rebuild run
 //! appends to it as it goes (`ai::rebuild::feed`), and every client reads the same file.
 
-use crate::inbox::{Inbox, Request};
+use crate::inbox::{Inbox, Request, SubmissionStatus};
 use crate::workspace::{CheckResult, Status, Step, Workspace};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::io::Write as _;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Where the conversation is kept in the project folder.
 pub const FEED_FILE: &str = "feed.json";
+/// Stable coordination file in the already-owned inbox namespace. A root-level `feed.lock`
+/// may be an older project's app file and must never become one of our records.
+pub const FEED_LOCK: &str = "inbox/feed.lock";
 
-/// The format written today (5 marks open plan steps stopped at a run's end; 4 saves a dismissed
-/// plan card with it; 3 saved a prompt's pictures); files without a version are the earlier bare
+/// The format written today (6 binds saved replies to delivery receipts; 5 marks open plan steps
+/// stopped at a run's end; 4 saves a dismissed plan; 3 saved pictures); unversioned files are a bare
 /// list. An older Craft Anything won't rewrite a file it can't read (`save` refuses a newer version).
-pub const FEED_VERSION: u32 = 5;
+pub const FEED_VERSION: u32 = 6;
 
 /// What the person sent: as the feed shows it, and the pictures attached to it (their copies in
 /// the project's `attachments/`).
@@ -42,7 +48,8 @@ impl UserItem {
         }
     }
 
-    /// The copies in the project's `attachments/`, in the order they were attached.
+    /// The copies in the project's `attachments/`, in the order they were attached (pictures and,
+    /// under the same saved name, videos).
     pub fn pictures(&self) -> &[PathBuf] {
         match self {
             UserItem::Text(_) => &[],
@@ -95,10 +102,13 @@ pub enum FeedItem {
         tools: Vec<(String, Option<bool>)>,
         notes: Vec<String>,
     },
-    /// A question or approval; `answer` is the person's reply once given.
+    /// A question or approval; `answer` keeps the person's reply. For a receipt-bound row,
+    /// display callers project delivery evidence before claiming that reply was delivered.
     Ask {
         request: Request,
         answer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submission: Option<String>,
     },
     Check(CheckResult),
     Error {
@@ -138,10 +148,10 @@ pub fn dismiss_plan(feed: &mut Vec<FeedItem>) -> bool {
 
 /// Fold the plan card in a project's saved conversation (the UI's write, while no run is going).
 pub fn dismiss_plan_saved(ws: &Workspace) -> Result<bool, ToolError> {
-    let mut feed = load(ws);
+    let mut feed = load_for_write(ws);
     let folded = dismiss_plan(&mut feed);
     if folded {
-        save(&ws.root, &feed)?;
+        save(&ws.root, &mut feed)?;
     }
     Ok(folded)
 }
@@ -149,10 +159,23 @@ pub fn dismiss_plan_saved(ws: &Workspace) -> Result<bool, ToolError> {
 /// Mark a question or approval answered, with the words shown for the answer.
 pub fn answered(feed: &mut [FeedItem], id: &str, shown: &str) {
     for item in feed {
-        if let FeedItem::Ask { request, answer: a @ None } = item
+        if let FeedItem::Ask { request, answer: a @ None, .. } = item
             && request.id == id
         {
             *a = Some(shown.to_string());
+        }
+    }
+}
+
+/// Bind a saved reply to its exact submission, including retries with changed words. Only
+/// the inbox's persist-before-publish path should save this mutation.
+pub fn submitted(feed: &mut [FeedItem], id: &str, shown: &str, submission: &str) {
+    for item in feed {
+        if let FeedItem::Ask { request, answer, submission: recorded } = item
+            && request.id == id
+        {
+            *answer = Some(shown.into());
+            *recorded = Some(submission.into());
         }
     }
 }
@@ -164,17 +187,198 @@ struct Saved {
     items: Vec<FeedItem>,
 }
 
+/// A writer retains the result of its original read, so a fallback cannot overwrite a file
+/// that becomes readable later. Read-only callers use `load`.
+#[derive(Debug, Clone)]
+pub struct LoadedFeed {
+    items: Vec<FeedItem>,
+    not_loaded: Option<ToolError>,
+    damaged: Option<Vec<u8>>,
+}
+
+impl Deref for LoadedFeed {
+    type Target = Vec<FeedItem>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+impl DerefMut for LoadedFeed {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.items
+    }
+}
+
+const MAX_FEED_BYTES: u64 = 64 * 1024 * 1024;
+const DAMAGED_NOTICE: &str = "This project's saved conversation is damaged. Showing the history kept in the project.";
+const BACKUP_DIR: &str = "feed-recovery";
+static BACKUP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Absence must be established separately: a dangling symlink is still an existing entry.
+fn read_previous(path: &Path) -> Result<Option<Vec<u8>>, ToolError> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(ToolError::io(path.display(), e)),
+        Ok(_) => {}
+    }
+    craft_anything_platform::fs::read_file_capped(path, MAX_FEED_BYTES).map(Some).map_err(|error| {
+        if error.code == ErrorCode::OverLimit {
+            error.with_remediation("The original is unchanged. Keep a copy before restoring a smaller conversation, then reopen the project.")
+        } else {
+            error
+        }
+    })
+}
+
+/// Parse the bytes once. Inspect the version before converting the already parsed value into
+/// items, including when a future version's items are no longer readable by this build.
+fn decode(bytes: &[u8]) -> Result<Option<Vec<FeedItem>>, ToolError> {
+    let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else { return Ok(None) };
+    if value.is_array() {
+        return Ok(serde_json::from_value(value).ok());
+    }
+    let Some(version) = value.get("version").and_then(Value::as_u64) else { return Ok(None) };
+    if version > u64::from(FEED_VERSION) {
+        return Err(ToolError::unsupported("This project's conversation was saved by a newer Craft Anything, so it isn't changed.")
+            .with_remediation("Update Craft Anything and reopen the project to keep its conversation up to date."));
+    }
+    Ok(serde_json::from_value(value["items"].take()).ok())
+}
+
 /// The feed for a project: what was saved, else rebuilt from its manifest. Questions still
 /// waiting in its inbox are always there.
 pub fn load(ws: &Workspace) -> Vec<FeedItem> {
-    let saved = std::fs::read(ws.root.join(FEED_FILE)).ok().and_then(|b| {
-        serde_json::from_slice::<Saved>(&b)
-            .ok()
-            .filter(|s| s.version <= FEED_VERSION)
-            .map(|s| s.items)
-            .or_else(|| serde_json::from_slice::<Vec<FeedItem>>(&b).ok())
+    load_for_write(ws).items
+}
+
+/// Read a conversation for display on a worker. Saved staged replies stay in writer data,
+/// but only matching publication evidence lets a card say the answer was delivered.
+pub fn for_display(ws: &Workspace) -> Vec<FeedItem> {
+    for_display_with(ws, |notice| notice.english())
+}
+
+/// Read the same delivery projection with client-specific display wording. CLI and MCP use
+/// the English default; the UI translates these notices without changing stored feed data.
+pub fn for_display_with(ws: &Workspace, notice: impl FnMut(DeliveryNotice<'_>) -> String) -> Vec<FeedItem> {
+    let mut items = load(ws);
+    project_deliveries_with(&ws.root, &mut items, notice);
+    items
+}
+
+/// Transient delivery wording, kept separate from the person's question and reply so clients
+/// can translate a stable template before inserting those literal values.
+pub enum DeliveryNotice<'a> {
+    Unconfirmed { question: &'a str, reply: &'a str },
+    Retry,
+    ReadFailed { reason: &'a str },
+}
+
+impl DeliveryNotice<'_> {
+    fn english(self) -> String {
+        match self {
+            Self::Unconfirmed { question, reply } => format!("Your reply to ‘{question}’ is saved, but its delivery isn't confirmed: {reply}"),
+            Self::Retry => "Retry these words while the question is still waiting. If it has ended, keep them for your next message.".into(),
+            Self::ReadFailed { reason } => format!("Delivery status couldn't be confirmed: {reason}"),
+        }
+    }
+}
+
+/// Project delivery evidence onto a fresh clone of writer data. This performs filesystem I/O;
+/// live UI callers run it on a worker, never while drawing or holding their feed mutex.
+pub fn project_deliveries(root: &Path, items: &mut Vec<FeedItem>) {
+    project_deliveries_with(root, items, |notice| notice.english());
+}
+
+/// Delivery projection with translated display-only notices, using the same publication
+/// evidence and waiting-request decisions as the English default.
+pub fn project_deliveries_with(root: &Path, items: &mut Vec<FeedItem>, mut notice: impl FnMut(DeliveryNotice<'_>) -> String) {
+    let inbox = Inbox::new(root.join("inbox"));
+    let mut notices = Vec::new();
+    let mut withdrawn_rows = Vec::new();
+    for (index, item) in items.iter_mut().enumerate() {
+        let FeedItem::Ask { request, answer, submission: Some(submission) } = item else { continue };
+        let Some(shown) = answer.as_ref() else { continue };
+        let status = inbox.submission_status(&request.id, submission);
+        if matches!(status, Ok(SubmissionStatus::Delivered)) {
+            continue;
+        }
+        let withdrawn = matches!(status, Ok(SubmissionStatus::Withdrawn));
+        let guidance = match status {
+            Err(error) => notice(DeliveryNotice::ReadFailed { reason: &error.for_people() }),
+            _ => notice(DeliveryNotice::Retry),
+        };
+        notices.push(FeedItem::Error {
+            message: notice(DeliveryNotice::Unconfirmed { question: &request.title, reply: shown }),
+            remediation: Some(guidance),
+            log: None,
+        });
+        *answer = None;
+        if withdrawn {
+            withdrawn_rows.push(index);
+        }
+    }
+    let pending = inbox.pending();
+    // A withdrawn question keeps its saved words in the notice, not an answerable old card.
+    // Absence from a best-effort pending read is not evidence that the request ended.
+    for index in withdrawn_rows.into_iter().rev() {
+        items.remove(index);
+    }
+    // A historical or failed submission must not hide a request that is still waiting.
+    for request in pending {
+        if !items.iter().any(|item| matches!(item, FeedItem::Ask { request: shown, answer: None, .. } if shown.id == request.id)) {
+            items.push(FeedItem::Ask { request, answer: None, submission: None });
+        }
+    }
+    // Keep the most recent run event last. A display-only delivery notice must not look like
+    // the error that explains a later Finished event when live events are folded into this copy.
+    if !notices.is_empty() {
+        notices.append(items);
+        *items = notices;
+    }
+}
+
+/// Load a conversation for later edits. A read failure stays read-only until the project is
+/// loaded again. Readable damaged bytes are retained for the required backup before saving.
+pub fn load_for_write(ws: &Workspace) -> LoadedFeed {
+    let loaded = read_previous(&ws.root.join(FEED_FILE)).and_then(|previous| match previous {
+        None => Ok((history(ws), None)),
+        Some(bytes) => match decode(&bytes)? {
+            Some(items) => Ok((items, None)),
+            None => {
+                let mut items = history(ws);
+                items.insert(
+                    0,
+                    FeedItem::Error {
+                        message: DAMAGED_NOTICE.into(),
+                        remediation: Some("The original is unchanged. A complete copy will be kept before saving a new conversation.".into()),
+                        log: None,
+                    },
+                );
+                Ok((items, Some(bytes)))
+            }
+        },
     });
-    let Some(mut feed) = saved else { return history(ws) };
+    let (mut feed, damaged) = match loaded {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            let mut items = history(ws);
+            items.insert(
+                0,
+                FeedItem::Error {
+                    message: format!("This project's conversation couldn't be loaded: {}", error.message),
+                    remediation: Some(
+                        error
+                            .remediation
+                            .clone()
+                            .unwrap_or_else(|| "The original is unchanged. Make it readable, then reopen the project before saving.".into()),
+                    ),
+                    log: None,
+                },
+            );
+            return LoadedFeed { items, not_loaded: Some(error), damaged: None };
+        }
+    };
     // Nothing is streaming any more after a restart.
     for item in &mut feed {
         if let FeedItem::Agent { streaming, .. } = item {
@@ -182,8 +386,12 @@ pub fn load(ws: &Workspace) -> Vec<FeedItem> {
         }
     }
     let shown: HashSet<String> = feed.iter().filter_map(|i| if let FeedItem::Ask { request, .. } = i { Some(request.id.clone()) } else { None }).collect();
-    feed.extend(Inbox::new(ws.inbox_dir()).pending().into_iter().filter(|r| !shown.contains(&r.id)).map(|request| FeedItem::Ask { request, answer: None }));
-    feed
+    feed.extend(Inbox::new(ws.inbox_dir()).pending().into_iter().filter(|r| !shown.contains(&r.id)).map(|request| FeedItem::Ask {
+        request,
+        answer: None,
+        submission: None,
+    }));
+    LoadedFeed { items: feed, not_loaded: None, damaged }
 }
 
 /// A feed rebuilt from what a project saved: the request, the checks, the agent's last words,
@@ -198,39 +406,204 @@ pub fn history(ws: &Workspace) -> Vec<FeedItem> {
     if matches!(m.status, Status::NeedsYou) && !m.note.is_empty() {
         feed.push(FeedItem::Error { message: m.note.clone(), remediation: None, log: None });
     }
-    feed.extend(Inbox::new(ws.inbox_dir()).pending().into_iter().map(|request| FeedItem::Ask { request, answer: None }));
+    feed.extend(Inbox::new(ws.inbox_dir()).pending().into_iter().map(|request| FeedItem::Ask { request, answer: None, submission: None }));
     feed
 }
 
 /// Write the feed into the project folder (only one that exists; never creates one). A feed
 /// saved by a newer Craft Anything is never written over (docs/file-formats.md).
-pub fn save(root: &Path, feed: &[FeedItem]) -> Result<(), ToolError> {
+pub fn save(root: &Path, feed: &mut LoadedFeed) -> Result<(), ToolError> {
+    save_with_limit(root, feed, MAX_FEED_BYTES)
+}
+
+fn save_with_limit(root: &Path, feed: &mut LoadedFeed, max_bytes: u64) -> Result<(), ToolError> {
+    if let Some(error) = &feed.not_loaded {
+        return Err(error.clone());
+    }
     if !root.is_dir() {
-        return Ok(());
+        return Err(ToolError::new(ErrorCode::FileError, "The project's folder isn't available, so its conversation wasn't saved."));
     }
-    let newer = std::fs::read(root.join(FEED_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v.get("version").and_then(Value::as_u64))
-        .is_some_and(|v| v > u64::from(FEED_VERSION));
-    if newer {
-        return Err(ToolError::new(ErrorCode::NotSupported, "This project's conversation was saved by a newer Craft Anything, so it isn't changed.")
-            .with_remediation("Update Craft Anything to keep its conversation up to date."));
+    // This stable file is never removed by saving. A submitter already owns its request lock;
+    // nothing inside this guard may acquire a request lock (request → feed, never the reverse).
+    let _guard = lock_feed(root)?;
+    let path = root.join(FEED_FILE);
+    let previous = read_previous(&path)?;
+    if let Some(original) = &feed.damaged
+        && previous.as_deref() != Some(original.as_slice())
+    {
+        return Err(ToolError::new(ErrorCode::FileChanged, "The damaged conversation changed before it could be saved.")
+            .with_remediation("Reopen the project to read the current conversation. Nothing was written."));
     }
-    let json = serde_json::to_vec(&Saved { version: FEED_VERSION, items: feed.to_vec() }).map_err(|e| ToolError::internal(e.to_string()))?;
-    crate::project::write_atomic(&root.join(FEED_FILE), &json)
+    let mut items = feed.items.clone();
+    let damaged = match previous {
+        Some(bytes) => match decode(&bytes)? {
+            Some(saved) => {
+                merge_submissions(root, &mut items, saved)?;
+                None
+            }
+            None => Some(bytes),
+        },
+        None => None,
+    };
+    let backup = damaged.as_ref().map(|_| unused_backup_path(root)).transpose()?;
+    if let Some(backup) = &backup {
+        let notice =
+            FeedItem::Error { message: DAMAGED_NOTICE.into(), remediation: Some(format!("The complete original is kept at {}.", backup.display())), log: None };
+        if let Some(item) = items.iter_mut().find(|item| matches!(item, FeedItem::Error { message, .. } if message == DAMAGED_NOTICE)) {
+            *item = notice;
+        } else {
+            items.insert(0, notice);
+        }
+    }
+    let saved = Saved { version: FEED_VERSION, items };
+    let json = serde_json::to_vec(&saved).map_err(|e| ToolError::internal(e.to_string()))?;
+    if json.len() as u64 > max_bytes {
+        return Err(ToolError::new(ErrorCode::OverLimit, "The conversation is too large to save safely. Its saved file is unchanged."));
+    }
+    if let Some((backup, bytes)) = backup.as_ref().zip(damaged.as_ref()) {
+        keep_damaged(root, backup, bytes)?;
+    }
+    crate::project::write_atomic(&path, &json)?;
+    feed.items = saved.items;
+    feed.damaged = None;
+    #[cfg(unix)]
+    std::fs::File::open(root).and_then(|file| file.sync_all()).map_err(|error| ToolError::io(root.display(), error))?;
+    Ok(())
+}
+
+/// Choose a name without writing anything, so the final notice fits the save limit before a
+/// recovery copy is made. The writer still uses `create_new` if another process takes the name.
+fn unused_backup_path(root: &Path) -> Result<PathBuf, ToolError> {
+    let dir = root.join(BACKUP_DIR);
+    for _ in 0..64 {
+        let id = BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("feed-{}-{id}.json", std::process::id()));
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+            Ok(_) => continue,
+            Err(error) => return Err(ToolError::io(path.display(), error)),
+        }
+    }
+    Err(ToolError::new(ErrorCode::FileError, "Couldn't reserve a new conversation recovery copy. The original is unchanged."))
+}
+
+/// Keep one new, private copy. These are personal recovery files: never overwrite or delete an
+/// existing entry, including a partial copy left by a failed write.
+fn keep_damaged(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
+    let dir = root.join(BACKUP_DIR);
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !std::fs::symlink_metadata(&dir).map_err(|e| ToolError::io(dir.display(), e))?.is_dir() {
+                return Err(ToolError::invalid(format!("{} is not a recovery folder", dir.display())));
+            }
+        }
+        Err(error) => return Err(ToolError::io(dir.display(), error)),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|error| ToolError::io(path.display(), error))?;
+    file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|e| {
+        ToolError::io(path.display(), e).with_remediation("The original conversation is unchanged. The incomplete copy is kept at the reported path.")
+    })?;
+    #[cfg(unix)]
+    for parent in [&dir, root] {
+        std::fs::File::open(parent).and_then(|file| file.sync_all()).map_err(|e| ToolError::io(parent.display(), e))?;
+    }
+    Ok(())
 }
 
 /// Record an answer given while no run is going (straight into the saved feed). `request` is the
 /// question, taken before it was answered: one the saved conversation doesn't have yet (posted
 /// from outside a run) is added with its answer, rather than lost once it stops waiting (#176).
 pub fn record_answer(ws: &Workspace, request: &Request, shown: &str) -> Result<(), ToolError> {
-    let mut feed = load(ws);
+    let mut feed = load_for_write(ws);
     if !feed.iter().any(|i| matches!(i, FeedItem::Ask { request: r, .. } if r.id == request.id)) {
-        feed.push(FeedItem::Ask { request: request.clone(), answer: None });
+        feed.push(FeedItem::Ask { request: request.clone(), answer: None, submission: None });
     }
     answered(&mut feed, &request.id, shown);
-    save(&ws.root, &feed)
+    save(&ws.root, &mut feed)
+}
+
+/// Persist the exact reply while the inbox owns its request lock. Failure is returned before
+/// answer publication, so the waiting agent cannot consume words that were never saved.
+pub(crate) fn record_submission(ws: &Workspace, request: &Request, shown: &str, submission: &str) -> Result<(), ToolError> {
+    let mut feed = load_for_write(ws);
+    if !feed.iter().any(|item| matches!(item, FeedItem::Ask { request: current, .. } if current.id == request.id)) {
+        feed.push(FeedItem::Ask { request: request.clone(), answer: None, submission: None });
+    }
+    submitted(&mut feed, &request.id, shown, submission);
+    save(&ws.root, &mut feed)
+}
+
+fn lock_feed(root: &Path) -> Result<std::fs::File, ToolError> {
+    let inbox = root.join("inbox");
+    let mut directory = std::fs::DirBuilder::new();
+    directory.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        directory.mode(0o700);
+    }
+    // `inbox` was already reserved in older projects. Create only this record directory:
+    // a missing project root must remain missing, and a linked inbox must not be followed.
+    match directory.create(&inbox) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(ToolError::io(inbox.display(), error)),
+    }
+    let metadata = std::fs::symlink_metadata(&inbox).map_err(|error| ToolError::io(inbox.display(), error))?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(ToolError::invalid("This project's inbox isn't a regular directory. Its conversation was not saved."));
+    }
+    let path = root.join(FEED_LOCK);
+    let file = craft_anything_platform::fs::open_lock_file(&path, true)?;
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < std::time::Duration::from_secs(2) => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(ToolError::new(ErrorCode::TimedOut, "Another writer is saving this project's conversation.")
+                    .with_remediation("Keep your reply and retry after that save finishes."));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(ToolError::io(path.display(), error)),
+        }
+    }
+}
+
+/// Merge only receipt-bound answers, under the feed lock. Independent requests may have
+/// loaded the same old feed; each save must retain the other one's already persisted words.
+fn merge_submissions(root: &Path, items: &mut Vec<FeedItem>, saved: Vec<FeedItem>) -> Result<(), ToolError> {
+    let inbox = Inbox::new(root.join("inbox"));
+    for item in saved {
+        let FeedItem::Ask { request, submission: Some(saved_id), .. } = &item else { continue };
+        let Some(local) = items.iter_mut().find(|item| matches!(item, FeedItem::Ask { request: local, .. } if local.id == request.id)) else {
+            items.push(item);
+            continue;
+        };
+        let FeedItem::Ask { submission: local_id, .. } = local else { continue };
+        if local_id.as_ref().is_none_or(|local_id| local_id == saved_id) {
+            *local = item;
+            continue;
+        }
+        let current = inbox.current_submission(&request.id)?;
+        if current == *local_id {
+            continue;
+        }
+        // A different staged receipt can belong to a retry whose feed save failed. It does
+        // not supersede the reply already on disk. Keep that reply while retaining this
+        // writer's other events, rather than making every later save fail on its stale row.
+        *local = item;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -238,6 +611,248 @@ mod tests {
     use super::*;
     use crate::inbox::RequestKind;
     use crate::workspace::TargetRef;
+
+    // Existing format fixtures seed a writable value directly. Production writers retain load state.
+    fn save(root: &Path, items: &[FeedItem]) -> Result<(), ToolError> {
+        super::save(root, &mut LoadedFeed { items: items.to_vec(), not_loaded: None, damaged: None })
+    }
+
+    #[test]
+    fn a_failed_new_retry_does_not_block_a_stale_runs_later_events() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Keep the conversation", TargetRef::None).unwrap();
+        let inbox = Inbox::new(ws.inbox_dir());
+        let id = inbox.post(RequestKind::Question, "Which colour?", "", Vec::new(), true, None).unwrap();
+        let answer = |text: &str| crate::inbox::Answer { text: Some(text.into()), ..Default::default() };
+        let stage_saved = |text: &str| {
+            inbox.answer_with(&id, &answer(text), text, |request, submission| {
+                record_submission(&ws, request, text, submission)?;
+                Err(ToolError::invalid("Publication was interrupted."))
+            })
+        };
+        assert!(stage_saved("Blue").is_err());
+        let mut live = load_for_write(&ws);
+        assert!(stage_saved("Green").is_err());
+        let saved_reply = load(&ws).into_iter().find(|item| matches!(item, FeedItem::Ask { request, .. } if request.id == id)).unwrap();
+        assert!(matches!(&saved_reply, FeedItem::Ask { answer: Some(shown), .. } if shown == "Green"));
+        assert!(inbox.answer_with(&id, &answer("Red"), "Red", |_, _| Err(ToolError::invalid("The new reply could not be saved."))).is_err());
+
+        let event = FeedItem::Agent { text: "The run continued while the retry was pending.".into(), streaming: false };
+        live.push(event.clone());
+        super::save(&ws.root, &mut live).expect("a failed newer retry must not block later run events");
+        for items in [&live.items, &load(&ws)] {
+            assert!(items.contains(&saved_reply), "the already saved reply survives the stale writer");
+            assert!(items.contains(&event), "unsaved run events are reconciled with the saved reply");
+        }
+        let mut displayed = live.items.clone();
+        project_deliveries(&ws.root, &mut displayed);
+        assert!(displayed.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: None, .. } if request.id == id)));
+        assert!(displayed.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("Green"))));
+
+        inbox.answer_recorded(&ws, &id, &answer("Red"), "Red").unwrap();
+        let saved = load(&ws);
+        assert!(saved.contains(&event));
+        assert!(saved.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: Some(shown), .. } if request.id == id && shown == "Red")));
+    }
+
+    #[test]
+    fn delivery_notices_translate_templates_without_changing_saved_words() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Keep the words", TargetRef::None).unwrap();
+        let inbox = Inbox::new(ws.inbox_dir());
+        let id = inbox.post(RequestKind::Question, "Question {reply}", "", Vec::new(), true, None).unwrap();
+        let shown = "Reply {question}";
+        let answer = crate::inbox::Answer { text: Some(shown.into()), ..Default::default() };
+        assert!(
+            inbox
+                .answer_with(&id, &answer, shown, |request, submission| {
+                    record_submission(&ws, request, shown, submission)?;
+                    Err(ToolError::invalid("Publication was interrupted."))
+                })
+                .is_err()
+        );
+        let saved = std::fs::read(ws.root.join(FEED_FILE)).unwrap();
+        for unreadable in [false, true] {
+            if unreadable {
+                std::fs::write(ws.inbox_dir().join(format!("{id}.delivery.json")), b"malformed receipt").unwrap();
+            }
+            let translated = for_display_with(&ws, |notice| match notice {
+                DeliveryNotice::Unconfirmed { question, reply } => {
+                    craft_anything_platform::text::fill("Saved reply: {reply}; question: {question}", &[("reply", reply), ("question", question)])
+                }
+                DeliveryNotice::Retry => "Translated retry guidance".into(),
+                DeliveryNotice::ReadFailed { reason } => format!("Translated failure: {reason}"),
+            });
+            let (message, guidance) = translated
+                .iter()
+                .find_map(|item| match item {
+                    FeedItem::Error { message, remediation, .. } if message.starts_with("Saved reply:") => Some((message, remediation.as_deref().unwrap())),
+                    _ => None,
+                })
+                .expect("the projected notice uses the client's wording");
+            assert_eq!(message, "Saved reply: Reply {question}; question: Question {reply}", "inserted user text remains literal");
+            assert!(if unreadable { guidance.starts_with("Translated failure:") } else { guidance == "Translated retry guidance" });
+            assert_eq!(std::fs::read(ws.root.join(FEED_FILE)).unwrap(), saved, "translation never changes the saved reply or receipt identity");
+            if unreadable {
+                assert_eq!(std::fs::read(ws.inbox_dir().join(format!("{id}.delivery.json"))).unwrap(), b"malformed receipt");
+            }
+            assert!(translated.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: None, .. } if request.id == id)));
+        }
+    }
+
+    #[test]
+    fn an_unusable_inbox_does_not_redirect_the_feed_lock_or_replace_history() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Keep my conversation", TargetRef::None).unwrap();
+        let original = br#"{"version":5,"items":[{"User":"Keep this conversation"}]}"#;
+        let path = ws.root.join(FEED_FILE);
+        std::fs::write(&path, original).unwrap();
+        let mut loaded = load_for_write(&ws);
+        loaded.push(FeedItem::Paused);
+        let before = loaded.items.clone();
+        std::fs::write(ws.inbox_dir(), b"An unexpected record").unwrap();
+        assert!(super::save(&ws.root, &mut loaded).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read(ws.inbox_dir()).unwrap(), b"An unexpected record");
+        assert_eq!(loaded.items, before);
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(ws.inbox_dir()).unwrap();
+            let outside = d.path().join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, ws.inbox_dir()).unwrap();
+            assert!(super::save(&ws.root, &mut loaded).is_err());
+            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "a linked inbox cannot receive our lock");
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(loaded.items, before);
+        }
+    }
+
+    #[test]
+    fn an_unreadable_feed_stays_read_only_after_it_is_repaired() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Fallback", TargetRef::None).unwrap();
+        let path = ws.root.join(FEED_FILE);
+        std::fs::create_dir(&path).unwrap();
+        let mut loaded = load_for_write(&ws);
+        std::fs::remove_dir(&path).unwrap();
+        let repaired = br#"{"version":5,"items":[{"User":"Keep this conversation"}]}"#;
+        std::fs::write(&path, repaired).unwrap();
+        loaded.push(FeedItem::Paused);
+        assert!(super::save(&ws.root, &mut loaded).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), repaired);
+    }
+
+    #[test]
+    fn damaged_bytes_are_kept_and_the_copy_is_reported_before_replacement() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Fallback", TargetRef::None).unwrap();
+        let path = ws.root.join(FEED_FILE);
+        let original = b"{\"version\":5,\"items\":[\xff\x00";
+        std::fs::write(&path, original).unwrap();
+        let dir = ws.root.join(BACKUP_DIR);
+        std::fs::create_dir(&dir).unwrap();
+        let personal = dir.join("personal-notes.txt");
+        std::fs::write(&personal, "Keep my notes").unwrap();
+        let mut loaded = load_for_write(&ws);
+        loaded.push(FeedItem::Paused);
+        super::save(&ws.root, &mut loaded).unwrap();
+        let backup = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).find(|p| p != &personal).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&personal).unwrap(), "Keep my notes");
+        assert!(
+            load(&ws).iter().any(|item| matches!(item, FeedItem::Error { remediation: Some(message), .. } if message.contains(&backup.display().to_string())))
+        );
+        super::save(&ws.root, &mut loaded).unwrap();
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2, "ordinary saves do not make more backups");
+    }
+
+    #[test]
+    fn a_failed_backup_does_not_replace_the_source_or_claim_success() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Fallback", TargetRef::None).unwrap();
+        let path = ws.root.join(FEED_FILE);
+        let original = b"broken bytes";
+        std::fs::write(&path, original).unwrap();
+        let blocked = ws.root.join(BACKUP_DIR);
+        std::fs::write(&blocked, "An existing personal file").unwrap();
+        let mut loaded = load_for_write(&ws);
+        let before = loaded.items.clone();
+        assert!(super::save(&ws.root, &mut loaded).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(loaded.items, before);
+        assert_eq!(std::fs::read_to_string(&blocked).unwrap(), "An existing personal file");
+        std::fs::remove_file(blocked).unwrap();
+        super::save(&ws.root, &mut loaded).unwrap();
+        assert_ne!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn oversized_save_retries_leave_damaged_bytes_without_recovery_copies() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Fallback", TargetRef::None).unwrap();
+        let path = ws.root.join(FEED_FILE);
+        let mut loaded = load_for_write(&ws);
+        let original = b"broken conversation";
+        std::fs::write(&path, original).unwrap();
+        let before = loaded.items.clone();
+        let without_path = serde_json::to_vec(&Saved { version: FEED_VERSION, items: before.clone() }).unwrap().len() as u64;
+        let dir = ws.root.join(BACKUP_DIR);
+
+        // The original items fit; adding the complete recovery path is what exceeds the limit.
+        // Use a small limit to exercise the real save path without a 64 MiB fixture.
+        for _ in 0..2 {
+            assert_eq!(save_with_limit(&ws.root, &mut loaded, without_path).unwrap_err().code, ErrorCode::OverLimit);
+            assert!(!dir.exists(), "a rejected save must not create a recovery folder or copy");
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(loaded.items, before);
+        }
+
+        std::fs::create_dir(&dir).unwrap();
+        let personal = dir.join("personal-notes.txt");
+        std::fs::write(&personal, "Keep my notes").unwrap();
+        assert_eq!(save_with_limit(&ws.root, &mut loaded, without_path).unwrap_err().code, ErrorCode::OverLimit);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read_to_string(&personal).unwrap(), "Keep my notes");
+
+        super::save(&ws.root, &mut loaded).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "a later valid save keeps exactly one complete copy");
+        let backup = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).find(|p| p != &personal).unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), original);
+        assert_ne!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn a_damaged_feed_replaced_elsewhere_must_be_loaded_again() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Fallback", TargetRef::None).unwrap();
+        let path = ws.root.join(FEED_FILE);
+        std::fs::write(&path, "damaged").unwrap();
+        let mut loaded = load_for_write(&ws);
+        let repaired = br#"[{"User":"Recovered elsewhere"}]"#;
+        std::fs::write(&path, repaired).unwrap();
+        assert_eq!(super::save(&ws.root, &mut loaded).unwrap_err().code, ErrorCode::FileChanged);
+        assert_eq!(std::fs::read(path).unwrap(), repaired);
+        assert!(!ws.root.join(BACKUP_DIR).exists());
+    }
+
+    #[test]
+    fn oversized_and_newer_feeds_cannot_be_replaced_by_fallback_history() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Fallback", TargetRef::None).unwrap();
+        let path = ws.root.join(FEED_FILE);
+        std::fs::File::create(&path).unwrap().set_len(MAX_FEED_BYTES + 1).unwrap();
+        let mut loaded = load_for_write(&ws);
+        assert_eq!(super::save(&ws.root, &mut loaded).unwrap_err().code, ErrorCode::OverLimit);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), MAX_FEED_BYTES + 1);
+        let future = br#"{"version":999,"items":{"future":"shape"}}"#;
+        std::fs::write(&path, future).unwrap();
+        let mut loaded = load_for_write(&ws);
+        assert_eq!(super::save(&ws.root, &mut loaded).unwrap_err().code, ErrorCode::NotSupported);
+        assert_eq!(std::fs::read(path).unwrap(), future);
+        assert!(!ws.root.join(BACKUP_DIR).exists());
+    }
 
     #[test]
     fn file_formats_doc_lists_current_manifest_and_feed_versions() {
@@ -340,7 +955,8 @@ mod tests {
         let _ = std::fs::remove_file(inbox.dir().join(format!("{id}.request.json")));
         let _ = std::fs::remove_file(inbox.dir().join(format!("{id}.answer.json")));
         record_answer(&ws, &question, "Minimal").unwrap();
-        let asks = |f: &[FeedItem]| f.iter().filter(|i| matches!(i, FeedItem::Ask { request, answer: Some(a) } if request.id == id && a == "Minimal")).count();
+        let asks =
+            |f: &[FeedItem]| f.iter().filter(|i| matches!(i, FeedItem::Ask { request, answer: Some(a), .. } if request.id == id && a == "Minimal")).count();
         assert_eq!(asks(&load(&ws)), 1, "kept with its answer");
         record_answer(&ws, &question, "Minimal").unwrap();
         assert_eq!(asks(&load(&ws)), 1, "not twice");
