@@ -2,18 +2,21 @@
 //! agent — can list them, read one with its conversation, and answer its questions without the
 //! app. Ids follow docs/tool-ids.md.
 
-use crate::feed;
 use crate::inbox::{Answer, Inbox};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use crate::workspace::{ACTION_KINDS, ActionKind, Approval, ProjectUsage, USAGE_FILE, Workspace};
+use crate::{ai_requests, feed, journal};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::sync::Mutex;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
+
+pub const AI_REQUESTS_TOOL: &str = "project_ai_requests_show";
+const AI_REQUESTS_COVER: &str = "This covers finished requests to API backends. A request still in progress when the app ended has no record, and agent apps send their own requests, which aren't counted. Requests outside a project, such as model lists and connection tests in Settings, aren't saved.";
 
 /// Sets an unreadable usage.json aside and starts counting again.
 pub const USAGE_RESET_TOOL: &str = "project_usage_reset";
@@ -33,6 +36,17 @@ pub fn specs() -> Vec<ToolSpec> {
             requires: Requires::Nothing,
             input_schema: schema_of::<ListParams>,
             run: project_list,
+        },
+        ToolSpec {
+            id: AI_REQUESTS_TOOL,
+            title: "Show AI requests",
+            summary: "The requests the open project sent to API backends, newest first (paged with offset/limit; one journal day with `day`): when each started, its backend, model and type, whether it was a retry, how long Craft Anything held it, the time to first data and to first text, the total time, how it ended, its HTTP status, the retry time the service sent and the tokens it reported (null: unknown or none). With a request count, a count for each type, the count of HTTP 429 refusals and the slowest requests.",
+            beginner: "Shows what Craft Anything asked your AI service, and how long each request took.",
+            toolset: Toolset::Projects,
+            effects: Effects::READ_ONLY,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<AiRequestsParams>,
+            run: project_ai_requests_show,
         },
         ToolSpec {
             id: "project_show",
@@ -200,6 +214,70 @@ pub fn specs() -> Vec<ToolSpec> {
             run: project_usage_reset,
         },
     ]
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AiRequestsParams {
+    /// Only this journal day (`YYYY-MM-DD`, UTC); every day when omitted.
+    #[serde(default)]
+    pub day: Option<String>,
+    /// How many of the newest records to skip.
+    #[serde(default)]
+    pub offset: usize,
+    /// At most 500; default 50.
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+fn project_ai_requests_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: AiRequestsParams = parse_params(params)?;
+    let root = ctx.session.project.as_ref().map(|pr| pr.root.clone()).ok_or_else(|| {
+        ToolError::unavailable("Request records are kept per project, and no project is open.").with_remediation("Open or create a project (.cany) first.")
+    })?;
+    if p.day.as_deref().is_some_and(|day| !journal::is_day(day)) {
+        return Err(ToolError::invalid("`day` is a journal day, written as YYYY-MM-DD."));
+    }
+    let (days, unlisted) = journal::list_days(&root);
+    let wanted: Vec<String> = days.iter().filter(|d| p.day.as_ref().is_none_or(|day| day == *d)).cloned().collect();
+    let mut found = ai_requests::read(&root, &wanted, || ctx.cancel.check())?;
+    found.unreadable = found.unreadable.saturating_add(unlisted);
+    let total = found.requests.len();
+    let mut by_type = BTreeMap::<ai_requests::RequestType, usize>::new();
+    for request in &found.requests {
+        *by_type.entry(request.request_type).or_default() += 1;
+    }
+    let rate_limited = found.requests.iter().filter(|r| r.result == ai_requests::RequestResult::RateLimited).count();
+    let mut slowest: Vec<&ai_requests::AiRequest> = found.requests.iter().collect();
+    slowest.sort_by_key(|r| std::cmp::Reverse(r.total_ms));
+    slowest.truncate(5);
+    let limit = p.limit.unwrap_or(50).clamp(1, 500);
+    let page: Vec<&ai_requests::AiRequest> = found.requests.iter().skip(p.offset).take(limit).collect();
+    let next = p.offset.saturating_add(page.len());
+    let mut out = json!({
+        "covers": AI_REQUESTS_COVER,
+        "day": p.day,
+        "days": days,
+        "request_count": total,
+        "by_type": by_type,
+        "rate_limited_count": rate_limited,
+        "slowest": slowest,
+        "requests": page,
+        "next_offset": (next < total).then_some(next),
+        "partial": found.unreadable > 0,
+        "unreadable_entries": found.unreadable,
+    });
+    if total == 0
+        && let Some(o) = out.as_object_mut()
+    {
+        let message = match &p.day {
+            _ if found.unreadable > 0 => "Some request records can't be read, and no other AI request is recorded here.".to_string(),
+            Some(day) => format!("No AI requests are recorded for {day}."),
+            None => "No AI requests are recorded here.".to_string(),
+        };
+        o.insert("message".into(), json!(message));
+    }
+    Ok(ToolOutput::Value(out))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

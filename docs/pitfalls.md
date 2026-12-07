@@ -923,6 +923,16 @@ the empty string (macOS, for one), and `target_abi` names the ABI (`""` on most 
 or `eabi` on embedded ones, `macabi` for Mac Catalyst); read both as known keys so an ABI-gated
 library counts.
 
+**A Cargo binary layout the program picker didn't read.** The picker knew `[[bin]]` and
+`src/main.rs` but not Cargo's `src/bin/*.rs` or `src/bin/*/main.rs` discovery. With a shared
+target directory the unnamed fallback only looks inside the app, so a `src/bin`-only app had no
+program to start. Read the layout Cargo does, and stop at `autobins = false`; a manifest field
+that turns discovery off must turn it off in the picker too, while an explicit `[[bin]]` still
+counts. A bounded `src/bin` read must report when it stopped early or an entry failed: when none
+of the names it read has a build, the project's own target folder may hold the program whose name
+it didn't read. A workspace member glob or member manifest must report a failed read too: an
+unread member list leaves the names incomplete, so the own-target fallback still applies.
+
 **More than one way to build the engine.** The CLI's `commands` listing built its own engine
 from default settings, so it missed the plugins (and the person's settings) every other command
 had. Build the engine through one function per app (`make_engine` in the CLI) and add new layers'

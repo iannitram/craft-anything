@@ -37,6 +37,7 @@ pub mod project;
 pub mod prompt_box;
 pub mod raw_view;
 pub mod report;
+mod requests_ui;
 pub mod schema_form;
 pub mod settings_ui;
 pub mod sidebar;

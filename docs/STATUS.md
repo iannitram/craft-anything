@@ -877,6 +877,20 @@ the omitted marker is absent on the former renderer.
 Checked against the registered tool implementations and rebuild feed writer; no live install,
 launch or preview was run for this documentation correction.
 
+### API request rate and timing (R5.4)
+
+Craft Anything records each HTTP call that it sends to an API backend you set up, and each call
+of a connection test. This includes failed calls, resends, summaries, model lists and context size
+lookups. Searches for local servers, and the model lists in the dialog that adds an AI, get no
+record. A request of a project goes to the project journal, and `project_ai_requests_show` reads
+it. A record holds no prompt text, reply text, header, key, address or error message.
+
+The title bar shows the backend of the newest request, its requests in the last 60 seconds and the
+current delay. The label opens the last 50 finished requests. These figures belong to one window.
+They do not include other apps or other Craft Anything processes, and coding agents send their own
+requests. Tests use stand-in servers and the app without a screen. No live provider run and no
+screen reader test was made.
+
 ## Known limits
 
 - Locks: every mutex but the browser viewer's goes through `platform::sync`. A deadlock on one thread or across

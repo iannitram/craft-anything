@@ -752,6 +752,11 @@ been run live.
 - [x] Say in the feed when a build is waiting for its turn (#668)
       — claimed: justinjohn0306, branch feature/r5.4-say-when-a-request-waits
 - [ ] A tokens-per-minute limit isn't covered by the request pacing (#668)
+- [x] Show the request rate of an API backend and where the time of each request goes: a title bar
+      label, a list of recent requests, records in the project journal and `project_ai_requests_show`.
+      It measures only (`project_ai_requests_show` reads a project's records; tests against
+      stand-in servers, not run live against a provider)
+      — claimed: KenRylo-One, branch `feature/r5.4-request-timing`; implementation: `a8a27e10`, `454160a7`, `9b0bd4fb`
 - [x] Find LM Studio on another port (#73): the port in its settings file (when it is there) and
       the ports 1235-1239 are probed like the usual servers; OpenCode's own `baseURL`s were already
       read (#83)
@@ -1992,6 +1997,13 @@ Owner: open · Status: in progress
       `risc0`, `openwrt`, `ibm` and `amd`. Read every value rustc reports for those keys, as
       `target_abi` now does, and cover the active and inactive cases.
       — claimed: Agapenordev, branch bugfix/r2.7-cargo-target-values
+- [x] The program picker reads `[[bin]]` and `src/main.rs` but not Cargo's auto-discovered
+      `src/bin/<name>.rs` or `src/bin/<name>/main.rs` binaries, and infers a `src/main.rs` binary
+      even when `package.autobins = false`. With a shared or external target directory the
+      fallback only searches inside `app`, so Play, pins and checks find no program for a
+      `src/bin`-only app. Read those binaries, respect `autobins`, and cover the external-target
+      and autobins cases; PR #2717
+      — claimed: AlexJoaquimPereira, branch bugfix/r2.7-cargo-src-bin-programs
 
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress
