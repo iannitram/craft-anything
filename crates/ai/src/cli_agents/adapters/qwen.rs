@@ -22,8 +22,48 @@ impl AgentAdapter for Qwen {
         true
     }
 
+    fn has_model_catalog(&self) -> bool {
+        true
+    }
+
+    fn model_catalog(
+        &self,
+        config: &BackendConfig,
+        options: &BackendOptions,
+        directory: Option<&Path>,
+        stop: &Stop,
+    ) -> Result<Vec<models::AgentModel>, ToolError> {
+        let metadata = super::super::acp_model_metadata(config, options, directory, stop)?;
+        Ok(catalogue(&metadata))
+    }
+
+    fn validate_model(&self, config: &BackendConfig, options: &BackendOptions, directory: Option<&Path>, stop: &Stop) -> Result<(), ToolError> {
+        stop.check()?;
+        self.validate_options(options)?;
+        if options.cli_model.as_deref().map(str::trim).filter(|model| !model.is_empty()).is_none() && options.cli_thinking.is_none() {
+            return Ok(());
+        }
+        let catalog = self.model_catalog(config, options, directory, stop)?;
+        if catalog.is_empty() && options.cli_thinking.is_none() {
+            return Ok(());
+        }
+        models::validate(options, &catalog)
+    }
+
     fn plain_fallback(&self) -> bool {
         false
+    }
+
+    fn model_in_use(&self, options: Option<&BackendOptions>) -> Option<String> {
+        Some(
+            options
+                .and_then(|options| options.cli_model.as_deref().map(str::trim).filter(|model| !model.is_empty()).map(str::to_string))
+                .unwrap_or_else(|| "Qwen Code default".into()),
+        )
+    }
+
+    fn model_choices(&self, config: &BackendConfig, options: &BackendOptions) -> Result<Vec<String>, ToolError> {
+        Ok(self.model_catalog(config, options, None, &Stop::default())?.into_iter().map(|model| model.id).collect())
     }
 
     fn check_tool_server(&self, stop: &CancelToken) -> Result<(), ToolError> {
@@ -48,10 +88,11 @@ impl AgentAdapter for Qwen {
 
     /// Qwen's `--approval-mode default` still runs read-only shell commands, and commands matching
     /// an allow rule the person saved in Qwen itself, without a `session/request_permission`. The
-    /// host never sees those calls, so it cannot refuse them: a project whose Approvals refuse
-    /// commands is not started with Qwen ([`runs_some_commands_unasked`]). A project that asks
-    /// still gets a card for every command Qwen does ask about. Saved allow rules are the person's
-    /// own, in Qwen's settings; nothing here can read or override them (no flag does).
+    /// host never sees those calls, so it cannot enforce `Refuse` or `Ask` ("a card for every
+    /// command"): a project whose effective Commands approval is `Ask` or `Refuse` is not started
+    /// with Qwen ([`runs_some_commands_unasked`]). Only a project whose Commands approval is
+    /// `Allow` may start with Qwen. Saved allow rules are the person's own, in Qwen's settings;
+    /// nothing here can read or override them (no flag does).
     fn runs_some_commands_unasked(&self) -> bool {
         true
     }
@@ -76,6 +117,18 @@ impl AgentAdapter for Qwen {
     }
 }
 
+/// Models advertised by Qwen's ACP session, in order, including its current model if not already
+/// listed. Returns an empty list when the session does not advertise any models.
+fn catalogue(metadata: &super::super::acp::ModelMetadata) -> Vec<models::AgentModel> {
+    let mut ordered: Vec<String> = Vec::new();
+    for id in metadata.models.iter().chain(std::iter::once(&metadata.current_model)) {
+        if !id.is_empty() && !ordered.contains(id) {
+            ordered.push(id.clone());
+        }
+    }
+    ordered.into_iter().map(|id| models::AgentModel { name: id.clone(), thinking: Vec::new(), id }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,7 +139,7 @@ mod tests {
         for id in ["qwen-code", "qwen"] {
             let adapter = adapters.for_agent(id);
             assert!(adapter.ids().contains(&"qwen-code"), "{id} gets the Qwen adapter, not the plain one");
-            assert!(adapter.requires_acp() && !adapter.plain_fallback());
+            assert!(adapter.requires_acp() && !adapter.plain_fallback() && adapter.has_model_catalog());
         }
         assert_eq!(super::super::acp::acp_args("qwen-code"), Some(&["--experimental-acp"][..]));
     }
@@ -133,5 +186,37 @@ mod tests {
             assert!(Qwen.validate_access(access).is_err(), "{access:?} must be refused");
         }
         assert!(Qwen.validate_access(Access::Build).is_ok());
+    }
+
+    #[test]
+    fn model_in_use_shows_saved_model_or_qwen_default() {
+        assert_eq!(Qwen.model_in_use(None).as_deref(), Some("Qwen Code default"));
+        let blank = BackendOptions { cli_model: Some("   ".into()), ..Default::default() };
+        assert_eq!(Qwen.model_in_use(Some(&blank)).as_deref(), Some("Qwen Code default"));
+        let chosen = BackendOptions { cli_model: Some("  qwen3-coder-plus  ".into()), ..Default::default() };
+        assert_eq!(Qwen.model_in_use(Some(&chosen)).as_deref(), Some("qwen3-coder-plus"));
+    }
+
+    #[test]
+    fn validate_model_still_refuses_extra_arguments() {
+        let config =
+            BackendConfig { name: "Qwen".into(), kind: crate::BackendKind::AgentCli, model: "qwen-code".into(), base_url: None, ssh_host: None, enabled: true };
+        let options = BackendOptions { args: vec!["--yolo".into()], cli_model: Some("qwen3-coder-plus".into()), ..Default::default() };
+        assert!(Qwen.validate_model(&config, &options, None, &Stop::default()).is_err());
+    }
+
+    #[test]
+    fn catalogue_keeps_advertised_models_without_inventing_any() {
+        let empty = super::super::acp::ModelMetadata { models: Vec::new(), current_model: String::new(), config_options: Vec::new() };
+        assert!(catalogue(&empty).is_empty());
+
+        let metadata = super::super::acp::ModelMetadata {
+            models: vec!["qwen3-coder-plus".into(), "qwen3-coder-flash".into()],
+            current_model: "qwen3-coder-plus".into(),
+            config_options: Vec::new(),
+        };
+        let models = catalogue(&metadata);
+        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["qwen3-coder-plus", "qwen3-coder-flash"]);
+        assert!(models.iter().all(|m| m.thinking.is_empty()));
     }
 }
