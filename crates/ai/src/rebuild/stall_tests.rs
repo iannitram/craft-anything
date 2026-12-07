@@ -614,3 +614,189 @@ fn the_check_retry_returns_cancellation_unchanged_on_either_attempt() {
         assert_eq!(kind.errors.lock().unwrap().len(), 1, "cancellation must stop any remaining retry");
     }
 }
+
+/// A kind whose build check always passes and whose layout check stays below `good_enough` while
+/// still passing (`passed: true`), so `finished_work` holds and the loop keeps refining until stall.
+struct FinishedWithUnmetCheck;
+
+struct PassBuildCheck;
+impl Check for PassBuildCheck {
+    fn id(&self) -> &'static str {
+        CheckResult::BUILD
+    }
+    fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
+        Ok(CheckResult::new(self.id(), cx.round, true, "Builds."))
+    }
+}
+
+struct UnmetLayoutCheck;
+impl Check for UnmetLayoutCheck {
+    fn id(&self) -> &'static str {
+        CheckResult::WEB_VISUAL
+    }
+    fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
+        let mut r = CheckResult::new(self.id(), cx.round, true, "Layout differs.");
+        r.similarity = Some(50.0);
+        Ok(r)
+    }
+}
+
+impl TargetKind for FinishedWithUnmetCheck {
+    fn id(&self) -> &'static str {
+        "finished-unmet"
+    }
+    fn words(&self) -> KindWords {
+        KindWords { button: "Build it", icon: "code", ready: "It's ready", change_hint: "Ask for a change" }
+    }
+    fn detect(&self, _cx: &DetectCx) -> Option<u32> {
+        Some(1000)
+    }
+    fn default_stack(&self, _cx: &DetectCx) -> &'static str {
+        "Scripted stack"
+    }
+    fn goal(&self) -> &'static str {
+        "a scripted app"
+    }
+    fn checks(&self, _ws: &Workspace) -> Vec<Box<dyn Check>> {
+        vec![Box::new(PassBuildCheck), Box::new(UnmetLayoutCheck)]
+    }
+}
+
+fn run_scripted_finished(ws: &mut Workspace, worker: &mut Worker, model: Box<dyn ChatModel>, message: Option<&str>) -> Result<String, ToolError> {
+    let slot = ModelSlot { name: "Scripted".into(), model, local: true, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
+    let api = ApiConversation::start(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default()).unwrap();
+    let entry = crate::BackendEntry {
+        config: crate::BackendConfig {
+            name: "Scripted".into(),
+            kind: BackendKind::OpenaiCompatible,
+            model: "scripted".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        },
+        options: Default::default(),
+    };
+    let mut kinds = KindRegistry::built_in();
+    kinds.register(Arc::new(FinishedWithUnmetCheck));
+    let opts = RunOptions { message: message.map(str::to_owned), kinds, max_rounds: 6, ..RunOptions::default() };
+    worker.run(ws, entry, Some(api), None, super::super::KeptHistory::default(), &opts)
+}
+
+struct EditThenNoteModel {
+    app: PathBuf,
+    notes: Arc<Mutex<Vec<Note>>>,
+    notes_dir: PathBuf,
+    turns: usize,
+}
+
+impl ChatModel for EditThenNoteModel {
+    fn turn(&mut self, _request: &TurnRequest<'_>, _delta: &mut dyn FnMut(Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+        self.turns += 1;
+        if self.turns == 1 {
+            std::fs::write(self.app.join("before-note.txt"), "edited before note").unwrap();
+            let id = 91;
+            let text = "make it dark";
+            self.notes.lock().unwrap().push(Note {
+                id,
+                text: text.into(),
+                shown: text.into(),
+                pictures: Vec::new(),
+                questions: Vec::new(),
+                added: std::time::SystemTime::now(),
+            });
+            notes::hand_over(&self.notes_dir, id, text, None).unwrap();
+            assert_eq!(notes::claim(&self.notes_dir).len(), 1);
+        }
+        turn(vec![Block::Text { text: "Done.".into() }], StopReason::EndTurn)
+    }
+    fn model(&self) -> String {
+        "edit-then-note".into()
+    }
+}
+
+/// Review item 1: a note claimed mid-turn after the builder already edited app/ must not count
+/// that earlier edit as carrying the note out.
+#[test]
+fn a_mid_turn_note_read_after_an_edit_is_not_carried_out_by_that_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Mid-turn note", "Build an app", TargetRef::None).unwrap();
+    std::fs::create_dir_all(ws.app_dir()).unwrap();
+    std::fs::write(ws.app_dir().join("index.html"), "<h1>Home</h1>").unwrap();
+    ws.manifest.stack = "Scripted stack".into();
+    let mut layout = CheckResult::new(CheckResult::WEB_VISUAL, 1, true, "Layout differs.");
+    layout.similarity = Some(50.0);
+    ws.manifest.checks = vec![CheckResult::new(CheckResult::BUILD, 1, true, "Builds."), layout];
+    ws.save().unwrap();
+
+    let mut worker = check_worker(&ws, false);
+    let model = EditThenNoteModel { app: ws.app_dir(), notes: Arc::clone(&worker.notes), notes_dir: notes::notes_dir(&ws.inbox_dir()), turns: 0 };
+    let err = run_scripted_finished(&mut ws, &mut worker, Box::new(model), Some("Polish it")).unwrap_err();
+    assert_eq!(err.code, ErrorCode::OverLimit, "the mid-turn note was never acted on: {err:?}");
+    assert_ne!(ws.manifest.status, Status::Ready);
+}
+
+/// Review item 2: a follow-up that stalled stays owed across a message-less Try again, so Try
+/// again must not end Ready without a file change carrying the request out.
+#[test]
+fn a_follow_up_that_stalled_stays_owed_across_a_message_less_try_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Follow-up Try again", "Build an app", TargetRef::None).unwrap();
+    std::fs::create_dir_all(ws.app_dir()).unwrap();
+    std::fs::write(ws.app_dir().join("index.html"), "<h1>Home</h1>").unwrap();
+    ws.manifest.stack = "Scripted stack".into();
+    ws.save().unwrap();
+
+    // Run 1: builder writes a file on turn 1, then changes nothing twice -> ends Ready.
+    let prompts1 = Arc::default();
+    let mut w1 = check_worker(&ws, false);
+    let m1 = WriteOnceBuilder { app: ws.app_dir(), prompts: Arc::clone(&prompts1) };
+    run_scripted_finished(&mut ws, &mut w1, Box::new(m1), Some("Build it")).unwrap();
+    assert!(BuildProgress::load(&ws.root).unwrap().stalled());
+
+    // Run 2: follow-up message, builder changes nothing twice -> stall error.
+    let prompts2 = Arc::default();
+    let mut w2 = check_worker(&ws, false);
+    let m2 = WriteOnceBuilder { app: dir.path().join("unused"), prompts: Arc::clone(&prompts2) };
+    let err2 = run_scripted_finished(&mut ws, &mut w2, Box::new(m2), Some("add dark mode")).unwrap_err();
+    assert_eq!(err2.code, ErrorCode::OverLimit, "{err2:?}");
+
+    // Run 3: message-less Try again -> must NOT end Ready.
+    let prompts3 = Arc::default();
+    let mut w3 = check_worker(&ws, false);
+    let m3 = WriteOnceBuilder { app: dir.path().join("unused"), prompts: Arc::clone(&prompts3) };
+    let err3 = run_scripted_finished(&mut ws, &mut w3, Box::new(m3), None).unwrap_err();
+    assert_eq!(err3.code, ErrorCode::OverLimit, "Try again must not end Ready while the follow-up is owed: {err3:?}");
+    assert_ne!(ws.manifest.status, Status::Ready);
+}
+
+/// Review item 4: a note waiting in `self.notes` when a stall is checked is delivered to the
+/// builder instead of ending Ready or erroring without reading it.
+#[test]
+fn a_pending_note_at_the_stall_check_is_delivered_instead_of_ending_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Pending note at stall", "Build an app", TargetRef::None).unwrap();
+    std::fs::create_dir_all(ws.app_dir()).unwrap();
+    std::fs::write(ws.app_dir().join("index.html"), "<h1>Home</h1>").unwrap();
+    ws.manifest.stack = "Scripted stack".into();
+    let mut layout = CheckResult::new(CheckResult::WEB_VISUAL, 1, true, "Layout differs.");
+    layout.similarity = Some(50.0);
+    ws.manifest.checks = vec![CheckResult::new(CheckResult::BUILD, 1, true, "Builds."), layout];
+    ws.save().unwrap();
+    let fp = ws.app_fingerprint(&CancelToken::default()).unwrap();
+    BuildProgress { fingerprint: Some(fp), unchanged_turns: 2, ..Default::default() }.save(&ws.root).unwrap();
+
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let mut worker = check_worker(&ws, false);
+    worker.notes.lock().unwrap().push(Note {
+        id: 55,
+        text: "add a footer".into(),
+        shown: "add a footer".into(),
+        pictures: Vec::new(),
+        questions: Vec::new(),
+        added: std::time::SystemTime::now(),
+    });
+    let model = WriteOnceBuilder { app: ws.app_dir(), prompts: Arc::clone(&prompts) };
+    run_scripted_finished(&mut ws, &mut worker, Box::new(model), None).unwrap();
+    let sent = prompts.lock().unwrap();
+    assert!(sent.iter().any(|p| p.contains("add a footer")), "the pending note must be delivered to the builder: {sent:?}");
+}

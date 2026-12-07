@@ -564,6 +564,7 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     assert!(w.added(&mut ws, true, true).unwrap().is_none(), "nothing added, nothing to say");
@@ -712,6 +713,7 @@ fn notes_worker(ws: &Workspace, run: &RebuildRun) -> Worker {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     }
 }
@@ -1739,6 +1741,7 @@ fn an_api_backend_builds_with_the_build_tools() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     w.attach(&ws).unwrap();
@@ -1950,6 +1953,7 @@ fn the_mechanics_sheet_is_required_without_claiming_effective_behavior() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let check = |round| w.run_checks(&ws, &SheetKind, round).unwrap().remove(0);
@@ -3591,6 +3595,7 @@ pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
@@ -4201,6 +4206,7 @@ fn preparing_the_builders_agent_does_not_lock_up() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let entry = crate::BackendEntry {
@@ -4246,6 +4252,7 @@ fn the_run_answers_the_builders_own_check_during_its_turn() {
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let mut builder = ChecksItsWork { root: ws.root.clone(), asked: None, reply: None };
@@ -4287,6 +4294,7 @@ fn a_stopped_build_answers_the_check_it_took() {
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let asks = Inbox::new(self_check::asks_dir(&ws.root));
@@ -4448,6 +4456,7 @@ fn decompiling_once_is_remembered_by_the_project() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let mut builder = Decompiles { events: Vec::new() };
@@ -4515,6 +4524,7 @@ fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let mut builder = AsksConsent::default();
@@ -4766,6 +4776,7 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let dir = notes::notes_dir(&ws.inbox_dir());
@@ -5225,6 +5236,7 @@ fn a_session_left_on_another_computer_starts_a_new_one_from_the_project() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let first = resumed_elsewhere("THE BRIEF", &ws.manifest.last_reply, None);
@@ -5283,6 +5295,7 @@ fn a_missing_session_with_nothing_to_start_from_is_said_plainly() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let e = w
@@ -5352,6 +5365,7 @@ fn the_builders_conversation_travels_with_the_project() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let adapter = KeepsSessions(store.path().to_path_buf());
@@ -5432,6 +5446,7 @@ fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
 
@@ -5528,6 +5543,7 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
             usage: None,
             self_check: None,
             reset_progress_after_notes: false,
+            note_read_baseline: None,
             taken_in_turn: Vec::new(),
         };
         w.reopen_target(&mut ws, app.as_ref(), true, deep).unwrap();
