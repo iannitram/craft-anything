@@ -1717,7 +1717,7 @@ impl Worker {
             if ended_quietly || stop_ignored {
                 let why = if stop_ignored { "didn't stop when asked; the run stops without it" } else { "ended its turn without saying so" };
                 log::warn!("The builder {why}.");
-                if let Some(mut session) = self.engine.try_session() {
+                if let Some(mut session) = self.shown().try_session() {
                     refresh_investigation(&mut session, ws);
                 }
                 // Said as the agent would have, so the feed ends its message and the clocks the turn.
