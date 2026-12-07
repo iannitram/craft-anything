@@ -23,6 +23,14 @@
       ],
       "default": null
     },
+    "request": {
+      "description": "A request (message or note) the builder has not yet changed a file for.",
+      "$ref": "#/$defs/OpenRequest",
+      "default": {
+        "baseline": null,
+        "open": false
+      }
+    },
     "unchanged_turns": {
       "type": "integer",
       "format": "uint32",
@@ -60,6 +68,25 @@
         "key",
         "round"
       ]
+    },
+    "OpenRequest": {
+      "description": "What the person asked of the builder that it may not have done yet. A stall on finished work\nends Ready only when no request is waiting: the checks of the round before a request say\nnothing about it, so a request the builder changed no file for is still owed.",
+      "type": "object",
+      "properties": {
+        "baseline": {
+          "description": "The app (its fingerprint) when the builder was first given the request; `None` until a\nscan sees it, or when no scan is available.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "open": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

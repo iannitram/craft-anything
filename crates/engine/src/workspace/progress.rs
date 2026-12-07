@@ -18,12 +18,12 @@ pub const UNCHANGED_TURN_LIMIT: u32 = 2;
 // Keep state inside an already reserved Craft directory. A project created by an older
 // version may have its own app data named build-progress.json at the root.
 pub const BUILD_PROGRESS_FILE: &str = "inbox/build-progress.json";
-pub const BUILD_PROGRESS_VERSION: u32 = 2;
+pub const BUILD_PROGRESS_VERSION: u32 = 3;
 const MAX_RECORD_BYTES: u64 = 16 * 1024;
 const MAX_ENTRIES: usize = 100_000;
 const MAX_DEPTH: usize = 64;
 
-const STEPS: &[crate::versioned::Step<Value>] = &[v0_to_v1, v1_to_v2];
+const STEPS: &[crate::versioned::Step<Value>] = &[v0_to_v1, v1_to_v2, v2_to_v3];
 const _: () = assert!(STEPS.len() == BUILD_PROGRESS_VERSION as usize);
 
 fn v0_to_v1(doc: &mut Value) -> Result<(), String> {
@@ -32,6 +32,11 @@ fn v0_to_v1(doc: &mut Value) -> Result<(), String> {
 
 /// Version 2 adds `checked`; a version 1 record has no kept check.
 fn v1_to_v2(doc: &mut Value) -> Result<(), String> {
+    v0_to_v1(doc)
+}
+
+/// Version 3 adds `request`; a version 2 record has no open request.
+fn v2_to_v3(doc: &mut Value) -> Result<(), String> {
     v0_to_v1(doc)
 }
 
@@ -49,6 +54,55 @@ pub struct BuildProgress {
     /// stays the same, the round's results stand instead of building and starting the app again.
     #[serde(default)]
     pub checked: Option<CheckedBuild>,
+    /// A request (message or note) the builder has not yet changed a file for.
+    #[serde(default)]
+    pub request: OpenRequest,
+}
+
+/// What the person asked of the builder that it may not have done yet. A stall on finished work
+/// ends Ready only when no request is waiting: the checks of the round before a request say
+/// nothing about it, so a request the builder changed no file for is still owed.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenRequest {
+    #[serde(default)]
+    pub open: bool,
+    /// The app (its fingerprint) when the builder was first given the request; `None` until a
+    /// scan sees it, or when no scan is available.
+    #[serde(default)]
+    pub baseline: Option<String>,
+}
+
+impl OpenRequest {
+    /// A request reached the run. `baseline` is the app as it stood then, when already known;
+    /// otherwise the next scan before a builder turn takes it.
+    pub fn arrived(&mut self, baseline: Option<String>) {
+        self.open = true;
+        self.baseline = baseline;
+    }
+
+    /// The scan before a builder turn: the first one after a request arrived is its baseline, and
+    /// a change since that baseline closes the request.
+    pub fn seen(&mut self, now: Option<&str>) {
+        if self.open && self.baseline.is_none() {
+            self.baseline = now.map(str::to_owned);
+        }
+        self.settle(now);
+    }
+
+    /// Close the request once the app has changed since its baseline.
+    pub fn settle(&mut self, now: Option<&str>) {
+        if self.open && self.baseline.as_deref().is_some_and(|b| Some(b) != now) {
+            self.open = false;
+            self.baseline = None;
+        }
+    }
+
+    /// Whether no request is owed: none was made, or the app has changed since the builder had it.
+    /// A request with no known baseline counts as owed.
+    pub fn carried_out(&self, now: Option<&str>) -> bool {
+        !self.open || self.baseline.as_deref().is_some_and(|b| Some(b) != now)
+    }
 }
 
 /// A check round kept with the state it judged.
@@ -63,7 +117,7 @@ pub struct CheckedBuild {
 
 impl Default for BuildProgress {
     fn default() -> Self {
-        Self { version: BUILD_PROGRESS_VERSION, fingerprint: None, unchanged_turns: 0, checked: None }
+        Self { version: BUILD_PROGRESS_VERSION, fingerprint: None, unchanged_turns: 0, checked: None, request: OpenRequest::default() }
     }
 }
 
@@ -655,10 +709,12 @@ mod tests {
         assert!(old.stalled());
         assert_eq!(old.checked, None);
         old.save(d.path()).unwrap();
-        assert!(std::fs::read_to_string(&path).unwrap().contains("\"version\": 2"));
-        // A version 1 record has no kept check; a kept one round-trips.
+        assert!(std::fs::read_to_string(&path).unwrap().contains(&format!("\"version\": {BUILD_PROGRESS_VERSION}")));
+        // A version 1 or 2 record has no kept check or open request; a kept one round-trips.
         std::fs::write(&path, r#"{"version":1,"fingerprint":"previous","unchanged_turns":1}"#).unwrap();
         assert_eq!(BuildProgress::load(d.path()).unwrap().checked, None);
+        std::fs::write(&path, r#"{"version":2,"fingerprint":"previous","unchanged_turns":1,"checked":null}"#).unwrap();
+        assert_eq!(BuildProgress::load(d.path()).unwrap().request, OpenRequest::default());
         let kept = BuildProgress { checked: Some(CheckedBuild { key: "k".into(), round: 3 }), ..old.clone() };
         kept.save(d.path()).unwrap();
         assert_eq!(BuildProgress::load(d.path()).unwrap(), kept);
