@@ -5645,27 +5645,34 @@ fn build_detach_and_api_chat_keep_build_investigations_isolated() {
     assert!(journal_text(&ws_b.investigation_dir()).contains("Keep in project B"), "project B chat writes into B's journal");
 }
 
-/// #1573 review: a builder that can run commands without asking the host can't be held to a
-/// project that refuses commands, so that project isn't started with it. Asking, or allowing,
-/// is a different thing: Qwen still asks about the commands it doesn't run on its own.
+/// #1573 review: a builder that can run commands without asking the host (such as Qwen's
+/// default-allowed read-only shell commands and saved allow rules) cannot enforce `Refuse` or `Ask`,
+/// so it is only allowed to start when the project's effective Commands approval is `Allow`.
 #[test]
-fn a_project_that_refuses_commands_is_not_started_with_a_builder_that_runs_some_unasked() {
+fn a_builder_that_runs_some_commands_unasked_only_starts_when_commands_are_allowed() {
     use craft_anything_engine::workspace::{ActionKind, Approval};
     let d = tempfile::tempdir().unwrap();
     let mut ws = Workspace::create(d.path(), "x", "A thing", TargetRef::None).unwrap();
     let adapters = crate::cli_agents::AgentAdapters::built_in();
     let qwen = adapters.for_agent("qwen-code");
     let claude = adapters.for_agent("claude-code");
-    for auto in [false, true] {
-        assert!(commands_can_be_refused(qwen.as_ref(), "Qwen", &ws, auto).is_ok(), "the project hasn't refused commands (auto {auto})");
+
+    for (approval, expected_phrase) in [(Approval::Refuse, "refuses commands"), (Approval::Ask, "asks before commands")] {
+        ws.manifest.approvals.insert(ActionKind::Commands, approval);
+        for auto in [false, true] {
+            let e = commands_policy_can_be_enforced(qwen.as_ref(), "Qwen", &ws, auto).unwrap_err();
+            assert!(e.message.contains("Qwen") && e.message.contains(expected_phrase), "{approval:?} auto={auto}: {e:?}");
+            assert!(e.remediation.as_deref().is_some_and(|r| r.contains("another AI") && r.contains("Allow")), "{e:?}");
+            assert!(
+                commands_policy_can_be_enforced(claude.as_ref(), "Claude", &ws, auto).is_ok(),
+                "a builder that asks about every command is held to {approval:?} (auto {auto})"
+            );
+        }
     }
-    ws.manifest.approvals.insert(ActionKind::Commands, Approval::Refuse);
+
+    ws.manifest.approvals.insert(ActionKind::Commands, Approval::Allow);
     for auto in [false, true] {
-        let e = commands_can_be_refused(qwen.as_ref(), "Qwen", &ws, auto).unwrap_err();
-        assert!(e.message.contains("Qwen") && e.message.contains("refuses commands"), "{e:?}");
-        assert!(e.remediation.as_deref().is_some_and(|r| r.contains("another AI")), "{e:?}");
-        assert!(commands_can_be_refused(claude.as_ref(), "Claude", &ws, auto).is_ok(), "a builder that asks about every command is held to it");
+        assert!(commands_policy_can_be_enforced(qwen.as_ref(), "Qwen", &ws, auto).is_ok(), "Allow permits Qwen (auto {auto})");
+        assert!(commands_policy_can_be_enforced(claude.as_ref(), "Claude", &ws, auto).is_ok(), "Allow permits Claude (auto {auto})");
     }
-    ws.manifest.approvals.insert(ActionKind::Commands, Approval::Ask);
-    assert!(commands_can_be_refused(qwen.as_ref(), "Qwen", &ws, false).is_ok());
 }

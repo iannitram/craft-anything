@@ -143,9 +143,9 @@ pub trait AgentAdapter: Send + Sync {
         Ok(())
     }
     /// Whether this agent can run some shell commands on its own, without asking the host, so a
-    /// project that refuses commands (Approvals: Commands = Refuse) can't be held to that choice.
-    /// Such a project is not started with this agent. The default is `false`: every command goes
-    /// through the host's approval.
+    /// project whose effective Commands approval is `Ask` or `Refuse` cannot be held to that
+    /// choice. Such a project is only started with this agent when Commands approval is `Allow`.
+    /// The default is `false`: every command goes through the host's approval.
     fn runs_some_commands_unasked(&self) -> bool {
         false
     }
