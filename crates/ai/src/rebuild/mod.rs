@@ -577,7 +577,14 @@ impl RebuildRun {
     pub fn left_notes(ws: &Workspace) -> Vec<Note> {
         notes::waiting(&notes::notes_dir(&ws.inbox_dir()))
             .into_iter()
-            .map(|(id, l)| Note { id, text: l.text, shown: l.shown, pictures: l.pictures, questions: Vec::new(), added: l.added.unwrap_or_else(std::time::SystemTime::now) })
+            .map(|(id, l)| Note {
+                id,
+                text: l.text,
+                shown: l.shown,
+                pictures: l.pictures,
+                questions: Vec::new(),
+                added: l.added.unwrap_or_else(std::time::SystemTime::now),
+            })
             .collect()
     }
 

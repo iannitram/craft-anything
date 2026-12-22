@@ -47,7 +47,8 @@ fn a_turn_ended_for_the_agent_keeps_the_saved_limits() {
     let before = recorded_turn(&mut ws, &say(LIMITED_TURN)).plan.unwrap();
     let mut worker = check_worker(&ws, false);
     worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: true, pending_turns: Vec::new() });
-    let done = AgentEvent::TurnDone { backend: String::new(), input_tokens: 0, output_tokens: 0, cost_usd: None, cost_is_estimate: false, tokens_unknown: true };
+    let done =
+        AgentEvent::TurnDone { backend: String::new(), input_tokens: 0, output_tokens: 0, cost_usd: None, cost_is_estimate: false, tokens_unknown: true };
     worker.record_usage(Some(&done), &[]);
     let usage = ProjectUsage::read(&ws.root).known().unwrap();
     assert!(usage.tokens_incomplete, "the turn is recorded");

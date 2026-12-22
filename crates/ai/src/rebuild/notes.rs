@@ -52,7 +52,11 @@ impl Carried {
     /// `left` (saved as `id`) is this note. An older version's note has no time on disk, so its
     /// carried copy, which was given one, is compared without it.
     fn is(&self, id: u64, left: &Left) -> bool {
-        self.id == id && self.note.text == left.text && self.note.shown == left.shown && self.note.pictures == left.pictures && (left.added.is_none() || self.note.added == left.added)
+        self.id == id
+            && self.note.text == left.text
+            && self.note.shown == left.shown
+            && self.note.pictures == left.pictures
+            && (left.added.is_none() || self.note.added == left.added)
     }
 }
 

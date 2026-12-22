@@ -2305,7 +2305,9 @@ impl CraftApp {
             }
             Done::Facts(f) => self.facts_read(job, Some(f)),
             Done::PicturesAdded(added) => self.pictures_added(added),
-            Done::Created { ws, request, backend, ai, pictures, attached, feed } => self.created(*ws, request, project::MakeAi { backend, ai }, pictures, attached, feed),
+            Done::Created { ws, request, backend, ai, pictures, attached, feed } => {
+                self.created(*ws, request, project::MakeAi { backend, ai }, pictures, attached, feed)
+            }
             Done::ProjectFeed { root, items } => self.conversation_read(job, root, items),
             Done::ProjectAnswer { root, id, shown, result, every_new_project } => self.answer_written(job, root, id, shown, result, every_new_project),
             Done::Thumb { path, image } => self.thumb_ready(path, image),
