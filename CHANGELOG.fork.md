@@ -5,6 +5,7 @@ Changes in this fork only. Upstream's history is in its own git log.
 ## 2026-12-22
 
 - Upstream sync: merged upstream's `main` up to `a15e55f3` (0.7.0), 1,274 commits. This fork's own features stay.
+- Upstream sync: 17 more commits, up to `1474e598`.
 
 ## 2026-11-18
 

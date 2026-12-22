@@ -57,7 +57,7 @@ pub const DEFAULT_STDOUT_CAP: usize = 16 * 1024 * 1024;
 /// Default stderr cap.
 pub const DEFAULT_STDERR_CAP: usize = 1024 * 1024;
 /// How much of a stream's end is kept once it passes its cap, for a failure's message.
-const TAIL_KEEP: usize = 16 * 1024;
+pub const TAIL_KEEP: usize = 16 * 1024;
 /// How long to wait for the output threads after the child exits (an escaped grandchild may hold
 /// the pipe open; we stop waiting rather than hang).
 const DRAIN_GRACE: Duration = Duration::from_secs(2);

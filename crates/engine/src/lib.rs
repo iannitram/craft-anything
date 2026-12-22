@@ -285,7 +285,7 @@ impl Engine {
     }
 
     pub fn availability(&self, spec: &ToolSpec, session: &Session) -> Availability {
-        if let Some(no) = clean_room::availability(spec.id, session.clean_room()) {
+        if let Some(no) = clean_room::availability(spec.id, self.registry.is_plugins(spec.id), session.clean_room()) {
             return no;
         }
         match spec.requires {
@@ -402,7 +402,7 @@ impl Engine {
             session.ext.insert(keys);
         }
         if session.clean_room() && !clean_room::allows(spec.id) {
-            return Err(clean_room::refusal(spec.id));
+            return Err(clean_room::refusal(spec.id, self.registry.is_plugins(spec.id)));
         }
         let avail = self.availability(&spec, &session);
         if !avail.available {

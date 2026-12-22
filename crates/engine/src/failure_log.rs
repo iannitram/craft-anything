@@ -46,7 +46,7 @@ fn stream(name: &str, bytes: &[u8]) -> String {
     }
     let start = bytes.len().saturating_sub(MAX_STREAM_BYTES);
     let kept = String::from_utf8_lossy(bytes.get(start..).unwrap_or_default());
-    let note = if start > 0 { format!(" (the last {} of {} bytes)", bytes.len() - start, bytes.len()) } else { String::new() };
+    let note = if start > 0 { format!(" (the last {} of {} bytes kept)", bytes.len() - start, bytes.len()) } else { String::new() };
     format!("--- {name}{note} ---\n{kept}\n")
 }
 

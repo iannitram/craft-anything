@@ -559,6 +559,8 @@ pub struct Places {
     /// Explicit Visual Studio or VC toolset directories (`VSINSTALLDIR`, `VCINSTALLDIR`, `VCToolsInstallDir`).
     pub vs_roots: Vec<PathBuf>,
     pub applications: Option<PathBuf>,
+    /// The folder every account on a Mac shares, where the Epic launcher puts its engines.
+    pub shared: Option<PathBuf>,
     /// Craft Anything's own engine store (where it puts Godot).
     pub store: PathBuf,
     /// Look on PATH too (off in tests).
@@ -587,6 +589,7 @@ impl Places {
             unreal_root: env("UE_ROOT"),
             vs_roots: [env("VSINSTALLDIR"), env("VCINSTALLDIR"), env("VCToolsInstallDir")].into_iter().flatten().collect(),
             applications: cfg!(target_os = "macos").then(|| PathBuf::from("/Applications")),
+            shared: Some(PathBuf::from("/Users/Shared")),
             store,
             use_path: true,
         }
@@ -710,8 +713,8 @@ fn unreal_installs(p: &Places) -> Vec<Installed> {
     }
     roots.extend(epic_launcher_roots(p));
     // The rebuilt launcher's default is the person's own folder (#2980).
-    let shared = p.program_files.iter().chain(&p.home).map(|d| d.join("Epic Games")).chain([PathBuf::from("/Users/Shared/Epic Games")]);
-    roots.extend(shared.flat_map(|d| subdirs(&d)).filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("UE_"))));
+    let defaults = p.program_files.iter().chain(&p.home).chain(&p.shared).map(|d| d.join("Epic Games"));
+    roots.extend(defaults.flat_map(|d| subdirs(&d)).filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("UE_"))));
     roots.sort();
     roots.dedup();
     roots.iter().filter_map(|dir| unreal_install(dir)).collect()
@@ -1368,6 +1371,17 @@ mod tests {
         touch(d.path(), "home/Epic Games/UE_5.9/Engine/Binaries/Win64/UnrealEditor.exe", b"");
         let inv = inventory(&Places { home: Some(d.path().join("home")), ..Default::default() });
         assert_eq!(inv.best(Builder::Unreal).unwrap().version, "5.9", "the rebuilt launcher's default folder, without any record");
+    }
+
+    /// The folder is one of the given places, so an Unreal Engine on the Mac that runs these tests
+    /// stays out of them.
+    #[test]
+    fn finds_unreal_in_the_folder_a_macs_accounts_share() {
+        let d = tempfile::tempdir().unwrap();
+        touch(d.path(), "Epic Games/UE_5.8/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor", b"");
+        let inv = inventory(&Places { shared: Some(d.path().to_path_buf()), ..Default::default() });
+        assert_eq!(inv.best(Builder::Unreal).unwrap().version, "5.8");
+        assert!(unreal_installs(&Places::default()).is_empty(), "only the given places are searched");
     }
 
     #[test]

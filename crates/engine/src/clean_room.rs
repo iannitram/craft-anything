@@ -151,16 +151,24 @@ pub fn allows(id: &str) -> bool {
 }
 
 const REASON: &str = "This looks inside the original (its code, files or page source), which Clean room never does.";
+/// For a plugin's tool, which may have nothing to do with the original.
+const PLUGIN_REASON: &str = "This tool comes from a plugin. Clean room runs none of them, because it can't tell what a plugin reads.";
 const REMEDIATION: &str = "Turn on Deep mode: the switch in the title bar or Settings, `settings_set deep_mode true`, or `--deep` on the CLI.";
 
-/// Why `id` can't run in this mode, if it can't.
-pub(crate) fn availability(id: &str, clean_room: bool) -> Option<Availability> {
-    (clean_room && !allows(id)).then(|| Availability::no(REASON, REMEDIATION))
+fn reason(plugins: bool) -> &'static str {
+    if plugins { PLUGIN_REASON } else { REASON }
+}
+
+/// Why `id`, which is a plugin's or not, can't run in this mode, if it can't.
+pub(crate) fn availability(id: &str, plugins: bool, clean_room: bool) -> Option<Availability> {
+    (clean_room && !allows(id)).then(|| Availability::no(reason(plugins), REMEDIATION))
 }
 
 /// The error for a tool Clean room doesn't run; `details.reason` is `clean_room`.
-pub(crate) fn refusal(id: &str) -> ToolError {
-    ToolError::new(ErrorCode::FeatureMissing, REASON).with_remediation(REMEDIATION).with_details(serde_json::json!({"reason": "clean_room", "tool": id}))
+pub(crate) fn refusal(id: &str, plugins: bool) -> ToolError {
+    ToolError::new(ErrorCode::FeatureMissing, reason(plugins))
+        .with_remediation(REMEDIATION)
+        .with_details(serde_json::json!({"reason": "clean_room", "tool": id}))
 }
 
 /// How a report names the mode its findings were made in.
@@ -200,11 +208,44 @@ mod tests {
             "game_archives_list",
         ] {
             assert!(!allows(id), "{id} reads the original");
-            assert!(availability(id, true).is_some_and(|a| !a.available));
-            assert!(availability(id, false).is_none(), "Deep mode runs {id}");
+            assert!(availability(id, false, true).is_some_and(|a| !a.available));
+            assert!(availability(id, false, false).is_none(), "Deep mode runs {id}");
         }
-        assert!(availability("web_site_capture", true).is_none());
-        assert!(is_refusal(&refusal("native_functions_list")));
+        assert!(availability("web_site_capture", false, true).is_none());
+        assert!(is_refusal(&refusal("native_functions_list", false)));
+    }
+
+    /// A plugin's tool isn't said to look inside the original, which nobody here knows, whatever
+    /// group its plugin has the id of.
+    #[test]
+    fn a_plugins_tool_is_refused_for_being_a_plugins() {
+        use crate::registry::{RuntimeTool, custom_toolset};
+        fn read(_: &mut crate::Ctx<'_>, _: serde_json::Value) -> Result<crate::ToolOutput, ToolError> {
+            Ok(crate::ToolOutput::Value(serde_json::Value::Null))
+        }
+        let tool = |id: &str, group: &str| RuntimeTool {
+            id: id.into(),
+            title: "Read".into(),
+            summary: "Read a specification.".into(),
+            beginner: "Read a specification.".into(),
+            toolset: custom_toolset(group).unwrap(),
+            effects: crate::Effects::READ_ONLY,
+            requires: crate::Requires::Nothing,
+            schema: serde_json::json!({"type": "object"}),
+            run: read,
+        };
+        let mut s = crate::testing::session();
+        s.settings.deep_mode = false;
+        let e = crate::Engine::shared_with(s, Vec::new(), vec![tool("specs_read", "specs"), tool("core_specs_read", "core")]);
+        let said = |id: &str| {
+            let reason = e.availability(e.registry().get(id).unwrap(), &e.session()).reason.unwrap();
+            let error = e.call(id, serde_json::json!({}), crate::CallOptions::new(crate::Caller::Cli)).unwrap_err();
+            assert!(is_refusal(&error) && error.message == reason, "{error:?}");
+            reason
+        };
+        for (id, plugins) in [("specs_read", true), ("core_specs_read", true), ("native_functions_list", false)] {
+            assert_eq!(said(id).contains("plugin"), plugins, "{id}");
+        }
     }
 
     #[test]

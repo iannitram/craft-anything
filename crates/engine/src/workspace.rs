@@ -1491,6 +1491,7 @@ impl Workspace {
             }
         }
         copy.manifest.stack.clone_from(&m.stack);
+        copy.manifest.toolchain.clone_from(&m.toolchain);
         copy.manifest.checks.clone_from(&m.checks);
         copy.manifest.last_reply.clone_from(&m.last_reply);
         // Ready stays ready; anything else can carry on (with a new conversation).
@@ -3868,6 +3869,7 @@ mod tests {
         std::fs::create_dir_all(ws.reference_dir()).unwrap();
         std::fs::write(ws.reference_dir().join("picture-1.png"), "x").unwrap();
         ws.manifest.agent_session = Some("old".into());
+        ws.manifest.toolchain = Some("Gradle".into());
         ws.save().unwrap();
         std::fs::write(ws.agent_session_path(), "{}\n").unwrap();
         crate::feed::save(&ws.root, &mut crate::feed::load_for_write(&ws)).unwrap();
@@ -3887,6 +3889,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(copy.app_dir().join("src/main.rs")).unwrap(), "fn main() {}");
         assert!(copy.reference_dir().join("picture-1.png").is_file());
         assert!(!copy.app_dir().join("target").exists(), "compiler output is made again, not copied");
+        assert_eq!(copy.manifest.toolchain, ws.manifest.toolchain, "built with the same tool, whatever older manifest is in app/");
         assert!(copy.manifest.agent_session.is_none(), "a copy has its own conversation");
         assert!(!copy.agent_session_path().exists(), "and doesn't carry the original's");
         assert!(!copy.root.join(crate::feed::FEED_LOCK).exists(), "a copy does not share the original's feed lock");

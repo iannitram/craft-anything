@@ -30,6 +30,8 @@ dirs = "6"
 # The build loop's stop time, on this computer's clock (pure Rust; reads the system time zone).
 jiff = "0.2"
 yaml-rust2 = "0.10"
+# The build activity log's times in this computer's time zone (already present through craft-i18n).
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"] }

@@ -375,6 +375,12 @@ harmless crashpad warning (`cpufreq/scaling_max_freq`), so all five live sign-in
 that visits a server on 127.0.0.1. A helper that connects the moment the debugging port file appears must
 also wait for the first page target (`first_page`): it raced the browser's own start.
 
+**"The first page the browser lists" isn't a fixed tab.** `/json/list` puts the page that was active
+last first, so a tool that took the first page read Edge's new-tab page as the site the step before had
+opened, and a project's original capture was that new-tab page (#3151). Once a tool has loaded a page,
+the tools after it look up that tab by its target id (`SiteBrowser::opened_tab`, as `own_tab` does in
+the person's browser), and a capture checks the page is not one of the browser's own.
+
 **A separate config folder hides the agent's own settings.** To keep a live run from touching the
 real `config.toml`, `XDG_CONFIG_HOME` was pointed at a scratch folder; the agent CLI we start reads
 the same variable, lost its own provider settings, and failed with "unsupported provider". Back up
@@ -1069,6 +1075,12 @@ whole label in some translations, so the side panel's cards ran past it. egui tr
 `Panel` that grew past its size from its left edge, so the feed was drawn over the panel's left
 edge rather than the panel being cut on the right. `tests/side_panel.rs` checks the panel in
 every language.
+
+**Reading a collapsing header's state from outside it.** egui makes a `CollapsingHeader`'s id
+inside a `ui.vertical` of its own, so `ui.make_persistent_id(salt)` beside it names a different
+id, and `CollapsingState::load` with it never finds the header open (#3104: the header's words
+stayed "Show {n} more" once it was open). To change the words with the state, keep the state
+yourself and pass it with `.open(Some(open))`, flipping it when `header_response.clicked()`.
 
 **Long content above a fixed prompt box.** Answers to questions were cards between the feed and
 the prompt box, sized to their text; the feed got what was left, so a long answer squeezed it and
