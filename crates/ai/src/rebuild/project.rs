@@ -3,7 +3,7 @@
 
 use super::*;
 use craft_anything_engine::Settings;
-use craft_anything_engine::workspace::{ExistingFiles, suggest_name};
+use craft_anything_engine::workspace::{ExistingFiles, Manifest, suggest_name};
 
 /// Where a new project goes.
 #[derive(Debug, Clone, Copy, Default)]
@@ -18,11 +18,23 @@ pub enum Place<'a> {
 }
 
 /// A stack picked by name for `--build-with` / `build_with` (an engine id or a stack's full name).
-pub fn build_with(name: &str) -> Result<&'static stacks::Stack, ToolError> {
-    stacks::resolve(name).ok_or_else(|| {
+/// An engine id is its game default, except that a request about `target` asking for a console
+/// program or an app gets that stack of the same toolchain: `rust` makes them "Rust (console)" and
+/// "Rust + egui (eframe)" (#2920). A request that names no kind keeps the game default.
+pub fn build_with(name: &str, request: &str, target: &TargetRef) -> Result<&'static stacks::Stack, ToolError> {
+    let stack = stacks::resolve(name).ok_or_else(|| {
         let known = stacks::catalogue().iter().map(|s| s.engine.clone().unwrap_or_else(|| s.name.clone())).collect::<Vec<_>>().join(", ");
         ToolError::invalid(format!("Unknown build-with {name:?}.")).with_remediation(format!("Use one of: {known}."))
-    })
+    })?;
+    if stack.name.eq_ignore_ascii_case(name.trim()) {
+        return Ok(stack);
+    }
+    let Some((kind, chosen)) = KindRegistry::built_in().choose(request, target, false) else { return Ok(stack) };
+    // The app kind is also the fallback for a request that names no kind, so it needs the word.
+    let says_app = kind.id() == "app" && [" app ", " apps ", " application ", " desktop "].iter().any(|w| stacks::words(request).contains(w));
+    let asked = stacks::get(chosen).filter(|s| stacks::is_console(&s.name) || says_app);
+    // Unity, Unreal and Godot list no toolchain, so an empty list never matches.
+    Ok(asked.filter(|s| !stack.toolchains.is_empty() && s.toolchains == stack.toolchains).unwrap_or(stack))
 }
 
 /// The stack a project starts with. One edited in place keeps what its files are built with,
@@ -45,28 +57,30 @@ pub fn attached_request(attached: bool, request: &str) -> Option<String> {
     attached.then(|| request.to_string())
 }
 
-/// What a created project starts with: its stack, the asset budget from settings, whether its
-/// pictures and models may be generated, and its builder. A folder that already held a project
-/// keeps all of them; attaching never rewrites what the person set.
-pub fn apply_new_project_fields(
-    ws: &mut Workspace,
-    attached: bool,
-    stack: Option<&str>,
-    budget: f64,
-    generate_assets: bool,
-    builder: Option<&str>,
-) -> Result<(), ToolError> {
-    if attached {
-        return Ok(());
+/// What a created project starts with: its stack, the asset budget and build spending limit from
+/// settings, whether its pictures and models may be generated, and its builder. They go into the
+/// project's first save ([`Workspace::create_with`]), so a project on disk never lacks them. A
+/// folder that already held a project is opened instead and keeps what the person set there.
+pub struct NewProjectFields<'a> {
+    pub stack: Option<&'a str>,
+    pub budget: f64,
+    pub build_budget: Option<f64>,
+    pub generate_assets: bool,
+    pub builder: Option<&'a str>,
+}
+
+impl NewProjectFields<'_> {
+    pub fn fill(&self, m: &mut Manifest) {
+        if let Some(name) = self.stack {
+            m.stack = name.to_string();
+        }
+        m.asset_budget_usd = self.budget;
+        m.build_budget_usd = self.build_budget;
+        m.generate_assets = self.generate_assets;
+        m.builder = self.builder.map(str::to_string);
+        // Its first build names the limits it will use first (R5.3).
+        m.limits_to_tell = Some(craft_anything_engine::workspace::LimitsToTell::New);
     }
-    if let Some(name) = stack {
-        ws.manifest.stack = name.to_string();
-    }
-    ws.set_person(|m| {
-        m.asset_budget_usd = budget;
-        m.generate_assets = generate_assets;
-        m.builder = builder.map(str::to_string);
-    })
 }
 
 /// A new project for `request` about `target` (a web address, an absolute path, or `-` for none),
@@ -82,27 +96,28 @@ pub fn new_project(
     generate_assets: bool,
     builder: Option<&str>,
 ) -> Result<Workspace, ToolError> {
-    let stack = build_with.map(self::build_with).transpose()?;
     let target_ref = if target.trim() == "-" { TargetRef::None } else { TargetRef::parse(target) };
     if target_ref == TargetRef::None && target.trim() != "-" {
         return Err(ToolError::invalid(format!("{target:?} is neither a web address nor an existing absolute path"))
             .with_remediation("Pass https://… for a website, a full path for a program, or - for none."));
     }
+    let stack = build_with.map(|name| self::build_with(name, request, &target_ref)).transpose()?;
     let name = suggest_name(request, &target_ref);
     // A folder that already holds a project is attached, not recreated: its saved stack and the
     // fields the person owns stay as they are.
     let attached = matches!(&place, Place::At(folder, _) if has_project(folder));
-    let mut ws = match place {
-        Place::Projects => Workspace::create(&settings.projects_dir(), &name, request, target_ref)?,
-        Place::In(dir) => Workspace::create(dir, &name, request, target_ref)?,
-        Place::At(folder, existing) => {
-            if attached {
-                Workspace::open(folder)?
-            } else {
-                Workspace::create_at(folder, &name, request, target_ref, existing)?
-            }
-        }
+    let fields = NewProjectFields {
+        stack: stack.map(|s| s.name.as_str()),
+        budget: settings.assets.budget(),
+        build_budget: settings.build.spending_limit(),
+        generate_assets,
+        builder,
     };
-    apply_new_project_fields(&mut ws, attached, stack.map(|s| s.name.as_str()), settings.assets.budget(), generate_assets, builder)?;
-    Ok(ws)
+    let fill = |m: &mut Manifest| fields.fill(m);
+    Ok(match place {
+        Place::Projects => Workspace::create_with(&settings.projects_dir(), &name, request, target_ref, fill)?,
+        Place::In(dir) => Workspace::create_with(dir, &name, request, target_ref, fill)?,
+        Place::At(folder, _) if attached => Workspace::open(folder)?,
+        Place::At(folder, existing) => Workspace::create_at_with(folder, &name, request, target_ref, existing, fill)?,
+    })
 }

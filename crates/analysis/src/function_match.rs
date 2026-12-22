@@ -282,7 +282,7 @@ fn print_function(img: &Image, prog: &Program, f: &Function, plain: &mut Plain) 
             if prog.mode == Mode::A64 {
                 consts.apply(&mut insn);
             }
-            let Some(ib) = img.read(a, usize::from(insn.len)) else {
+            let Some(ib) = usize::try_from(insn.len).ok().and_then(|n| img.read(a, n)) else {
                 whole = false;
                 break;
             };

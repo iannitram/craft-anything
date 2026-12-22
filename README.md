@@ -14,7 +14,7 @@
 <h1 align="center">Craft Anything</h1>
 
 <p align="center">
-  <b>English</b> · <a href="README.ja.md">日本語</a> · <a href="README.zh.md">简体中文</a> · <a href="README.zh-hant.md">繁體中文</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.vi.md">Tiếng Việt</a> · <a href="README.pt.md">Português</a> · <a href="README.th.md">ไทย</a> · <a href="README.tr.md">Türkçe</a>
+  <b>English</b> · <a href="README.ja.md">日本語</a> · <a href="README.zh.md">简体中文</a> · <a href="README.zh-hant.md">繁體中文</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.it.md">Italiano</a> · <a href="README.vi.md">Tiếng Việt</a> · <a href="README.pt.md">Português</a> · <a href="README.th.md">ไทย</a> · <a href="README.tr.md">Türkçe</a>
 </p>
 
 <p align="center">
@@ -164,7 +164,8 @@ Anthropic. See [docs/claude-code.md](docs/claude-code.md) for how and why. A Cod
 exists but hasn't been verified on a real install yet. **GitHub Copilot** can use your installed
 Copilot CLI through ACP: sign in separately with `copilot login`. **Grok Build** can use your
 installed `grok` program through ACP (`grok agent stdio`): sign in separately with `grok login`.
-See [docs/grok.md](docs/grok.md). Other agents that speak ACP (Gemini CLI,
+See [docs/grok.md](docs/grok.md). **Kimi Code CLI** can use your installed `kimi` program through
+ACP (`kimi acp`): sign in separately with `kimi login`; it hasn't been run live yet. Other agents that speak ACP (Gemini CLI,
 Qwen Code, opencode, goose, Hermes, Maki, Devin) can be switched to it per backend; of those, Maki
 and Devin have been run live (Devin authenticates with the backend's stored key — its own CLI
 sign-in doesn't count over ACP). Anthropic, OpenAI, OpenRouter, xAI (Grok, when `XAI_API_KEY` is
@@ -248,7 +249,6 @@ only takes it off the list.
 > - **Released:** public releases with installers for Windows, macOS, Linux and FreeBSD are
 >   published on the [Releases page](https://github.com/storytold/craft-anything/releases); they are
 >   still alpha.
-> - **Next:** the managed tier.
 >
 > [docs/STATUS.md](docs/STATUS.md) has the detail and how each part was checked,
 > [docs/tool-status.md](docs/tool-status.md) the tool-by-tool checklist, and
@@ -278,30 +278,46 @@ On GitHub, the [latest release](https://github.com/storytold/craft-anything/rele
 |---|---|---|
 | x64 (64-bit Intel/AMD) | `craft-anything-<ver>-windows-x64.msi` | `craft-anything-<ver>-windows-x64-portable.zip` |
 | arm64 (Snapdragon and other ARM PCs) | `craft-anything-<ver>-windows-arm64.msi` | `craft-anything-<ver>-windows-arm64-portable.zip` |
-| x86 (32-bit) | `craft-anything-<ver>-windows-x86.msi` | `craft-anything-<ver>-windows-x86-portable.zip` |
 
 Installers and executables are code-signed. The portable zip keeps its settings next to the app.
 
 ### macOS
 
+Choose `aarch64` for Apple silicon or `x86_64` for Intel wherever the filename uses `<arch>`. The `universal` download runs on either Mac.
+
 | Build | File | Notes |
 |---|---|---|
-| App, universal (Apple silicon + Intel) | `craft-anything-<ver>-macos-universal.dmg` | Signed and notarized |
-| Command-line tool, universal | `craft-anything-cli-<ver>-macos-universal.zip` | Signed and notarized; see below if macOS blocks it |
+| App, Apple silicon or Intel | `craft-anything-<ver>-macos-<arch>.dmg` | Signed and notarized |
+| Command-line tool, Apple silicon or Intel | `craft-anything-cli-<ver>-macos-<arch>.zip` | Signed and notarized; needs an online check, so prefer the copy inside the app (below) |
 
 Versions after 0.2.0 include the command-line tool in the app, so builds don't need the separate
-zip. You only need it to use the command line without the app.
-
-A browser download of the zip can stop with "Apple could not verify craft-anything-cli" (a lone
-program can't carry its notarization with it, so macOS has to look it up online). A download from
-the terminal isn't checked this way, so use this instead:
+zip. To use the command line, link to the copy inside the app. It is covered by the app's own
+notarization, so macOS opens it without an online check:
 
 ```sh
-ver=0.2.0   # change this to the version you want
-curl -fLO "https://github.com/storytold/craft-anything/releases/download/v$ver/craft-anything-cli-$ver-macos-universal.zip"
-ditto -x -k "craft-anything-cli-$ver-macos-universal.zip" .
 mkdir -p ~/.local/bin
-mv "craft-anything-cli-$ver-macos-universal/craft-anything-cli" ~/.local/bin/
+ln -sf "/Applications/Craft Anything.app/Contents/MacOS/craft-anything-cli" ~/.local/bin/craft-anything-cli
+~/.local/bin/craft-anything-cli --version
+```
+
+This expects the app in `/Applications`; if yours is somewhere else, put that path in
+the command (write your home folder as `$HOME`, as in `"$HOME/Applications/Craft Anything.app/…"`:
+`~` isn't expanded inside quotes). `ln -sf` replaces a `craft-anything-cli` already at `~/.local/bin`, such as one from the
+zip. The link stops working if you move or rename the app; run the command again with the new
+place.
+
+You only need the separate zip to use the command line without the app. A browser download of the
+zip can stop with "Apple could not verify craft-anything-cli" (a lone program can't carry its
+notarization with it, so macOS has to look it up online). A download from the terminal isn't
+checked this way, so use this instead:
+
+```sh
+ver=0.2.0   # release version
+arch=universal   # for a split release use aarch64 (Apple silicon) or x86_64 (Intel)
+curl -fLO "https://github.com/storytold/craft-anything/releases/download/v$ver/craft-anything-cli-$ver-macos-$arch.zip"
+ditto -x -k "craft-anything-cli-$ver-macos-$arch.zip" .
+mkdir -p ~/.local/bin
+mv "craft-anything-cli-$ver-macos-$arch/craft-anything-cli" ~/.local/bin/
 ~/.local/bin/craft-anything-cli --version
 ```
 
@@ -318,9 +334,9 @@ yourself, run these in Terminal (replace `<ver>` with the version and the paths 
 
 ```sh
 # The disk image: "accepted" and "source=Notarized Developer ID" mean it passed
-spctl --assess --type open --context context:primary-signature -v "craft-anything-<ver>-macos-universal.dmg"
+spctl --assess --type open --context context:primary-signature -v "craft-anything-<ver>-macos-<arch>.dmg"
 # The notarization ticket is attached: prints "The validate action worked!"
-xcrun stapler validate "craft-anything-<ver>-macos-universal.dmg"
+xcrun stapler validate "craft-anything-<ver>-macos-<arch>.dmg"
 
 # The app, after you open the disk image: the signature must verify
 codesign --verify --deep --strict --verbose=2 "/Volumes/<disk image name>/Craft Anything.app"
@@ -339,12 +355,12 @@ run the file; report it with the output and the release tag.
 | Format | x86_64 | aarch64 (ARM64) | Notes |
 |---|---|---|---|
 | AppImage | `craft-anything-<ver>-linux-x86_64.AppImage` | `craft-anything-<ver>-linux-aarch64.AppImage` | Runs anywhere; updates itself with [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) (`.zsync` files) |
-| Flatpak | `craft-anything-<ver>-linux-x86_64.flatpak` | `craft-anything-<ver>-linux-aarch64.flatpak` | Sandboxed, so it can't start a browser on your computer, which studying websites needs (use another package for that); `flatpak install --user <file>` |
+| Flatpak | `craft-anything-<ver>-linux-x86_64.flatpak` | `craft-anything-<ver>-linux-aarch64.flatpak` | Sandboxed, so it can't start a browser on your computer, which studying websites needs, or use your computer's compilers and toolchains (Rust, a C compiler, Unity or Unreal), which building needs: use another package for those; `flatpak install --user <file>` |
 | Debian/Ubuntu | `craft-anything-<ver>-linux-x86_64.deb` | `craft-anything-<ver>-linux-aarch64.deb` | |
 | Fedora/RHEL/openSUSE | `craft-anything-<ver>-linux-x86_64.rpm` | `craft-anything-<ver>-linux-aarch64.rpm` | |
 | Tarball | `craft-anything-<ver>-linux-x86_64.tar.gz` | `craft-anything-<ver>-linux-aarch64.tar.gz` | Unpack anywhere |
 
-RISC-V (riscv64): `craft-anything-<ver>-linux-riscv64.tar.gz`, a tarball only.
+RISC-V (riscv64) builds are available as `craft-anything-<ver>-linux-riscv64.tar.gz`, `craft-anything-<ver>-linux-riscv64.deb`, and `craft-anything-<ver>-linux-riscv64.rpm`.
 
 The AppImage carries the CLI too: run `<AppImage> --cli <command>` (for example
 `<AppImage> --cli mcp` for an MCP client), or make a link to the AppImage named
@@ -352,9 +368,13 @@ The AppImage carries the CLI too: run `<AppImage> --cli <command>` (for example
 
 ### FreeBSD
 
+The current minimum supported FreeBSD version is 15.1. Current prebuilt archives
+are built against FreeBSD 15.1-STABLE; older FreeBSD versions are not supported.
+
 | Build | File |
 |---|---|
 | x86_64 | `craft-anything-<ver>-freebsd-x86_64.tar.gz` |
+| aarch64 (ARM64) | `craft-anything-<ver>-freebsd-aarch64.tar.gz` |
 
 ### Web (WebAssembly)
 
@@ -407,6 +427,12 @@ The AppImage carries the CLI too: run `<AppImage> --cli <command>` (for example
 | <img src="https://raw.githubusercontent.com/storytold/materialcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.materialcraft.png" alt="" width="32" height="32"> | **MaterialCraft** | Node-based procedural materials | [GitHub](https://github.com/storytold/materialcraft) | [Website](https://getartcraft.com/apps/materialcraft) |
 | <img src="https://raw.githubusercontent.com/storytold/craft-anything/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.craft-anything.png" alt="" width="32" height="32"> | **Craft Anything** | See how any software works, then build your own | [GitHub](https://github.com/storytold/craft-anything) | [Website](https://getartcraft.com/apps/craft-anything) |
 | <img src="https://raw.githubusercontent.com/tangency-labs/solidcraft/main/assets/icons/app/linux/exports/hicolor/64x64/apps/io.tangencylabs.solidcraft.png" alt="" width="32" height="32"> | **SolidCraft** | Parametric 3D CAD by Tangency Labs (community app) | [GitHub](https://github.com/tangency-labs/solidcraft) | |
+| <img src="https://raw.githubusercontent.com/storytold/anicraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.anicraft.png" alt="" width="32" height="32"> | **AniCraft** | 2D vector animation | [GitHub: AniCraft](https://github.com/storytold/anicraft) | [Website](https://getartcraft.com/apps/anicraft) |
+|  | **ArtCraft** | AI-assisted image and video creation | [GitHub: ArtCraft](https://github.com/storytold/artcraft) | [Website](https://getartcraft.com/) |
+| <img src="https://raw.githubusercontent.com/storytold/craft-launcher/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.artcraft-launcher.png" alt="" width="32" height="32"> | **ArtCraft Launcher** | Discover and install Craft apps | [GitHub: ArtCraft Launcher](https://github.com/storytold/craft-launcher) | [Releases](https://github.com/storytold/craft-launcher/releases) |
+| <img src="https://raw.githubusercontent.com/storytold/fontcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.fontcraft.png" alt="" width="32" height="32"> | **FontCraft** | Browse, compare and manage fonts | [GitHub: FontCraft](https://github.com/storytold/fontcraft) |  |
+| <img src="https://raw.githubusercontent.com/storytold/loopcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.loopcraft.png" alt="" width="32" height="32"> | **LoopCraft** | Beats, patterns and songs | [GitHub: LoopCraft](https://github.com/storytold/loopcraft) |  |
+| <img src="https://raw.githubusercontent.com/storytold/stencilcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.stencilcraft.png" alt="" width="32" height="32"> | **StencilCraft** | Stencil design and cutting preparation | [GitHub: StencilCraft](https://github.com/storytold/stencilcraft) |  |
 
 
 ## License and credits

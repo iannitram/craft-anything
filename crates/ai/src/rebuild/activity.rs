@@ -14,10 +14,17 @@ use std::ops::Range;
 
 /// Lines kept in memory for the screen; the log has them all.
 const KEPT_LINES: usize = 1000;
-/// The longest line kept, in characters.
-const LONGEST_LINE: usize = 600;
-/// The longest thing an action names, in characters.
-const LONGEST_OBJECT: usize = 200;
+/// The longest line kept, in characters: room for a finished tool's action, how long it took and
+/// its result all together, so a long command never takes the result's room.
+const LONGEST_LINE: usize = LONGEST_WORDS + LONGEST_RESULT + 100;
+/// The longest thing an action names, in characters: room for a long command (the details box
+/// wraps it or scrolls sideways).
+const LONGEST_OBJECT: usize = 500;
+/// The longest action in words: its verb or the tool's name, then what it names.
+const LONGEST_WORDS: usize = LONGEST_OBJECT + 100;
+/// The longest result said after a tool's action. A longer one keeps its start and its end,
+/// where an error usually is.
+const LONGEST_RESULT: usize = 400;
 /// A log this long is set aside as `build-activity.old.log` and a new one started.
 const LOG_LIMIT: u64 = 8 << 20;
 
@@ -179,6 +186,12 @@ impl Activity {
 
     /// Take in one event. Returns the lines it added, for the log.
     pub(super) fn record(&self, e: &RunEvent) -> Vec<ActivityLine> {
+        // A usage save is bookkeeping beside the run, not something the run did: it doesn't end
+        // what the builder was saying, add a line, or make the run look busy. A turn's save
+        // result is the same bookkeeping.
+        if matches!(e, RunEvent::UsageSaved { .. } | RunEvent::TurnUsage { .. }) {
+            return Vec::new();
+        }
         self.touch();
         let at = self.began.elapsed();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -186,7 +199,7 @@ impl Activity {
         if let RunEvent::Agent(AgentEvent::TextDelta { text }) = e {
             state.said.push_str(text);
             take_full_lines(&mut state.said, &mut new);
-        } else if !matches!(e, RunEvent::Agent(AgentEvent::Output { .. })) {
+        } else if !matches!(e, RunEvent::Agent(AgentEvent::Output { .. } | AgentEvent::Raw { .. })) {
             // Anything else ends what it was saying.
             let rest = std::mem::take(&mut state.said);
             let rest = rest.trim();
@@ -195,8 +208,7 @@ impl Activity {
             }
         }
         self.lines_for(e, &mut state, &mut new);
-        let lines: Vec<ActivityLine> =
-            new.into_iter().map(|(kind, text)| ActivityLine { at, kind, text: cut(&journal::scrubbed_line(&one_line(&text)), LONGEST_LINE) }).collect();
+        let lines: Vec<ActivityLine> = new.into_iter().map(|(kind, text)| ActivityLine { at, kind, text: logged(&text) }).collect();
         for l in &lines {
             if state.lines.len() >= KEPT_LINES {
                 state.lines.pop_front();
@@ -210,10 +222,14 @@ impl Activity {
         match e {
             RunEvent::Step { text, .. } => new.push((LineKind::Stage, text.clone())),
             RunEvent::Agent(a) => match a {
-                AgentEvent::TextDelta { .. } => {}
-                AgentEvent::Status { text } => new.push((LineKind::Note, text.clone())),
-                AgentEvent::Output { text } => new.push((LineKind::Output, text.clone())),
-                AgentEvent::ToolStarted { tool, .. } if is_checklist(tool) => new.push((LineKind::Note, "Updated its checklist".into())),
+                // The raw stream's own text (#547): not a line of the activity log.
+                AgentEvent::TextDelta { .. } | AgentEvent::Raw { .. } => {}
+                // Shown with the project's usage (#941), not as a line of the log.
+                AgentEvent::PlanUsage { .. } => {}
+                AgentEvent::Status { .. } | AgentEvent::Output { .. } => new.extend(agent_line(a)),
+                AgentEvent::PlanUpdated { .. } => new.push((LineKind::Note, "Updated its checklist".into())),
+                AgentEvent::ToolStarted { tool, .. } if tool == "TodoWrite" => new.push((LineKind::Note, "Updated its checklist".into())),
+                AgentEvent::ToolStarted { tool, .. } if tool == "build_checklist" => {}
                 AgentEvent::ToolStarted { call_id, tool, input } => {
                     let action = describe(tool, input, &self.roots);
                     new.push((LineKind::Started, action.words()));
@@ -224,23 +240,23 @@ impl Activity {
                     let found = state.going.iter().rposition(|g| g.call_id == *call_id).map(|i| state.going.remove(i));
                     let took = found.as_ref().map(|g| g.since.elapsed()).filter(|d| *d >= Duration::from_secs(1));
                     let action = found.map_or_else(|| Action { tool: tool.clone(), verb: None, object: None }, |g| g.action);
-                    let mut line = action.words();
+                    // The action and its result are each cut to their own length, so the line as
+                    // a whole is never cut and a long command leaves the result whole.
+                    let mut line = cut(&action.words(), LONGEST_WORDS);
                     if let Some(d) = took {
                         line.push_str(&format!(" ({} s)", d.as_secs()));
                     }
-                    let summary = summary.trim();
+                    let summary = one_line(summary);
                     if !summary.is_empty() {
-                        line.push_str(&format!(": {summary}"));
+                        line.push_str(&format!(": {}", cut_middle(&journal::scrubbed_line(&summary), LONGEST_RESULT)));
                     }
                     new.push((if *ok { LineKind::Done } else { LineKind::Failed }, line));
                     state.last = Some(action);
                 }
                 AgentEvent::ConsentNeeded { title, .. } => new.push((LineKind::Note, format!("Asking permission: {title}"))),
-                // A cost isn't said here: a resumed agent's figure can't be tied to one turn.
-                AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, .. } => {
+                AgentEvent::TurnDone { .. } => {
                     state.going.clear();
-                    let usage = if *tokens_unknown { "token count unknown".into() } else { format!("{input_tokens} tokens in, {output_tokens} out") };
-                    new.push((LineKind::Note, format!("The builder's turn ended ({usage})")));
+                    new.extend(agent_line(a));
                 }
                 AgentEvent::Error { message, remediation, log } => {
                     new.push((LineKind::Problem, message.clone()));
@@ -259,6 +275,7 @@ impl Activity {
                 new.push((result, format!("Check {}: {}", c.check, c.note)));
             }
             RunEvent::Preview(url) => new.push((LineKind::Note, format!("Preview at {url}"))),
+            RunEvent::UsageSaved { .. } | RunEvent::TurnUsage { .. } => {}
             RunEvent::Finished { ok, message, paused } => {
                 state.going.clear();
                 new.push((if *ok || *paused { LineKind::Stage } else { LineKind::Problem }, message.clone()));
@@ -292,7 +309,29 @@ impl Activity {
     }
 }
 
-fn is_checklist(tool: &str) -> bool {
+/// The log's words for a builder event that is neither what it said nor a tool it used: a status,
+/// a line a program printed on its own (its stderr), or the end of a turn. `None` for the rest. The
+/// CLI prints these too, through [`logged`], so a run reads the same in a terminal as in the log.
+pub fn agent_line(e: &AgentEvent) -> Option<(LineKind, String)> {
+    match e {
+        AgentEvent::Status { text } => Some((LineKind::Note, text.clone())),
+        AgentEvent::Output { text } => Some((LineKind::Output, text.clone())),
+        // A cost isn't said here: a resumed agent's figure can't be tied to one turn.
+        AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, .. } => {
+            let usage = if *tokens_unknown { "token count unknown".into() } else { format!("{input_tokens} tokens in, {output_tokens} out") };
+            Some((LineKind::Note, format!("The builder's turn ended ({usage})")))
+        }
+        _ => None,
+    }
+}
+
+/// A line as the log writes it: one line however many it came as, keys taken out, and cut to the
+/// longest line kept.
+pub fn logged(text: &str) -> String {
+    cut(&journal::scrubbed_line(&one_line(text)), LONGEST_LINE)
+}
+
+pub(super) fn is_checklist(tool: &str) -> bool {
     tool == "TodoWrite" || tool == "build_checklist"
 }
 
@@ -317,6 +356,20 @@ fn cut(s: &str, most: usize) -> String {
         Some((end, _)) => format!("{}…", s.get(..end).unwrap_or_default()),
         None => s.to_string(),
     }
+}
+
+/// `s` cut to `most` characters by taking out its middle: its start and its end stay, with a mark
+/// where the rest was.
+fn cut_middle(s: &str, most: usize) -> String {
+    let count = s.chars().count();
+    if count <= most {
+        return s.to_string();
+    }
+    let head = most / 2;
+    let tail = most.saturating_sub(head);
+    let start: String = s.chars().take(head).collect();
+    let end: String = s.chars().skip(count.saturating_sub(tail)).collect();
+    format!("{start} … {end}")
 }
 
 /// The run's side of `build-activity.log`, appended to as it goes. Readable only by its owner: it
@@ -423,6 +476,11 @@ mod tests {
         assert_eq!(describe("Edit", &json!({"file_path": "/projects/x/app/src/main.rs"}), &roots).words(), "Editing src/main.rs");
         assert_eq!(describe("Read", &json!({"file_path": "/projects/x/capture/a.png"}), &roots).words(), "Reading capture/a.png");
         assert_eq!(describe("Grep", &json!({"pattern": "horse"}), &roots).words(), "Searching for horse");
+        // A long command stays whole, up to a point.
+        let long = format!("cargo build --features {}", "f,".repeat(200));
+        assert_eq!(describe("Bash", &json!({"command": long}), &roots).words(), format!("Running {long}"));
+        let longer = "x".repeat(LONGEST_OBJECT * 2);
+        assert_eq!(describe("Bash", &json!({"command": longer}), &roots).object.unwrap().chars().count(), LONGEST_OBJECT + 1);
         // Tools without words: the tool's own title, when the caller has one.
         let ours = describe("web_site_open", &json!({"url": "http://x.test/"}), &roots);
         assert_eq!(ours.words(), "web site open: http://x.test/");
@@ -448,6 +506,56 @@ mod tests {
         let lines = a.lines_in(0..10);
         assert_eq!(lines.iter().map(|l| l.kind).collect::<Vec<_>>(), [LineKind::Started, LineKind::Started, LineKind::Done, LineKind::Failed]);
         assert_eq!(lines[3].text, "Running npm test: 1 test failed");
+    }
+
+    /// The longest command a line names, and a result the length it often is.
+    fn long_command_and_result() -> (String, String) {
+        let command: String = format!("cargo test --features {}", "f,".repeat(LONGEST_OBJECT)).chars().take(LONGEST_OBJECT).collect();
+        let result = format!("{} error[E0308]: mismatched types", "w".repeat(119));
+        assert_eq!((command.chars().count(), result.chars().count()), (LONGEST_OBJECT, 150));
+        (command, result)
+    }
+
+    #[test]
+    fn a_long_command_leaves_its_result_whole_on_the_screen_and_in_the_log() {
+        let d = tempfile::tempdir().unwrap();
+        let a = Activity::new(Vec::new());
+        let mut file = ActivityFile::new(d.path());
+        let (command, result) = long_command_and_result();
+        let whole = format!("Running {command}: {result}");
+        for (ok, kind) in [(true, LineKind::Done), (false, LineKind::Failed)] {
+            a.record(&started("Bash", json!({ "command": command })));
+            let lines = a.record(&finished("Bash", ok, &result));
+            file.append(&lines, &a);
+            assert_eq!(lines.iter().map(|l| (l.kind, l.text.as_str())).collect::<Vec<_>>(), [(kind, whole.as_str())]);
+        }
+        let log = std::fs::read_to_string(d.path().join(ACTIVITY_LOG)).unwrap();
+        let done = log.lines().filter(|l| l.contains(" done ") && l.ends_with(&whole)).count();
+        let failed = log.lines().filter(|l| l.contains(" FAIL ") && l.ends_with(&whole)).count();
+        assert_eq!((done, failed), (1, 1), "{log}");
+    }
+
+    #[test]
+    fn a_long_result_keeps_its_start_and_its_end() {
+        let d = tempfile::tempdir().unwrap();
+        let a = Activity::new(Vec::new());
+        let mut file = ActivityFile::new(d.path());
+        let (command, _) = long_command_and_result();
+        // Longer than its room, in characters that take more than one byte.
+        let result = format!("Compiling crates {}\nerror: could not compile `app` (bin \"app\")", "é ".repeat(LONGEST_RESULT));
+        a.record(&started("Bash", json!({ "command": command })));
+        let lines = a.record(&finished("Bash", false, &result));
+        file.append(&lines, &a);
+        let text = &lines[0].text;
+        assert!(text.starts_with(&format!("Running {command}: Compiling crates é")), "{text}");
+        assert!(text.ends_with("é error: could not compile `app` (bin \"app\")"), "{text}");
+        assert!(text.contains(" … "), "{text}");
+        assert!(text.chars().count() < LONGEST_LINE, "the line itself was never cut: {text}");
+        let log = std::fs::read_to_string(d.path().join(ACTIVITY_LOG)).unwrap();
+        assert!(log.lines().any(|l| l.ends_with(text.as_str())), "{log}");
+        // A result within its room is kept as it is.
+        assert_eq!(cut_middle("short", 10), "short");
+        assert_eq!(cut_middle("abcdefghij", 4), "ab … ij");
     }
 
     #[test]
@@ -479,6 +587,21 @@ mod tests {
         a.record(&RunEvent::Step { step: Step::Check, text: "Checking".into() });
         let texts: Vec<String> = a.lines_in(0..9).into_iter().map(|l| l.text).collect();
         assert_eq!(texts, ["Looking at it.", "warning: x", "Next", "Checking"]);
+    }
+
+    /// A usage save beside the run doesn't break up what the builder is saying or look like work.
+    #[test]
+    fn a_usage_save_is_not_activity() {
+        let a = Activity::new(Vec::new());
+        a.record(&RunEvent::Agent(AgentEvent::TextDelta { text: "Looking at ".into() }));
+        std::thread::sleep(Duration::from_millis(20));
+        a.record(&RunEvent::UsageSaved { attempt: Some(7) });
+        a.record(&RunEvent::TurnUsage { attempt: Some(7) });
+        a.record(&RunEvent::TurnUsage { attempt: None });
+        assert_eq!(a.len(), 0, "no line is added");
+        assert!(a.quiet_for() >= Duration::from_millis(10), "the quiet clock isn't touched");
+        a.record(&RunEvent::Agent(AgentEvent::TextDelta { text: "it.\n".into() }));
+        assert_eq!(a.lines_in(0..9)[0].text, "Looking at it.", "the half-said line isn't ended early");
     }
 
     #[test]

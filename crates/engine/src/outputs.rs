@@ -20,17 +20,51 @@ pub fn site_dir(app: &Path) -> Option<PathBuf> {
 /// The program a Rust build in `app` made, so a finished game or app can be started. A workspace
 /// often builds several (the app, its CLI, tools), so the project's own Cargo.toml files decide:
 /// its `default-run`, then a program whose package uses a window or game library, then the root
-/// package's; the newest build of that program wins (release or debug) in the first target
-/// directory that has it. Only when the manifests name no programs is it the newest executable.
+/// package's; the newest build of that program wins (release or debug) across the target
+/// directories. Only when the manifests name no programs, or Cargo's list of them is incomplete,
+/// is it the newest executable, from the first target directory inside `app` that has one.
 /// Build scripts and dependencies live in subfolders and are skipped, and so are stray copies
 /// (`app.running-123.exe`) of a declared one.
 pub fn built_program(app: &Path) -> Option<PathBuf> {
-    built_program_in(app, std::env::var_os("CARGO_TARGET_DIR").as_deref())
+    built_program_in(app, &CargoEnv::of_process())
 }
 
-/// [`built_program`] with the environment's `CARGO_TARGET_DIR` given, so a test doesn't depend on
-/// the process environment.
-fn built_program_in(app: &Path, env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+/// What the environment says about where Cargo builds: `CARGO_TARGET_DIR`,
+/// `CARGO_BUILD_TARGET_DIR` and Cargo's home folder (`CARGO_HOME`, else `~/.cargo`), whose
+/// `config.toml` (or older `config`) applies when no config closer to the project sets
+/// `build.target-dir`. Given separately so a test doesn't depend on the process environment:
+/// the default sets nothing, as though none of these were set and Cargo had no home folder.
+#[derive(Debug, Clone, Default)]
+pub struct CargoEnv {
+    pub target_dir: Option<std::ffi::OsString>,
+    pub build_target_dir: Option<std::ffi::OsString>,
+    /// Cargo's home folder, absolute.
+    pub home: Option<PathBuf>,
+}
+
+impl CargoEnv {
+    pub fn of_process() -> CargoEnv {
+        let set = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+        CargoEnv {
+            target_dir: set("CARGO_TARGET_DIR"),
+            build_target_dir: set("CARGO_BUILD_TARGET_DIR"),
+            // A relative CARGO_HOME is relative to wherever Cargo runs; it isn't followed, and
+            // ~/.cargo isn't read in its place. Unset, Cargo's home is ~/.cargo.
+            home: match set("CARGO_HOME") {
+                Some(h) => Some(PathBuf::from(h)).filter(|h| h.is_absolute()),
+                None => dirs::home_dir().map(|h| h.join(".cargo")),
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn target(dir: impl Into<std::ffi::OsString>) -> CargoEnv {
+        CargoEnv { target_dir: Some(dir.into()), ..CargoEnv::default() }
+    }
+}
+
+/// [`built_program`] with the environment given.
+fn built_program_in(app: &Path, env: &CargoEnv) -> Option<PathBuf> {
     if !app.join("Cargo.toml").is_file() {
         return None;
     }
@@ -39,19 +73,20 @@ fn built_program_in(app: &Path, env: Option<&std::ffi::OsStr>) -> Option<PathBuf
 
 /// [`built_program`] for the moment a program is about to start or be checked (Play, a pin, the
 /// build's run and screenshot checks). Cargo itself is asked where it builds (`cargo metadata`,
-/// run from the project), which also covers what the files read for [`built_program`] don't:
-/// `CARGO_BUILD_TARGET_DIR`, `$CARGO_HOME/config.toml` and a parent workspace's `target/`. Its
-/// answer is looked in first, then the same folders as [`built_program`]. It starts a process, so
-/// frequent reads (the Project screen) use [`built_program`]; without Cargo it is the same.
+/// run from the project), which also covers the cases the files read for [`built_program`] only
+/// approximate (see [`cargo_target_dirs`]). Its answer is looked in first, then the same folders
+/// as [`built_program`]. It starts a process, so the Project screen's reads, which nobody asked
+/// for, use [`built_program`]; a saved Live pin does too, through [`launch`]. Without Cargo it is
+/// the same.
 pub fn built_program_now(app: &Path) -> Option<PathBuf> {
     if !app.join("Cargo.toml").is_file() {
         return None;
     }
-    built_program_from(app, target_dir_of(cargo_metadata(app)), std::env::var_os("CARGO_TARGET_DIR").as_deref())
+    built_program_from(app, target_dir_of(cargo_metadata(app)), &CargoEnv::of_process())
 }
 
 /// [`built_program_now`] with Cargo's answer and the environment given, for tests.
-fn built_program_from(app: &Path, asked: Option<PathBuf>, env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+fn built_program_from(app: &Path, asked: Option<PathBuf>, env: &CargoEnv) -> Option<PathBuf> {
     let mut targets: Vec<PathBuf> = asked.into_iter().map(|d| under_app(app, d)).collect();
     for dir in cargo_target_dirs(app, env) {
         if !targets.contains(&dir) {
@@ -92,8 +127,8 @@ fn target_dir_of(run: craft_anything_platform::process::Process) -> Option<PathB
 /// The program `app`'s manifests name (see [`built_program`]): its newest build in `targets`.
 /// A target directory outside `app` (`CARGO_TARGET_DIR`, a shared or parent folder) holds other
 /// projects' programs too, so a program there counts only when Cargo's record of its build names
-/// `app`'s sources ([`built_from`]). With no name, the newest program in a target directory inside
-/// `app`.
+/// `app`'s sources ([`built_from`]). With no name, or with names Cargo may not have listed all of,
+/// the newest program in a target directory inside `app`.
 fn program_in(app: &Path, targets: &[PathBuf]) -> Option<PathBuf> {
     let built = |target: &Path| -> Vec<PathBuf> {
         ["release", "debug"]
@@ -111,13 +146,8 @@ fn program_in(app: &Path, targets: &[PathBuf]) -> Option<PathBuf> {
         }
         programs.into_iter().max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
     };
-    let wanted = cargo_programs(app);
-    if wanted.is_empty() {
-        // A shared target directory holds other projects' programs: without a name, only the
-        // project's own target directories may supply one.
-        return targets.iter().filter(|target| inside_app(app, target)).find_map(|target| newest(built(target), None));
-    }
-    wanted.iter().find_map(|name| {
+    let programs = cargo_programs_known(app);
+    let found = programs.names.iter().find_map(|name| {
         let named = |p: &PathBuf| p.file_stem().and_then(|s| s.to_str()) == Some(name.as_str());
         // The name first: a shared folder may hold many projects' programs, and only one with
         // this name needs its record read.
@@ -129,7 +159,14 @@ fn program_in(app: &Path, targets: &[PathBuf]) -> Option<PathBuf> {
             })
             .collect();
         newest(ours, Some(name.as_str()))
-    })
+    });
+    // A shared target directory holds other projects' programs: without a name, or with names
+    // Cargo may not have listed all of, only the project's own target directories may supply
+    // one. A package that turned discovery off names no program, so an old binary there isn't.
+    if !programs.no_program && (programs.names.is_empty() || programs.incomplete) {
+        return found.or_else(|| targets.iter().filter(|target| inside_app(app, target)).find_map(|target| newest(built(target), None)));
+    }
+    found
 }
 
 /// Cargo's dep-info file beside a program it built (`<target>/<profile>/<name>.d`).
@@ -193,40 +230,67 @@ fn inside_app(app: &Path, path: &Path) -> bool {
     crate::workspace::normalized(path).starts_with(crate::workspace::normalized(app))
 }
 
-/// The directories Cargo may have written the build to, best first: `CARGO_TARGET_DIR`, the
-/// closest `.cargo/config.toml` (or `.cargo/config`) with `build.target-dir`, then `app/target`.
-/// A project's setting is relative to the folder holding `.cargo`; the environment's is relative
-/// to `app`, where Cargo runs. The default stays last, so a program built before the setting
-/// moved is still found. Reading the settings starts no program, so Play and the checks may call
-/// this on the UI thread.
-fn cargo_target_dirs(app: &Path, env: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+/// The directories Cargo may have written the build to, best first, read from files and the
+/// environment only (Cargo isn't run):
+/// - `CARGO_TARGET_DIR`, then `CARGO_BUILD_TARGET_DIR` (relative to `app`, where Cargo runs);
+/// - the closest `.cargo/config.toml` (or `.cargo/config`) with `build.target-dir`, from `app`
+///   up; when none sets it, the one in Cargo's home folder. A setting is relative to the folder
+///   holding `.cargo` (for Cargo's home, the folder holding that home);
+/// - `target/` of the closest folder above `app` whose Cargo.toml has a `[workspace]` table, where
+///   Cargo builds a workspace member;
+/// - `app/target` last, so a program built before a setting moved is still found.
+///
+/// This approximates Cargo's own rules: what it misses leaves the program unfound, as before.
+/// Every folder outside `app` only supplies a program whose build record names `app`'s sources
+/// ([`program_in`]), so an extra folder can't make another project's program count (except one
+/// whose record lists a file of `app`'s, as a project depending on `app` by path). Reading the
+/// settings starts no program; looking in these folders reads build records too, so callers
+/// that read often do it on a worker.
+fn cargo_target_dirs(app: &Path, env: &CargoEnv) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(dir) = env.filter(|dir| !dir.is_empty()) {
-        let dir = resolved(app, PathBuf::from(dir));
+    let mut add = |dir: PathBuf| {
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
+    };
+    for dir in [&env.target_dir, &env.build_target_dir].into_iter().flatten().filter(|d| !d.is_empty()) {
+        add(resolved(app, PathBuf::from(dir)));
     }
     // A relative app is relative to the working directory; walk from its absolute form so a
     // config file above that directory is still found.
     let root = crate::workspace::absolute(app);
-    let mut here = Some(root.as_path());
-    for _ in 0..32 {
-        let Some(dir) = here else { break };
-        if let Some(target) = cargo_config_target(&dir.join(".cargo")) {
-            let target = resolved(dir, target);
-            if !dirs.contains(&target) {
-                dirs.push(target);
-            }
-            break;
-        }
-        here = dir.parent();
+    let configured = root.ancestors().take(32).find_map(|dir| Some(resolved(dir, cargo_config_target(&dir.join(".cargo"))?)));
+    let home = || {
+        let home = env.home.as_deref()?;
+        Some(resolved(home.parent()?, cargo_config_target(home)?))
+    };
+    if let Some(target) = configured.or_else(home) {
+        add(target);
     }
-    let default = crate::workspace::normalized(&app.join("target"));
-    if !dirs.contains(&default) {
-        dirs.push(default);
+    if let Some(workspace) = root.ancestors().skip(1).take(32).find(|dir| has_workspace_table(&dir.join("Cargo.toml"))) {
+        add(crate::workspace::normalized(&workspace.join("target")));
     }
+    add(crate::workspace::normalized(&app.join("target")));
     dirs
+}
+
+/// Whether a Cargo.toml declares a workspace (`[workspace]`). One that isn't a file, is over
+/// 1 MiB, or can't be read or parsed doesn't.
+fn has_workspace_table(manifest: &Path) -> bool {
+    small_toml(manifest).is_some_and(|m| m.contains_key("workspace"))
+}
+
+/// A settings file (Cargo.toml, Cargo's config) as TOML: none when it isn't a file, is over
+/// 1 MiB, or can't be read or parsed, so a pipe or a huge file there doesn't block this read.
+fn small_toml(file: &Path) -> Option<toml::Table> {
+    use std::io::Read;
+    const MAX_SETTINGS: u64 = 1 << 20;
+    if !std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() <= MAX_SETTINGS) {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(file).and_then(|f| f.take(MAX_SETTINGS).read_to_string(&mut text)).ok()?;
+    text.parse().ok()
 }
 
 /// A relative Cargo target dir from `base`, with `.` and `..` resolved, or the absolute one as it is.
@@ -237,12 +301,11 @@ fn resolved(base: &Path, dir: PathBuf) -> PathBuf {
 
 /// `build.target-dir` from a folder's Cargo config, when it sets one. Cargo prefers the legacy
 /// `config` when both exist; a `config` without the key (or one that can't be read or parsed)
-/// doesn't fall through to `config.toml` in the same folder.
+/// doesn't fall through to `config.toml` in the same folder. A file over 1 MiB isn't read.
 fn cargo_config_target(cargo_dir: &Path) -> Option<PathBuf> {
     let legacy = cargo_dir.join("config");
     let file = if legacy.is_file() { legacy } else { cargo_dir.join("config.toml") };
-    let text = std::fs::read_to_string(file).ok()?;
-    let config: toml::Table = text.parse().ok()?;
+    let config = small_toml(&file)?;
     config.get("build")?.get("target-dir")?.as_str().map(PathBuf::from)
 }
 
@@ -279,18 +342,65 @@ const WINDOW_CRATES: &[&str] = &[
     "softbuffer",
 ];
 
-/// The programs `app`'s Cargo manifests declare, best first (see [`built_program`]).
+/// Most `src/bin` entries examined from one package, failed reads included: a real project has a
+/// handful, and a huge or hostile tree cannot make discovery unbounded.
+const MAX_SRC_BIN_ENTRIES: usize = 256;
+
+/// What `app`'s Cargo packages build.
+struct CargoPrograms {
+    /// The declared or discovered program names, best first (see [`built_program`]).
+    names: Vec<String>,
+    /// Every package is known to have no program: Cargo's automatic bin discovery is off and
+    /// no `[[bin]]` is declared.
+    no_program: bool,
+    /// The packages or their `src/bin` folders could not be read in full: an entry or manifest
+    /// failed, or a folder held more entries than were read, so `names` may be missing one.
+    incomplete: bool,
+}
+
+/// The programs `app`'s Cargo packages declare or Cargo discovers (`src/main.rs`, `src/bin/…`),
+/// best first (see [`built_program`]).
+#[cfg(test)]
 fn cargo_programs(app: &Path) -> Vec<String> {
+    cargo_programs_known(app).names
+}
+
+/// The programs `app`'s Cargo packages declare or Cargo discovers (`src/main.rs`, `src/bin/…`),
+/// best first (see [`built_program`]) and what an empty or partial list means.
+fn cargo_programs_known(app: &Path) -> CargoPrograms {
     let read = |dir: &Path| -> Option<toml::Table> { std::fs::read_to_string(dir.join("Cargo.toml")).ok()?.parse().ok() };
-    let Some(root) = read(app) else { return Vec::new() };
+    let Some(root) = read(app) else {
+        return CargoPrograms { names: Vec::new(), no_program: false, incomplete: false };
+    };
+    let mut no_program = true;
+    let mut incomplete = false;
+    let mut packages = 0usize;
     // The packages: the root's (if it has one) first, then the workspace members.
     let mut dirs = vec![app.to_path_buf()];
     let members = root.get("workspace").and_then(|w| w.get("members")).and_then(|m| m.as_array()).cloned().unwrap_or_default();
     for m in members.iter().filter_map(|m| m.as_str()) {
         match m.strip_suffix("/*") {
             Some(parent) => {
-                let mut found: Vec<PathBuf> =
-                    std::fs::read_dir(app.join(parent)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.join("Cargo.toml").is_file()).collect();
+                let mut found: Vec<PathBuf> = Vec::new();
+                match std::fs::read_dir(app.join(parent)) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let Ok(entry) = entry else {
+                                no_program = false;
+                                incomplete = true;
+                                continue;
+                            };
+                            let path = entry.path();
+                            if path.join("Cargo.toml").is_file() {
+                                found.push(path);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        no_program = false;
+                        incomplete = true;
+                    }
+                }
                 found.sort();
                 dirs.extend(found);
             }
@@ -303,18 +413,36 @@ fn cargo_programs(app: &Path) -> Vec<String> {
     let mut root_bins = Vec::new();
     let mut other = Vec::new();
     for (i, dir) in dirs.iter().enumerate() {
-        let Some(t) = read(dir) else { continue };
+        let Some(t) = read(dir) else {
+            no_program = false;
+            incomplete = true;
+            continue;
+        };
         let Some(pkg) = t.get("package").and_then(|p| p.as_table()) else { continue };
+        packages += 1;
         let mut bins: Vec<String> = t
             .get("bin")
             .and_then(|b| b.as_array())
             .map(|bs| bs.iter().filter_map(|b| b.get("name")?.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
-        if bins.is_empty()
-            && dir.join("src").join("main.rs").is_file()
-            && let Some(name) = pkg.get("name").and_then(|n| n.as_str())
-        {
-            bins.push(name.to_string());
+        // Cargo discovers `src/main.rs` and `src/bin/*.rs` / `src/bin/*/main.rs` unless the
+        // package turns `autobins` off. Only when the manifest names no bin: a declared one is
+        // the package's program, and the discovered ones may be tools.
+        let autobins = pkg.get("autobins").and_then(toml::Value::as_bool).unwrap_or(true);
+        if bins.is_empty() && autobins {
+            if dir.join("src").join("main.rs").is_file()
+                && let Some(name) = pkg.get("name").and_then(|n| n.as_str())
+            {
+                bins.push(name.to_string());
+            }
+            let bin_dir = dir.join("src").join("bin");
+            let entries = std::fs::read_dir(&bin_dir).into_iter().flatten().map(|entry| entry.map(|entry| entry.path()));
+            let (discovered, complete) = src_bin_names(entries, &bins);
+            incomplete |= !complete;
+            bins.extend(discovered);
+        }
+        if autobins || !bins.is_empty() {
+            no_program = false;
         }
         if let Some(d) = pkg.get("default-run").and_then(|d| d.as_str()) {
             default_run.push(d.to_string());
@@ -334,7 +462,39 @@ fn cargo_programs(app: &Path) -> Vec<String> {
             out.push(name);
         }
     }
-    out
+    CargoPrograms { names: out, no_program: no_program && packages > 0, incomplete }
+}
+
+/// The bin names among `src/bin` entry paths, sorted, and whether every entry was read. A failed
+/// read or an entry past [`MAX_SRC_BIN_ENTRIES`] leaves it incomplete; a folder that can't be
+/// opened is complete. `skip` holds names already chosen, which aren't repeated.
+fn src_bin_names(mut entries: impl Iterator<Item = std::io::Result<PathBuf>>, skip: &[String]) -> (Vec<String>, bool) {
+    let mut names = Vec::new();
+    let mut complete = true;
+    for entry in entries.by_ref().take(MAX_SRC_BIN_ENTRIES) {
+        let Ok(path) = entry else {
+            complete = false;
+            continue;
+        };
+        let name = if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            path.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+        } else if path.is_dir() && path.join("main.rs").is_file() {
+            path.file_name().and_then(|s| s.to_str()).map(str::to_string)
+        } else {
+            None
+        };
+        if let Some(name) = name.filter(|n| !n.starts_with('.'))
+            && !skip.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    if entries.next().is_some() {
+        complete = false;
+    }
+    names.sort();
+    names.dedup();
+    (names, complete)
 }
 
 /// The program a child should start when it runs with `app` as its working directory: an
@@ -348,7 +508,12 @@ pub fn absolute_program(program: &Path) -> PathBuf {
 /// project opens in the Godot it was built with, an Electron app in the Electron it installed.
 /// Other toolchains may declare an interpreted/runner launch when no packaged program exists.
 pub fn launch(app: &Path, godot: Option<&Path>) -> Option<(PathBuf, Vec<String>)> {
-    launch_with(app, godot, built_program)
+    launch_in(app, godot, &CargoEnv::of_process())
+}
+
+/// [`launch`] with the environment given.
+pub fn launch_in(app: &Path, godot: Option<&Path>, env: &CargoEnv) -> Option<(PathBuf, Vec<String>)> {
+    launch_with(app, godot, |app| built_program_in(app, env))
 }
 
 /// [`launch`] for a copy of a build (a pin): a Rust program is looked for only in target
@@ -362,7 +527,7 @@ fn built_program_inside(app: &Path) -> Option<PathBuf> {
     if !app.join("Cargo.toml").is_file() {
         return None;
     }
-    let targets: Vec<PathBuf> = cargo_target_dirs(app, None).into_iter().filter(|t| inside_app(app, t)).collect();
+    let targets: Vec<PathBuf> = cargo_target_dirs(app, &CargoEnv::default()).into_iter().filter(|t| inside_app(app, t)).collect();
     program_in(app, &targets)
 }
 
@@ -372,7 +537,7 @@ pub fn launch_now(app: &Path, godot: Option<&Path>) -> Option<(PathBuf, Vec<Stri
     launch_with(app, godot, built_program_now)
 }
 
-fn launch_with(app: &Path, godot: Option<&Path>, rust_program: fn(&Path) -> Option<PathBuf>) -> Option<(PathBuf, Vec<String>)> {
+fn launch_with(app: &Path, godot: Option<&Path>, rust_program: impl FnOnce(&Path) -> Option<PathBuf>) -> Option<(PathBuf, Vec<String>)> {
     if app.join("project.godot").is_file() {
         let root = std::path::absolute(app).ok()?;
         return godot_launch(&root, godot?);
@@ -401,10 +566,344 @@ pub fn npm_script(app: &Path, script: &str) -> Option<String> {
     pkg.get("scripts")?.get(script)?.as_str().map(str::to_string)
 }
 
-/// The crates `app`'s Cargo.toml depends on; none without a readable one.
+/// The exact target triple Cargo builds this crate for, from `build.rs`'s `TARGET`. Empty when
+/// it wasn't built by Cargo; no literal target table matches then, while `cfg(…)` still works.
+const BUILD_TARGET: &str = match option_env!("BUILD_TARGET") {
+    Some(target) => target,
+    None => "",
+};
+
+/// The crates `app`'s Cargo.toml depends on for the target Cargo builds this program for, by
+/// package name (`engine = { package = "bevy" }` is bevy): the top-level `[dependencies]` plus
+/// every `[target.…dependencies]` table that applies here, whether its key is a `cfg(…)`
+/// expression or this build's exact target triple. A table for another target, or one whose
+/// `cfg` this code can't read (a feature, say), is left out, so a dependency for a platform this
+/// build doesn't target isn't treated as installed. Empty without a readable Cargo.toml.
 pub fn cargo_dependencies(app: &Path) -> Vec<String> {
     let manifest: Option<toml::Table> = std::fs::read_to_string(app.join("Cargo.toml")).ok().and_then(|t| t.parse().ok());
-    manifest.as_ref().and_then(|m| m.get("dependencies")?.as_table()).map(|d| d.keys().cloned().collect()).unwrap_or_default()
+    let Some(manifest) = manifest else { return Vec::new() };
+    let mut deps = cargo_dependency_names(manifest.get("dependencies"));
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        for (key, table) in targets {
+            if cargo_target_matches(key) {
+                deps.extend(cargo_dependency_names(table.get("dependencies")));
+            }
+        }
+    }
+    deps
+}
+
+/// The package names a Cargo dependency table lists, by `package` when it renames one.
+fn cargo_dependency_names(table: Option<&toml::Value>) -> Vec<String> {
+    table
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|deps| deps.iter())
+        .map(|(key, spec)| spec.get("package").and_then(toml::Value::as_str).unwrap_or(key).to_string())
+        .collect()
+}
+
+/// Whether a `[target.<key>]` table applies to the build Cargo runs on this computer: a `cfg(…)`
+/// expression Rust would select here, or this build's exact target triple. An unreadable
+/// predicate doesn't apply, so another target's dependency can't look installed.
+fn cargo_target_matches(key: &str) -> bool {
+    let key = key.trim();
+    if let Some(inner) = key.strip_prefix("cfg(").and_then(|s| s.strip_suffix(')')) {
+        return cfg_matches(inner, 0).unwrap_or(false);
+    }
+    target_triple_matches(key)
+}
+
+/// Whether a `cfg(…)` predicate holds on this computer. `None` for a predicate this code doesn't
+/// read (a feature, a target feature, one Cargo may add later), so the caller leaves the table out
+/// rather than guess. Bounded so a deeply nested manifest can't exhaust the stack.
+fn cfg_matches(expr: &str, depth: usize) -> Option<bool> {
+    const MAX_DEPTH: usize = 32;
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let expr = expr.trim();
+    if let Some(open) = expr.find('(') {
+        let name = expr.get(..open).unwrap_or_default().trim();
+        let inner = expr.get(open.saturating_add(1)..).and_then(|s| s.strip_suffix(')'))?;
+        let op = match name {
+            "all" => CfgOp::All,
+            "any" => CfgOp::Any,
+            "not" => CfgOp::Not,
+            _ => return None,
+        };
+        let args = cfg_args(inner);
+        if op == CfgOp::Not {
+            let [arg] = args.as_slice() else { return None };
+            return cfg_matches(arg, depth + 1).map(|value| !value);
+        }
+        if args.is_empty() {
+            return Some(op == CfgOp::All);
+        }
+        let mut unknown = false;
+        for arg in &args {
+            match cfg_matches(arg, depth + 1) {
+                Some(false) if op == CfgOp::All => return Some(false),
+                Some(true) if op == CfgOp::Any => return Some(true),
+                Some(_) => {}
+                None => unknown = true,
+            }
+        }
+        return if unknown { None } else { Some(op == CfgOp::All) };
+    }
+    if let Some((key, value)) = expr.split_once('=') {
+        let value = value.trim().strip_prefix('"')?.strip_suffix('"')?;
+        return cfg_value(key.trim(), value);
+    }
+    match expr {
+        "windows" => Some(cfg!(windows)),
+        "unix" => Some(cfg!(unix)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CfgOp {
+    All,
+    Any,
+    Not,
+}
+
+/// The top-level arguments of `all(…)`/`any(…)`, split at commas outside nested predicates and
+/// quoted values. Empty entries are dropped, so `any()` and `all()` have no arguments.
+fn cfg_args(inner: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut start = 0usize;
+    for (i, c) in inner.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth = depth.saturating_add(1),
+            ')' if !quoted => depth = depth.saturating_sub(1),
+            ',' if !quoted && depth == 0 => {
+                let arg = inner.get(start..i).unwrap_or_default().trim();
+                if !arg.is_empty() {
+                    out.push(arg);
+                }
+                start = i.saturating_add(c.len_utf8());
+            }
+            _ => {}
+        }
+    }
+    let arg = inner.get(start..).unwrap_or_default().trim();
+    if !arg.is_empty() {
+        out.push(arg);
+    }
+    out
+}
+
+/// The value of a `key = "value"` predicate on this computer; `None` for a key or value this code
+/// doesn't read.
+fn cfg_value(key: &str, value: &str) -> Option<bool> {
+    match key {
+        "target_os" => Some(value == std::env::consts::OS),
+        "target_arch" => Some(value == std::env::consts::ARCH),
+        "target_family" => Some(match value {
+            "unix" => cfg!(unix),
+            "windows" => cfg!(windows),
+            "wasm" => cfg!(target_family = "wasm"),
+            _ => return None,
+        }),
+        "target_env" => Some(match value {
+            "" => cfg!(target_env = ""),
+            "gnu" => cfg!(target_env = "gnu"),
+            "msvc" => cfg!(target_env = "msvc"),
+            "musl" => cfg!(target_env = "musl"),
+            "sgx" => cfg!(target_env = "sgx"),
+            "uclibc" => cfg!(target_env = "uclibc"),
+            "newlib" => cfg!(target_env = "newlib"),
+            "macabi" => cfg!(target_env = "macabi"),
+            "mlibc" => cfg!(target_env = "mlibc"),
+            "nto70" => cfg!(target_env = "nto70"),
+            "nto71" => cfg!(target_env = "nto71"),
+            "nto71_iosock" => cfg!(target_env = "nto71_iosock"),
+            "ohos" => cfg!(target_env = "ohos"),
+            "p1" => cfg!(target_env = "p1"),
+            "p2" => cfg!(target_env = "p2"),
+            "p3" => cfg!(target_env = "p3"),
+            "relibc" => cfg!(target_env = "relibc"),
+            "sim" => cfg!(target_env = "sim"),
+            "v5" => cfg!(target_env = "v5"),
+            _ => return None,
+        }),
+        "target_abi" => Some(match value {
+            // Most desktop and server targets have no ABI suffix; embedded and Apple targets
+            // name theirs here, and Cargo selects target tables by this key too.
+            "" => cfg!(target_abi = ""),
+            "abi64" => cfg!(target_abi = "abi64"),
+            "abiv2" => cfg!(target_abi = "abiv2"),
+            "abiv2hf" => cfg!(target_abi = "abiv2hf"),
+            "eabi" => cfg!(target_abi = "eabi"),
+            "eabihf" => cfg!(target_abi = "eabihf"),
+            "elfv1" => cfg!(target_abi = "elfv1"),
+            "elfv2" => cfg!(target_abi = "elfv2"),
+            "fortanix" => cfg!(target_abi = "fortanix"),
+            "ilp32" => cfg!(target_abi = "ilp32"),
+            "ilp32e" => cfg!(target_abi = "ilp32e"),
+            "llvm" => cfg!(target_abi = "llvm"),
+            "macabi" => cfg!(target_abi = "macabi"),
+            "pauthtest" => cfg!(target_abi = "pauthtest"),
+            "sim" => cfg!(target_abi = "sim"),
+            "softfloat" => cfg!(target_abi = "softfloat"),
+            "spe" => cfg!(target_abi = "spe"),
+            "uwp" => cfg!(target_abi = "uwp"),
+            "x32" => cfg!(target_abi = "x32"),
+            _ => return None,
+        }),
+        "target_vendor" => Some(match value {
+            "apple" => cfg!(target_vendor = "apple"),
+            "pc" => cfg!(target_vendor = "pc"),
+            "unknown" => cfg!(target_vendor = "unknown"),
+            "fortanix" => cfg!(target_vendor = "fortanix"),
+            "nvidia" => cfg!(target_vendor = "nvidia"),
+            "sony" => cfg!(target_vendor = "sony"),
+            "sun" => cfg!(target_vendor = "sun"),
+            "wrs" => cfg!(target_vendor = "wrs"),
+            "amd" => cfg!(target_vendor = "amd"),
+            "espressif" => cfg!(target_vendor = "espressif"),
+            "ibm" => cfg!(target_vendor = "ibm"),
+            "kmc" => cfg!(target_vendor = "kmc"),
+            "mti" => cfg!(target_vendor = "mti"),
+            "nintendo" => cfg!(target_vendor = "nintendo"),
+            "openwrt" => cfg!(target_vendor = "openwrt"),
+            "risc0" => cfg!(target_vendor = "risc0"),
+            "unikraft" => cfg!(target_vendor = "unikraft"),
+            "uwp" => cfg!(target_vendor = "uwp"),
+            "vex" => cfg!(target_vendor = "vex"),
+            "win7" => cfg!(target_vendor = "win7"),
+            _ => return None,
+        }),
+        "target_pointer_width" => Some(match value {
+            "16" => cfg!(target_pointer_width = "16"),
+            "32" => cfg!(target_pointer_width = "32"),
+            "64" => cfg!(target_pointer_width = "64"),
+            _ => return None,
+        }),
+        "target_endian" => Some(match value {
+            "little" => cfg!(target_endian = "little"),
+            "big" => cfg!(target_endian = "big"),
+            _ => return None,
+        }),
+        "target_has_atomic" => Some(match value {
+            "8" => cfg!(target_has_atomic = "8"),
+            "16" => cfg!(target_has_atomic = "16"),
+            "32" => cfg!(target_has_atomic = "32"),
+            "64" => cfg!(target_has_atomic = "64"),
+            "128" => cfg!(target_has_atomic = "128"),
+            "ptr" => cfg!(target_has_atomic = "ptr"),
+            _ => return None,
+        }),
+        _ => None,
+    }
+}
+
+/// Whether a `[target.<key>]` table's literal target triple is the one Cargo builds this program
+/// for. The exact triple comes from Cargo's `TARGET` at build time, so a near miss (another
+/// environment, OS or architecture) doesn't count.
+fn target_triple_matches(triple: &str) -> bool {
+    !BUILD_TARGET.is_empty() && triple == BUILD_TARGET
+}
+
+#[cfg(test)]
+mod cargo_target_tests {
+    use super::{BUILD_TARGET, cargo_dependencies, cargo_target_matches, target_triple_matches};
+
+    fn app(manifest: &str) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Cargo.toml"), manifest).unwrap();
+        d
+    }
+
+    #[test]
+    fn cargo_dependencies_follow_the_build_target() {
+        let (active, inactive) = if cfg!(windows) { ("cfg(windows)", "cfg(unix)") } else { ("cfg(unix)", "cfg(windows)") };
+        let d = app(&format!(
+            "[dependencies]\nserde = \"1\"\n[target.'{active}'.dependencies]\neframe = {{ package = \"eframe\", version = \"0.37\" }}\n[target.'{inactive}'.dependencies]\nbevy = \"0.15\"\n[target.'cfg(target_os = \"none\")'.dependencies]\nnothere = \"1\"\n"
+        ));
+        let deps = cargo_dependencies(d.path());
+        assert!(deps.contains(&"serde".to_string()));
+        assert!(deps.contains(&"eframe".to_string()), "the active target's table counts");
+        assert!(!deps.contains(&"bevy".to_string()), "another target's table doesn't");
+        assert!(!deps.contains(&"nothere".to_string()), "an unreadable cfg doesn't");
+    }
+
+    #[test]
+    fn cargo_dependencies_follow_empty_target_env_predicates() {
+        let d = app(r#"
+[target.'cfg(target_env = "")'.dependencies]
+bevy = "0.15"
+[target.'cfg(not(target_env = ""))'.dependencies]
+eframe = "0.37"
+"#);
+        let expected = if cfg!(target_env = "") { "bevy" } else { "eframe" };
+        assert_eq!(cargo_dependencies(d.path()), [expected]);
+    }
+
+    /// Cargo selects a target table by the build's ABI as well as by `target_env`; most targets
+    /// report an empty ABI, while embedded targets report `eabi`/`eabihf` and Mac Catalyst
+    /// `macabi`. The empty value is a known ABI, not an unreadable predicate.
+    #[test]
+    fn cargo_dependencies_follow_target_abi_predicates() {
+        let d = app(r#"
+[target.'cfg(target_abi = "")'.dependencies]
+bevy = "0.15"
+[target.'cfg(not(target_abi = ""))'.dependencies]
+eframe = "0.37"
+"#);
+        let expected = if cfg!(target_abi = "") { "bevy" } else { "eframe" };
+        assert_eq!(cargo_dependencies(d.path()), [expected]);
+    }
+
+    #[test]
+    fn cfg_target_tables_follow_rusts_predicates() {
+        assert_eq!(cargo_target_matches("cfg(windows)"), cfg!(windows));
+        assert_eq!(cargo_target_matches("cfg(unix)"), cfg!(unix));
+        assert!(cargo_target_matches("cfg(any(windows, unix))"));
+        assert_eq!(cargo_target_matches("cfg(not(windows))"), !cfg!(windows));
+        assert_eq!(cargo_target_matches("cfg(not (windows))"), !cfg!(windows), "a space before the parenthesis");
+        assert_eq!(cargo_target_matches("cfg(all(windows, target_env = \"msvc\"))"), cfg!(all(windows, target_env = "msvc")));
+        assert_eq!(cargo_target_matches("cfg(target_abi = \"\")"), cfg!(target_abi = ""));
+        assert_eq!(cargo_target_matches("cfg(not(target_abi = \"\"))"), !cfg!(target_abi = ""));
+        assert_eq!(cargo_target_matches("cfg(target_abi = \"eabihf\")"), cfg!(target_abi = "eabihf"));
+        assert!(!cargo_target_matches("cfg(target_abi = \"future-abi\")"), "an ABI this code can't read stays out");
+        assert_eq!(cargo_target_matches("cfg(target_env = \"ohos\")"), cfg!(target_env = "ohos"));
+        assert_eq!(cargo_target_matches("cfg(not(target_env = \"ohos\"))"), !cfg!(target_env = "ohos"));
+        assert_eq!(cargo_target_matches("cfg(not(target_env = \"p2\"))"), !cfg!(target_env = "p2"));
+        assert_eq!(cargo_target_matches("cfg(target_vendor = \"espressif\")"), cfg!(target_vendor = "espressif"));
+        assert_eq!(cargo_target_matches("cfg(not(target_vendor = \"espressif\"))"), !cfg!(target_vendor = "espressif"));
+        assert_eq!(cargo_target_matches("cfg(not(target_vendor = \"win7\"))"), !cfg!(target_vendor = "win7"));
+        assert!(!cargo_target_matches("cfg(target_os = \"none\")"));
+        assert!(!cargo_target_matches("cfg(feature = \"x\")"));
+        assert!(!cargo_target_matches("cfg(target_feature = \"sse2\")"));
+        let os = format!("cfg(target_os = \"{}\")", std::env::consts::OS);
+        assert!(cargo_target_matches(&os), "{os}");
+    }
+
+    #[test]
+    fn a_target_triple_for_this_computer_counts_and_another_does_not() {
+        assert!(!BUILD_TARGET.is_empty(), "Cargo's target is known");
+        assert!(target_triple_matches(BUILD_TARGET), "{BUILD_TARGET}");
+        let other = if cfg!(windows) { "x86_64-unknown-linux-gnu" } else { "x86_64-pc-windows-msvc" };
+        assert!(!target_triple_matches(other), "{other}");
+        // The old matcher treated `gnu` followed by `eabi` (`gnueabi`, `gnueabihf`) as this
+        // host's environment, so a table for another target counted here. Cargo selects only the
+        // exact triple.
+        let near = format!("{BUILD_TARGET}eabi");
+        assert!(!target_triple_matches(&near), "the exact triple is required: {near}");
+        let d = app(&format!(
+            "[target.'{BUILD_TARGET}'.dependencies]\neframe = \"0.37\"\n[target.'{other}'.dependencies]\nbevy = \"0.15\"\n[target.'{near}'.dependencies]\nnothere = \"1\"\n"
+        ));
+        let deps = cargo_dependencies(d.path());
+        assert!(deps.contains(&"eframe".to_string()), "{BUILD_TARGET}");
+        assert!(!deps.contains(&"bevy".to_string()), "{other}");
+        assert!(!deps.contains(&"nothere".to_string()), "{near}");
+    }
 }
 
 fn uses_electron(app: &Path) -> bool {
@@ -469,6 +968,19 @@ mod tests {
 
         assert_eq!(packaged_program(build.path()), Some(game));
     }
+
+    #[test]
+    fn packaged_program_finds_a_linux_player_named_x86_64() {
+        let build = tempfile::tempdir().unwrap();
+        let player = build.path().join("Game.x86_64");
+        let data = build.path().join("Game.pck");
+        for path in [&player, &data] {
+            std::fs::write(path, b"x").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert_eq!(packaged_program(build.path()), Some(player));
+    }
 }
 
 /// Whether `p` is a program this computer can start.
@@ -480,7 +992,8 @@ pub fn is_program(p: &Path) -> bool {
 #[cfg(unix)]
 pub fn is_program(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    p.extension().is_none() && p.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    // Unity and Godot name a Linux player `Game.x86_64` (#2898).
+    p.extension().is_none_or(|e| e.eq_ignore_ascii_case("x86_64")) && p.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(test)]
@@ -564,15 +1077,15 @@ mod target_dir_tests {
         let d = tempfile::tempdir().unwrap();
         let app = d.path().join("app");
         std::fs::create_dir_all(&app).unwrap();
-        assert_eq!(cargo_target_dirs(&app, None), vec![app.join("target")], "the default");
+        assert_eq!(cargo_target_dirs(&app, &CargoEnv::default()), vec![app.join("target")], "the default");
         let env = OsStr::new("env-out");
-        assert_eq!(cargo_target_dirs(&app, Some(env)), vec![app.join("env-out"), app.join("target")], "the environment wins");
+        assert_eq!(cargo_target_dirs(&app, &CargoEnv::target(env)), vec![app.join("env-out"), app.join("target")], "the environment wins");
         let absolute = d.path().join("absolute");
-        assert_eq!(cargo_target_dirs(&app, Some(absolute.as_os_str())), vec![absolute, app.join("target")], "an absolute environment path stays as it is");
+        assert_eq!(cargo_target_dirs(&app, &CargoEnv::target(&absolute)), vec![absolute, app.join("target")], "an absolute environment path stays as it is");
         config(&app, "[build]\ntarget-dir = \"out\"\n");
-        assert_eq!(cargo_target_dirs(&app, None), vec![app.join("out"), app.join("target")], "the project's setting");
+        assert_eq!(cargo_target_dirs(&app, &CargoEnv::default()), vec![app.join("out"), app.join("target")], "the project's setting");
         assert_eq!(
-            cargo_target_dirs(&app, Some(env)),
+            cargo_target_dirs(&app, &CargoEnv::target(env)),
             vec![app.join("env-out"), app.join("out"), app.join("target")],
             "the environment comes before the project's setting"
         );
@@ -586,7 +1099,7 @@ mod target_dir_tests {
         std::fs::create_dir_all(&app).unwrap();
         config(&app, "[build]\nother = 1\n");
         config(&workspace, "[build]\ntarget-dir = \"out\"\n");
-        assert_eq!(cargo_target_dirs(&app, None), vec![workspace.join("out"), app.join("target")], "the closest setting wins");
+        assert_eq!(cargo_target_dirs(&app, &CargoEnv::default()), vec![workspace.join("out"), app.join("target")], "the closest setting wins");
     }
 
     /// A shared target directory holds other projects' programs; without a name of its own a
@@ -602,9 +1115,9 @@ mod target_dir_tests {
         let shared = d.path().join("shared");
         std::fs::create_dir_all(shared.join("debug")).unwrap();
         make_program(&shared.join("debug").join(exe("other")));
-        assert_eq!(built_program_in(&app, Some(shared.as_os_str())), Some(local.clone()), "the app's own program");
+        assert_eq!(built_program_in(&app, &CargoEnv::target(&shared)), Some(local.clone()), "the app's own program");
         std::fs::remove_file(&local).unwrap();
-        assert_eq!(built_program_in(&app, Some(shared.as_os_str())), None, "another project's program isn't ours");
+        assert_eq!(built_program_in(&app, &CargoEnv::target(&shared)), None, "another project's program isn't ours");
     }
 
     /// A named program may live in the environment's shared target directory; it is the project's.
@@ -620,7 +1133,7 @@ mod target_dir_tests {
         let program = shared.join("debug").join(exe("cargo-target-probe"));
         make_program(&program);
         dep_info(&program, &[&app.join("src/main.rs")]);
-        assert_eq!(built_program_in(&app, Some(shared.as_os_str())), Some(program));
+        assert_eq!(built_program_in(&app, &CargoEnv::target(&shared)), Some(program));
     }
 
     /// A relative app is relative to the working directory; the walk must still reach a config
@@ -639,8 +1152,8 @@ mod target_dir_tests {
         let program = debug.join(exe("cargo-target-probe"));
         make_program(&program);
         dep_info(&program, &[&app.join("src/main.rs")]);
-        assert_eq!(cargo_target_dirs(&app, None).first(), Some(&d.path().join("out")), "the config above the relative app is found");
-        assert_eq!(built_program_in(&app, None), Some(program), "and its program is found");
+        assert_eq!(cargo_target_dirs(&app, &CargoEnv::default()).first(), Some(&d.path().join("out")), "the config above the relative app is found");
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), Some(program), "and its program is found");
     }
 
     /// Cargo prefers the legacy `config` when both files exist.
@@ -651,7 +1164,7 @@ mod target_dir_tests {
         std::fs::create_dir_all(&app).unwrap();
         legacy_config(&app, "[build]\ntarget-dir = \"legacy\"\n");
         config(&app, "[build]\ntarget-dir = \"toml\"\n");
-        assert_eq!(cargo_target_dirs(&app, None), vec![app.join("legacy"), app.join("target")]);
+        assert_eq!(cargo_target_dirs(&app, &CargoEnv::default()), vec![app.join("legacy"), app.join("target")]);
     }
 
     /// A legacy `config` that has no key, or can't be parsed, doesn't fall through to
@@ -663,9 +1176,9 @@ mod target_dir_tests {
         std::fs::create_dir_all(&app).unwrap();
         legacy_config(&app, "[build]\nother = 1\n");
         config(&app, "[build]\ntarget-dir = \"toml\"\n");
-        assert_eq!(cargo_target_dirs(&app, None), vec![app.join("target")], "config.toml in the same folder isn't used");
+        assert_eq!(cargo_target_dirs(&app, &CargoEnv::default()), vec![app.join("target")], "config.toml in the same folder isn't used");
         legacy_config(&app, "[build\n");
-        assert_eq!(cargo_target_dirs(&app, None), vec![app.join("target")], "an unreadable legacy config doesn't fall through either");
+        assert_eq!(cargo_target_dirs(&app, &CargoEnv::default()), vec![app.join("target")], "an unreadable legacy config doesn't fall through either");
     }
 
     /// Cargo asked as a test needs: without this test run's own target settings or the developer's
@@ -691,48 +1204,137 @@ mod target_dir_tests {
         p.map(|p| p.canonicalize().unwrap())
     }
 
+    /// Where Cargo builds, as the files and the environment say it, compared with Cargo's own
+    /// answer (`cargo metadata`) for the cases the file lookup used to miss.
     #[test]
-    fn cargo_names_target_dirs_the_files_dont() {
+    fn the_files_name_the_target_dirs_cargo_does() {
         let d = tempfile::tempdir().unwrap();
         let app = d.path().join("app");
         package(&app, "snake");
+        let first = |env: &CargoEnv| cargo_target_dirs(&app, env).into_iter().next();
 
-        // CARGO_BUILD_TARGET_DIR: only Cargo reads it.
+        // CARGO_BUILD_TARGET_DIR, absolute and relative (to where Cargo runs: the app).
         let from_env = d.path().join("from-env");
         std::fs::create_dir_all(from_env.join("debug")).unwrap();
-        let answer = asked(&app, &[("CARGO_BUILD_TARGET_DIR", &from_env)]);
-        assert_eq!(real(answer.clone()), real(Some(from_env.clone())));
+        let env = CargoEnv { build_target_dir: Some(from_env.clone().into()), ..CargoEnv::default() };
+        assert_eq!(real(asked(&app, &[("CARGO_BUILD_TARGET_DIR", &from_env)])), real(first(&env)));
         let program = from_env.join("debug").join(exe("snake"));
         make_program(&program);
         dep_info(&program, &[&app.join("src/main.rs")]);
-        assert_eq!(built_program_in(&app, None), None, "the file lookup doesn't see it");
-        assert_eq!(real(built_program_from(&app, answer, None)), real(Some(program)));
+        assert_eq!(built_program_in(&app, &env), Some(program.clone()), "the file lookup finds it");
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "only through the variable");
+        let elsewhere = d.path().join("elsewhere/src/main.rs");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::write(&elsewhere, "fn main() {}\n").unwrap();
+        dep_info(&program, &[&elsewhere]);
+        assert_eq!(built_program_in(&app, &env), None, "another project's program of that name there (the decoy)");
+        dep_info(&program, &[&app.join("src/main.rs")]);
+        std::fs::create_dir_all(app.join("rel-env")).unwrap();
+        let env = CargoEnv { build_target_dir: Some("rel-env".into()), ..CargoEnv::default() };
+        assert_eq!(real(asked(&app, &[("CARGO_BUILD_TARGET_DIR", Path::new("rel-env"))])), real(first(&env)));
+        let both = CargoEnv { target_dir: Some(app.join("t").into()), build_target_dir: Some(from_env.clone().into()), ..CargoEnv::default() };
+        assert_eq!(cargo_target_dirs(&app, &both)[..2], [app.join("t"), from_env.clone()], "CARGO_TARGET_DIR comes first, as for Cargo");
 
-        // $CARGO_HOME/config.toml: outside the project and its folders.
+        // Cargo's home config.toml: absolute, then relative, which Cargo takes from the folder
+        // holding the home (here `d`), not from the app.
         let home = d.path().join("cargo-home");
         let from_home = d.path().join("from-home");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&from_home).unwrap();
+        let env = CargoEnv { home: Some(home.clone()), ..CargoEnv::default() };
         std::fs::write(home.join("config.toml"), format!("[build]\ntarget-dir = '{}'\n", from_home.display())).unwrap();
-        assert_eq!(real(asked(&app, &[("CARGO_HOME", &home)])), real(Some(from_home)));
+        assert_eq!(real(asked(&app, &[("CARGO_HOME", &home)])), real(Some(from_home.clone())));
+        assert_eq!(first(&env), Some(from_home.clone()));
+        std::fs::write(home.join("config.toml"), "[build]\ntarget-dir = 'home-rel'\n").unwrap();
+        std::fs::create_dir_all(d.path().join("home-rel")).unwrap();
+        assert_eq!(real(asked(&app, &[("CARGO_HOME", &home)])), real(Some(d.path().join("home-rel"))));
+        assert_eq!(first(&env), Some(d.path().join("home-rel")));
+        // The older name, `config`, is read too and wins over config.toml, as for a project's.
+        std::fs::write(home.join("config"), "[build]\ntarget-dir = 'legacy-rel'\n").unwrap();
+        std::fs::create_dir_all(d.path().join("legacy-rel")).unwrap();
+        assert_eq!(real(asked(&app, &[("CARGO_HOME", &home)])), real(Some(d.path().join("legacy-rel"))));
+        assert_eq!(first(&env), Some(d.path().join("legacy-rel")));
+        std::fs::write(home.join("config"), format!("[build]\ntarget-dir = '{}'\n", from_home.display())).unwrap();
+        assert_eq!(real(asked(&app, &[("CARGO_HOME", &home)])), real(Some(from_home.clone())));
+        assert_eq!(first(&env), Some(from_home.clone()));
+        // A program there counts only with a record naming the app's sources (the decoy).
+        let decoy = from_home.join("debug").join(exe("snake"));
+        std::fs::create_dir_all(decoy.parent().unwrap()).unwrap();
+        make_program(&decoy);
+        let other = d.path().join("other/src/main.rs");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, "fn main() {}\n").unwrap();
+        dep_info(&decoy, &[&other]);
+        assert_eq!(built_program_in(&app, &env), None, "another project's program of the same name");
+        dep_info(&decoy, &[&app.join("src/main.rs")]);
+        assert_eq!(built_program_in(&app, &env), Some(decoy), "the project's own");
+
+        // A project's own setting comes before the home's, as for Cargo.
+        config(&app, "[build]\ntarget-dir = 'own'\n");
+        std::fs::create_dir_all(app.join("own")).unwrap();
+        assert_eq!(real(asked(&app, &[("CARGO_HOME", &home)])), real(Some(app.join("own"))));
+        assert_eq!(first(&env), Some(app.join("own")));
+        assert!(!cargo_target_dirs(&app, &env).contains(&from_home), "the home's setting isn't used then");
     }
 
     #[test]
     fn a_workspace_member_is_found_in_the_workspace_target() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
-        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n").unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"app\", \"tools\"]\nresolver = \"2\"\n").unwrap();
         let app = root.join("app");
         package(&app, "snake");
+        package(&root.join("tools"), "tools");
         let debug = root.join("target").join("debug");
         std::fs::create_dir_all(&debug).unwrap();
-        let answer = asked(&app, &[]);
-        assert_eq!(real(answer.clone()), real(Some(root.join("target"))));
+        assert_eq!(real(asked(&app, &[])), real(Some(root.join("target"))));
+        assert!(cargo_target_dirs(&app, &CargoEnv::default()).contains(&crate::workspace::normalized(&root.join("target"))));
+        // Another member's build of the same name (the decoy) isn't the app's.
         let program = debug.join(exe("snake"));
         make_program(&program);
+        dep_info(&program, &[&root.join("tools/src/main.rs")]);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "another member's program of that name");
         dep_info(&program, &[&app.join("src/main.rs")]);
-        assert_eq!(built_program_in(&app, None), None, "the file lookup doesn't look above the project");
-        assert_eq!(real(built_program_from(&app, answer, None)), real(Some(program)));
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), Some(crate::workspace::normalized(&program)), "the file lookup finds it");
+        assert_eq!(real(built_program_from(&app, asked(&app, &[]), &CargoEnv::default())), real(Some(program)));
+    }
+
+    #[test]
+    fn only_the_closest_workspace_counts_and_a_broken_manifest_isnt_one() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let inner = d.path().join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
+        let app = inner.join("app");
+        package(&app, "snake");
+        let dirs = cargo_target_dirs(&app, &CargoEnv::default());
+        assert_eq!(dirs, vec![inner.join("target"), app.join("target")]);
+        std::fs::write(inner.join("Cargo.toml"), "[workspace\n").unwrap();
+        assert_eq!(cargo_target_dirs(&app, &CargoEnv::default()), vec![d.path().join("target"), app.join("target")], "an unparsable manifest is skipped");
+        std::fs::remove_file(inner.join("Cargo.toml")).unwrap();
+        std::fs::create_dir(inner.join("Cargo.toml")).unwrap();
+        assert_eq!(cargo_target_dirs(&app, &CargoEnv::default()), vec![d.path().join("target"), app.join("target")], "a folder named Cargo.toml isn't read");
+        std::fs::remove_dir(inner.join("Cargo.toml")).unwrap();
+        std::fs::write(inner.join("Cargo.toml"), "[package]\nname = 'x'\n").unwrap();
+        assert_eq!(cargo_target_dirs(&app, &CargoEnv::default()), vec![d.path().join("target"), app.join("target")], "a package without [workspace] isn't one");
+    }
+
+    /// Play asks Cargo (`launch_now`): a program in a folder only Cargo's answer names (here one no
+    /// setting the files read points at) is found that way, and only with its record.
+    #[test]
+    fn cargos_answer_is_looked_in_when_the_files_name_no_such_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        package(&app, "snake");
+        let only_cargo = d.path().join("only-cargo-knows");
+        let program = only_cargo.join("debug").join(exe("snake"));
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        make_program(&program);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "the files don't name that folder");
+        assert_eq!(built_program_from(&app, Some(only_cargo.clone()), &CargoEnv::default()), None, "no record: not the app's");
+        dep_info(&program, &[&app.join("src/main.rs")]);
+        assert_eq!(built_program_from(&app, Some(only_cargo), &CargoEnv::default()), Some(program), "Cargo's answer is looked in");
     }
 
     #[test]
@@ -746,11 +1348,11 @@ mod target_dir_tests {
         let shared = d.path().join("shared");
         std::fs::create_dir_all(shared.join("debug")).unwrap();
         make_program(&shared.join("debug").join(exe("other")));
-        assert_eq!(built_program_from(&app, Some(shared.clone()), None), None);
+        assert_eq!(built_program_from(&app, Some(shared.clone()), &CargoEnv::default()), None);
         let own = app.join("target").join("debug");
         std::fs::create_dir_all(&own).unwrap();
         make_program(&own.join(exe("mine")));
-        assert_eq!(real(built_program_from(&app, Some(shared), None)), real(Some(own.join(exe("mine")))));
+        assert_eq!(real(built_program_from(&app, Some(shared), &CargoEnv::default())), real(Some(own.join(exe("mine")))));
     }
 
     #[test]
@@ -763,8 +1365,8 @@ mod target_dir_tests {
         let debug = app.join("out").join("debug");
         std::fs::create_dir_all(&debug).unwrap();
         make_program(&debug.join(exe("snake")));
-        assert_eq!(built_program_from(&app, None, None), built_program_in(&app, None));
-        assert!(built_program_from(&app, None, None).is_some());
+        assert_eq!(built_program_from(&app, None, &CargoEnv::default()), built_program_in(&app, &CargoEnv::default()));
+        assert!(built_program_from(&app, None, &CargoEnv::default()).is_some());
     }
 
     #[cfg(unix)]
@@ -781,7 +1383,7 @@ mod target_dir_tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let cargo_says = target.canonicalize().unwrap().join("target");
         assert_eq!(under_app(&link, cargo_says.clone()), crate::workspace::normalized(&link.join("target")));
-        assert_eq!(built_program_from(&link, Some(cargo_says), None), Some(crate::workspace::normalized(&link.join("target/debug/mine"))));
+        assert_eq!(built_program_from(&link, Some(cargo_says), &CargoEnv::default()), Some(crate::workspace::normalized(&link.join("target/debug/mine"))));
     }
 
     /// What Cargo writes beside a program it builds (`<name>.d`): the program, then its sources.
@@ -811,9 +1413,9 @@ mod target_dir_tests {
         std::fs::create_dir_all(shared.join("debug")).unwrap();
         let other = shared.join("debug").join(exe("snake"));
         make_program(&other);
-        let env = Some(shared.as_os_str());
+        let env = &CargoEnv::target(&shared);
         assert_eq!(built_program_in(&app, env), Some(own.clone()), "another build of that name, with no record, isn't ours");
-        assert_eq!(built_program_from(&app, Some(shared.clone()), None), Some(own.clone()), "nor when Cargo names that folder");
+        assert_eq!(built_program_from(&app, Some(shared.clone()), &CargoEnv::default()), Some(own.clone()), "nor when Cargo names that folder");
         let elsewhere = d.path().join("my app2");
         package(&elsewhere, "snake");
         dep_info(&other, &[&elsewhere.join("src/main.rs")]);
@@ -829,5 +1431,177 @@ mod target_dir_tests {
         assert_eq!(built_program_in(&app, env), Some(own.clone()), "the newer build wins, wherever it is");
         std::fs::remove_file(&own).unwrap();
         assert_eq!(built_program_in(&app, env), Some(other), "an older build of its own is still its own");
+    }
+
+    /// Cargo builds `src/bin/*.rs` and `src/bin/*/main.rs` without `[[bin]]`; with a shared
+    /// target directory only a named program is found there, so the picker must name them.
+    #[test]
+    fn auto_discovered_binaries_are_found_in_a_shared_target() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin/viewer")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(app.join("src/bin/game.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(app.join("src/bin/viewer/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(app.join("src/bin/.hidden.rs"), "fn main() {}\n").unwrap();
+        assert_eq!(cargo_programs(&app), ["game", "viewer"], "Cargo's auto-discovered bins, without the dotfile");
+        let shared = d.path().join("shared");
+        std::fs::create_dir_all(shared.join("debug")).unwrap();
+        let program = shared.join("debug").join(exe("game"));
+        make_program(&program);
+        dep_info(&program, &[&app.join("src/bin/game.rs")]);
+        let env = CargoEnv { target_dir: Some(shared.into()), ..CargoEnv::default() };
+        assert_eq!(built_program_in(&app, &env), Some(program), "the shared build is the app's");
+    }
+
+    /// A `src/bin` folder larger than the read limit can hide the built program's name. With no
+    /// discovered name built, the project's own target folder still supplies its program, as
+    /// when the names are unknown.
+    #[test]
+    fn truncated_src_bin_discovery_keeps_the_unnamed_fallback() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+        for n in 0..=MAX_SRC_BIN_ENTRIES {
+            std::fs::write(app.join("src/bin").join(format!("filler_{n:03}.rs")), "fn main() {}\n").unwrap();
+        }
+        let program = app.join("target").join("debug").join(exe("built"));
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        make_program(&program);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), Some(program), "a program whose name the read skipped");
+    }
+
+    /// A complete list of names with no build doesn't fall back to an unrelated binary in the
+    /// project's own target folder: the unnamed fallback is for unknown names only.
+    #[test]
+    fn a_complete_discovery_does_not_fall_back_to_an_unrelated_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(app.join("src/bin/game.rs"), "fn main() {}\n").unwrap();
+        let stale = app.join("target").join("debug").join(exe("old"));
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        make_program(&stale);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "game wasn't built, so an old binary isn't its program");
+    }
+
+    /// Exactly the read limit is a complete list: nothing was skipped, so an unrelated binary in
+    /// the project's own target folder isn't taken for a program Cargo didn't build.
+    #[test]
+    fn the_src_bin_read_limit_is_exact() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+        for n in 0..MAX_SRC_BIN_ENTRIES {
+            std::fs::write(app.join("src/bin").join(format!("filler_{n:03}.rs")), "fn main() {}\n").unwrap();
+        }
+        let stale = app.join("target").join("debug").join(exe("old"));
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        make_program(&stale);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "the whole list was read, and none was built");
+    }
+
+    /// An unreadable `src/bin` entry marks discovery incomplete so the program picker may fall
+    /// back; a missing folder is complete.
+    #[test]
+    fn an_unreadable_src_bin_entry_makes_discovery_incomplete() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("src/bin/game.rs"), "fn main() {}\n").unwrap();
+        let entries = [Ok(app.join("src/bin/game.rs")), Err(std::io::Error::other("unreadable"))];
+        let (names, complete) = src_bin_names(entries.into_iter(), &[]);
+        assert_eq!(names, ["game"]);
+        assert!(!complete, "a failed entry leaves discovery incomplete");
+        let missing = std::fs::read_dir(app.join("src/bin/none")).into_iter().flatten().map(|entry| entry.map(|entry| entry.path()));
+        assert_eq!(src_bin_names(missing, &[]), (Vec::new(), true), "a missing folder is complete");
+    }
+
+    /// A workspace member glob that can't be read leaves the names incomplete, so a program in
+    /// the project's own target folder may still be its own; a readable empty glob stays complete.
+    #[test]
+    fn an_unreadable_workspace_member_glob_keeps_the_unnamed_fallback() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"members/*\"]\n").unwrap();
+        std::fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let program = app.join("target").join("debug").join(exe("built"));
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        make_program(&program);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), Some(program), "the member list is unknown, so the app's own program stands in");
+        std::fs::create_dir_all(app.join("members")).unwrap();
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "a readable empty glob keeps the names complete");
+    }
+
+    /// A workspace member whose manifest can't be read leaves the names incomplete, so a program
+    /// in the project's own target folder may still be its own; a readable member stays complete.
+    #[test]
+    fn an_unreadable_workspace_member_manifest_keeps_the_unnamed_fallback() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"missing\"]\n").unwrap();
+        std::fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let program = app.join("target").join("debug").join(exe("built"));
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        make_program(&program);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), Some(program), "the member's names are unknown, so the app's own program stands in");
+        std::fs::create_dir_all(app.join("missing")).unwrap();
+        std::fs::write(app.join("missing/Cargo.toml"), "[package]\nname = \"member\"\nversion = \"0.1.0\"\n").unwrap();
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "a readable member list keeps the names complete");
+    }
+
+    /// `autobins = false` turns discovery off: a `src/main.rs` Cargo didn't build isn't a bin.
+    #[test]
+    fn autobins_false_infers_no_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nautobins = false\n\n[lib]\npath = \"src/lib.rs\"\n").unwrap();
+        std::fs::write(app.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(app.join("src/bin/game.rs"), "fn main() {}\n").unwrap();
+        assert!(cargo_programs(&app).is_empty(), "autobins off names no bin");
+        let shared = d.path().join("shared");
+        std::fs::create_dir_all(shared.join("debug")).unwrap();
+        let program = shared.join("debug").join(exe("app"));
+        make_program(&program);
+        dep_info(&program, &[&app.join("src/main.rs")]);
+        let env = CargoEnv { target_dir: Some(shared.into()), ..CargoEnv::default() };
+        assert_eq!(built_program_in(&app, &env), None, "a stale binary Cargo didn't build");
+    }
+
+    /// `autobins = false` means Cargo built no program, so a binary left in the project's own
+    /// target folder isn't started as though it were one.
+    #[test]
+    fn autobins_false_does_not_fall_back_to_an_old_binary_inside_the_project() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nautobins = false\n\n[lib]\npath = \"src/lib.rs\"\n").unwrap();
+        std::fs::write(app.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+        assert!(cargo_programs(&app).is_empty(), "autobins off names no bin");
+        let stale = app.join("target").join("debug").join(exe("tool"));
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        make_program(&stale);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "an old binary inside the project is still not its program");
+    }
+
+    /// When the manifest can't be read, the names are unknown rather than absent, so the
+    /// project's own target folder may still supply its program.
+    #[test]
+    fn an_unreadable_manifest_keeps_the_unnamed_fallback() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("target").join("debug")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "not a manifest").unwrap();
+        let program = app.join("target").join("debug").join(exe("tool"));
+        make_program(&program);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), Some(program), "the only program in the project's own target folder");
     }
 }

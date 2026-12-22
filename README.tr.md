@@ -14,7 +14,7 @@
 <h1 align="center">Craft Anything</h1>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="README.zh.md">简体中文</a> · <a href="README.zh-hant.md">繁體中文</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.vi.md">Tiếng Việt</a> · <a href="README.pt.md">Português</a> · <a href="README.th.md">ไทย</a> · <b>Türkçe</b>
+  <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="README.zh.md">简体中文</a> · <a href="README.zh-hant.md">繁體中文</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.it.md">Italiano</a> · <a href="README.vi.md">Tiếng Việt</a> · <a href="README.pt.md">Português</a> · <a href="README.th.md">ไทย</a> · <b>Türkçe</b>
 </p>
 
 <p align="center">
@@ -247,7 +247,6 @@ onu yalnızca listeden çıkarır.
 >   uygulamalar ve oyunlar için davranış kontrolleri, yalnızca yedek hedeflere karşı test edilmiş birkaç motor aracı.
 > - **Yayınlandı:** Windows, macOS, Linux ve FreeBSD için kurulum dosyalı genel sürümler
 >   [Releases sayfasında](https://github.com/storytold/craft-anything/releases) yayınlandı; hâlâ alfa aşamasındalar.
-> - **Sırada:** yönetilen (managed) katman.
 >
 > Ayrıntılar ve her parçanın nasıl kontrol edildiği [docs/STATUS.md](docs/STATUS.md),
 > araç araç kontrol listesi [docs/tool-status.md](docs/tool-status.md) ve

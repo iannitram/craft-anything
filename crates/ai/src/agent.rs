@@ -9,7 +9,9 @@ use crate::context;
 use crate::model::{Block, ChatModel, Delta, Effort, Msg, Speaker, Stop, StopReason, ToolDef, TurnRequest, Usage};
 use crate::price::{self, Meter};
 use crate::prompt;
+use crate::rebuild::ledger::{HeldBack, HoldTicket};
 use crate::{AgentEvent, Conversation, TurnFailure};
+use craft_anything_engine::ai_requests::RequestType;
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Consent, Engine, Registry, ToolOutput, Toolset};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::sync::Mutex;
@@ -27,6 +29,9 @@ pub const DEFAULT_MAX_TURNS: u32 = 40;
 /// Steps one builder message may take (writing, building and fixing a project takes many).
 pub const BUILDER_MAX_TURNS: u32 = 400;
 
+/// Said when the spending limit holds a request back (R5.3); the build then asks or stops.
+const HELD_BACK: &str = "The builder's next request wasn't sent: it could pass this project's spending limit, or what it would be held against isn't known.";
+
 /// The build tool whose result says whether the command succeeded (`succeeded`, typed).
 const BUILD_COMMAND_TOOL: &str = "build_command_run";
 
@@ -43,6 +48,9 @@ pub trait ToolHost: Send + Sync {
     fn toolset_of(&self, id: &str) -> Option<Toolset>;
     fn call(&self, id: &str, input: Value, consent: bool, cancel: CancelToken) -> Result<ToolOutput, ToolError>;
     fn journal(&self, kind: &str, entry: Value);
+    fn project_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
     /// `core_investigation_show` as compact JSON text.
     fn investigation(&self) -> String;
     fn clean_room(&self) -> bool;
@@ -52,6 +60,9 @@ pub trait ToolHost: Send + Sync {
     fn toolsets(&self) -> Vec<Toolset> {
         Toolset::ALL.to_vec()
     }
+    /// Detach a build workspace's `investigation.cany` from the engine session before a non-build
+    /// chat reads or writes investigation state (#2341).
+    fn detach_workspace_investigation(&self) {}
 }
 
 /// The real host: the engine.
@@ -130,6 +141,10 @@ impl ToolHost for EngineHost {
         self.0.journal(kind, entry);
     }
 
+    fn project_root(&self) -> Option<std::path::PathBuf> {
+        self.0.shown_project_root()
+    }
+
     fn investigation(&self) -> String {
         match self.0.call("core_investigation_show", json!({}), CallOptions::new(Caller::Agent)) {
             Ok(o) => {
@@ -139,6 +154,10 @@ impl ToolHost for EngineHost {
             }
             Err(e) => format!("(couldn't load: {})", e.message),
         }
+    }
+
+    fn detach_workspace_investigation(&self) {
+        self.0.session().detach_workspace_investigation();
     }
 
     fn clean_room(&self) -> bool {
@@ -182,6 +201,9 @@ impl ToolHost for ReadOnlyHost {
     }
     fn journal(&self, kind: &str, entry: Value) {
         self.0.journal(kind, entry);
+    }
+    fn project_root(&self) -> Option<std::path::PathBuf> {
+        self.0.project_root()
     }
     fn investigation(&self) -> String {
         self.0.investigation()
@@ -246,6 +268,13 @@ type Waiters = Arc<Mutex<HashMap<String, Sender<Answer>>>>;
 /// A consent answer: allowed, or refused, with why when nobody was asked (`None`: the person said no).
 type Answer = Result<(), Option<String>>;
 
+/// The newest model request.
+#[derive(Default)]
+struct Asked {
+    backend: String,
+    got_429: bool,
+}
+
 /// One model with its display name (a link in a fallback chain).
 pub struct ModelSlot {
     pub name: String,
@@ -280,12 +309,36 @@ pub struct LoopConfig {
     /// Where a model turn that failed writes a failure log (`logs/` in the config folder), as an
     /// agent CLI's failure does. `None`: no log (a test, or a fork's loop).
     pub logs: Option<std::path::PathBuf>,
+    /// A build's notes folder ([`crate::rebuild::notes`]): after each tool step the notes waiting
+    /// there are claimed and added after the results, so the builder reads them at its next step,
+    /// as a coding agent's hook hands them over. `None`: notes wait for the turn to end.
+    pub notes: Option<std::path::PathBuf>,
+    /// Detach any build workspace `investigation.cany` attached to the engine session before
+    /// reading or writing investigation state in this chat (#2341).
+    pub detach_workspace_investigation: bool,
+    /// Request records go to this project instead of the host's.
+    pub project: Option<std::path::PathBuf>,
+    /// A build's hold on its project's spending limit: each request billed to a key reserves its
+    /// worst case there first, and isn't sent when that could pass the limit (R5.3). `None`: no hold.
+    pub spend_gate: Option<Arc<crate::rebuild::ledger::SpendGate>>,
 }
 
 impl Default for LoopConfig {
     /// Deep, so a conversation started without an explicit mode keeps the old, safe behavior.
     fn default() -> Self {
-        Self { beginner: false, prices: BTreeMap::new(), transcript: None, deep: true, context_tokens: 0, lean_for_local: false, logs: None }
+        Self {
+            beginner: false,
+            prices: BTreeMap::new(),
+            transcript: None,
+            deep: true,
+            context_tokens: 0,
+            lean_for_local: false,
+            logs: None,
+            notes: None,
+            detach_workspace_investigation: false,
+            project: None,
+            spend_gate: None,
+        }
     }
 }
 
@@ -397,7 +450,13 @@ pub struct AgentLoop {
     last_input: u64,
     /// Estimated history size sent with that turn, before its reply and tool results were added.
     last_history_estimate: u64,
+    /// Estimated size of the system prompt and tool schemas sent with that turn: a toolset enabled
+    /// since adds its schemas to the next request (R5.3 holds the whole of it).
+    last_overhead_estimate: u64,
+    /// The same, for the request now being sent; it becomes the measured one when its answer comes.
+    sent_overhead_estimate: u64,
     failure: Arc<Mutex<Option<TurnFailure>>>,
+    asked: Arc<Mutex<Asked>>,
     /// Build commands that failed in a row in this step (see [`MAX_FAILED_BUILDS`]).
     failed_builds: u32,
     /// Context windows servers said they have, by chain position: a request that didn't fit
@@ -406,6 +465,8 @@ pub struct AgentLoop {
     /// What each backend's server said its window is when asked ahead of time, by chain position:
     /// how many times it was asked and the window it named (see [`AgentLoop::ask_window`]).
     read_windows: BTreeMap<usize, (u8, Option<u64>)>,
+    resend: bool,
+    held: Duration,
 }
 
 /// How many times a server is asked for its window: before the backend's first turn, and once
@@ -496,8 +557,12 @@ impl AgentLoop {
     /// continue the failed model request using the same history.
     fn handle_turn(&mut self, text: Option<&str>) {
         self.stop.reset();
+        self.resend = text.is_none();
         let cancel = CancelToken::default();
         *self.cancel.lock().unwrap_or_else(PoisonError::into_inner) = cancel.clone();
+        if self.cfg.detach_workspace_investigation {
+            self.host.detach_workspace_investigation();
+        }
         if let Some(text) = text {
             self.host.journal("user_message", json!({"text": crate::journal_text(text)}));
         }
@@ -514,6 +579,11 @@ impl AgentLoop {
                 self.emit(AgentEvent::Status { text: "Stopped.".into() });
                 break;
             }
+            if turns >= max_turns && self.cfg.lean_for_local {
+                // A builder still at work isn't failing: the build's checks say what is left (#2251).
+                self.emit(AgentEvent::Status { text: format!("The builder used its {max_turns} steps for this turn. Checking what it has built so far…") });
+                break;
+            }
             if turns >= max_turns {
                 self.emit(AgentEvent::Error {
                     message: format!("Stopped after {max_turns} steps without a final answer."),
@@ -528,6 +598,7 @@ impl AgentLoop {
             let Some(result) = self.one_turn(&mut msg_usage, &mut msg_cost) else { break };
             self.last_input = result.usage.input_tokens + result.usage.cache_read_tokens + result.usage.cache_write_tokens;
             self.last_history_estimate = context::estimate_tokens(&self.history).max(1);
+            self.last_overhead_estimate = self.sent_overhead_estimate;
             let (slot_name, local, model_id) = match self.chain.get(self.current) {
                 Some(s) => (s.name.clone(), s.local, result.model.clone()),
                 None => break,
@@ -570,7 +641,12 @@ impl AgentLoop {
                 }
                 StopReason::ToolUse if !uses.is_empty() => {
                     self.history.push(result.message);
-                    let results = self.run_tools(&uses);
+                    let mut results = self.run_tools(&uses);
+                    // Notes the person added meanwhile go with the results, after them (every call
+                    // keeps its result first); the build relays them to the feed as read.
+                    if let Some(text) = self.cfg.notes.as_deref().and_then(|dir| crate::rebuild::notes::context(&crate::rebuild::notes::claim(dir))) {
+                        results.push(Block::Text { text });
+                    }
                     self.history.push(Msg { role: Speaker::User, blocks: results });
                     self.save_transcript();
                     if self.failed_builds >= MAX_FAILED_BUILDS {
@@ -662,8 +738,9 @@ impl AgentLoop {
         if window.is_some() || asked >= WINDOW_ASKS {
             return;
         }
+        let tag = self.tag();
         let Some(slot) = self.chain.get(self.current) else { return };
-        let read = slot.model.context_window();
+        let read = slot.model.context_window(&tag);
         if let Some(w) = read {
             self.host.journal("context", json!({"action": "window", "backend": slot.name, "window": w.tokens, "source": w.source}));
         }
@@ -673,20 +750,15 @@ impl AgentLoop {
     /// Make room when the conversation has outgrown its budget: trim old tool results first; when
     /// that isn't enough, replace the oldest part with a summary the model writes. Return the
     /// successful summary call's usage so the message and build account for it too.
-    fn fit_context(&mut self, system: &str, tools: &[ToolDef]) -> Option<(Usage, Option<f64>)> {
+    fn fit_context(&mut self, system: &str, tools: &[ToolDef]) -> Result<Option<(Usage, Option<f64>)>, HeldBack> {
         let budget = self.context_budget();
         let estimate = context::estimate_tokens(&self.history).max(1);
         // Without a reported count (a local server often sends none), the system prompt and tool
         // schemas are added from their text; with one, it already includes them.
         let unreported = (self.last_input == 0).then(|| context::estimate_overhead(system, tools));
-        // Reported input includes prompt/tool overhead. Add the history accumulated since it
-        // was measured; comparing only with the current estimate can miss that growth.
-        let size = match unreported {
-            None => self.last_input.saturating_add(estimate.saturating_sub(self.last_history_estimate)),
-            Some(overhead) => estimate.saturating_add(overhead),
-        };
+        let size = self.input_size(system, tools);
         if size <= budget {
-            return None;
+            return Ok(None);
         }
         // Use the same approximate scale to judge the trimmed history before the next turn.
         let scale = size as f64 / estimate as f64;
@@ -700,20 +772,31 @@ impl AgentLoop {
         self.host.journal("context", json!({"action": "trim", "blocks": trimmed, "tokens_before": size, "tokens_after": after, "budget": budget}));
         // floor(3 * budget / 4), without overflowing for a large configured budget.
         if trimmed > 0 && after <= budget - budget.div_ceil(4) {
-            return None;
+            return Ok(None);
         }
-        let cut = context::cut_point(&self.history)?;
-        self.emit(AgentEvent::Status { text: "Making room: summarising the earlier work…".into() });
+        let Some(cut) = context::cut_point(&self.history) else { return Ok(None) };
         let messages = context::with_summary_request(&self.history[..cut]);
-        let req = TurnRequest { system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: crate::anthropic::MAX_TOKENS };
-        let stop = self.stop.clone();
-        let summary = self.chain.get_mut(self.current).map(|slot| slot.model.turn(&req, &mut |_| {}, &stop));
+        // The summary is a request like any other: held to the spending limit first.
+        let ticket = self.hold(context::estimate_tokens(&messages).saturating_add(context::estimate_overhead(system, &[])), crate::anthropic::MAX_TOKENS)?;
+        self.emit(AgentEvent::Status { text: "Making room: summarising the earlier work…".into() });
+        let tag = self.tag().new_request(RequestType::Summary).held_for(std::mem::take(&mut self.held));
+        let req = TurnRequest { system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: crate::anthropic::MAX_TOKENS, tag };
+        let (stop, events) = (self.stop.clone(), self.events.clone());
+        let say = &mut |d| {
+            if let Delta::Status(text) = d {
+                let _ = events.send(AgentEvent::Status { text });
+            }
+        };
+        let summary = self.chain.get_mut(self.current).map(|slot| slot.model.turn(&req, say, &stop));
         let mut accounted = None;
         let text = match summary {
             Some(Ok(r)) => {
                 let local = self.chain.get(self.current).is_some_and(|s| s.local);
                 let backend = self.chain.get(self.current).map(|s| s.name.as_str()).unwrap_or_default();
                 let cost = price::cost(&r.model, &r.usage, &self.cfg.prices, local);
+                if let Some(t) = ticket {
+                    t.settle(cost);
+                }
                 self.meter.add(r.usage, cost);
                 accounted = Some((r.usage, cost));
                 self.host.journal(
@@ -728,6 +811,10 @@ impl AgentLoop {
                 r.message.text()
             }
             Some(Err(e)) => {
+                // Turned away or never sent: nothing was billed. Otherwise its worst case stays.
+                if let Some(t) = ticket.filter(|_| crate::http::never_answered(&e)) {
+                    t.settle(Some(0.0));
+                }
                 self.host.journal("error", json!({"kind": "summary", "message": e.message}));
                 String::new()
             }
@@ -738,11 +825,43 @@ impl AgentLoop {
         } else {
             text
         };
+        self.emit(AgentEvent::Raw { kind: crate::raw::RawKind::Summary, call_id: None, text: crate::raw::scrub(&text) });
         let before = self.history.len();
         self.history = context::summarised(&self.history, cut, &text);
         self.host.journal("context", json!({"action": "summary", "messages_before": before, "messages_after": self.history.len()}));
         self.save_transcript();
-        accounted
+        Ok(accounted)
+    }
+
+    /// The input tokens the next request takes, as far as they can be known before it is sent: the
+    /// last reported input and what the history and the tool schemas grew since, or, with no
+    /// report, the history, system prompt and tool schemas counted from their text.
+    fn input_size(&self, system: &str, tools: &[ToolDef]) -> u64 {
+        let estimate = context::estimate_tokens(&self.history).max(1);
+        let overhead = context::estimate_overhead(system, tools);
+        // Reported input includes prompt/tool overhead. Add the history accumulated since it
+        // was measured, and the schemas of a toolset enabled since; comparing only with the
+        // current estimate can miss that growth.
+        match self.last_input {
+            0 => estimate.saturating_add(overhead),
+            last => {
+                last.saturating_add(estimate.saturating_sub(self.last_history_estimate)).saturating_add(overhead.saturating_sub(self.last_overhead_estimate))
+            }
+        }
+    }
+
+    /// Reserve the next request's worst case against the project's spending limit (R5.3): `input`
+    /// tokens and up to `max_tokens` of answer. Nothing is held without a gate or on a local model.
+    fn hold(&self, input: u64, max_tokens: u32) -> Result<Option<HoldTicket>, HeldBack> {
+        let Some(gate) = &self.cfg.spend_gate else { return Ok(None) };
+        let Some(slot) = self.chain.get(self.current).filter(|s| !s.local) else { return Ok(None) };
+        gate.reserve(&slot.model.model(), input, max_tokens, &self.cfg.prices).inspect_err(|_| {
+            self.emit(AgentEvent::Status { text: HELD_BACK.into() });
+        })
+    }
+
+    fn tag(&self) -> crate::requests::Tag {
+        crate::requests::Tag { project: self.cfg.project.clone().or_else(|| self.host.project_root()), ..Default::default() }
     }
 
     /// The system prompt and tools for the backend now in use, its tool list chosen afresh.
@@ -768,28 +887,50 @@ impl AgentLoop {
             let (system, tools) = (system.as_str(), tools.as_slice());
             // A fallback can have a smaller window than the backend that just failed (its server
             // is asked when it takes over).
-            if let Some((usage, cost)) = self.fit_context(system, tools) {
+            if let Some((usage, cost)) = self.fit_context(system, tools).ok()? {
                 msg_usage.add(usage);
                 *msg_cost = match (*msg_cost, cost) {
                     (Some(a), Some(b)) => Some(a + b),
                     _ => None,
                 };
             }
+            // Held to the spending limit before it is sent; held back, the turn ends here and the
+            // build asks the person (R5.3).
+            let ticket = self.hold(self.input_size(system, tools), crate::anthropic::MAX_TOKENS).ok()?;
+            self.sent_overhead_estimate = context::estimate_overhead(system, tools);
             let events = self.events.clone();
             let mut produced = false;
             let stop = self.stop.clone();
-            let req = TurnRequest { system, messages: &self.history, tools, effort: self.effort(), max_tokens: crate::anthropic::MAX_TOKENS };
+            let mut tag = self.tag().held_for(std::mem::take(&mut self.held));
+            tag.retry = std::mem::take(&mut self.resend);
+            let req = TurnRequest { system, messages: &self.history, tools, effort: self.effort(), max_tokens: crate::anthropic::MAX_TOKENS, tag };
             let slot = self.chain.get_mut(self.current)?;
+            let local = slot.local;
+            *self.asked.lock().unwrap_or_else(PoisonError::into_inner) = Asked { backend: slot.name.clone(), got_429: false };
             let r = slot.model.turn(
                 &req,
-                &mut |d| {
-                    if let Delta::Text(t) = d {
+                &mut |d| match d {
+                    Delta::Text(t) => {
                         produced = true;
                         let _ = events.send(AgentEvent::TextDelta { text: t });
                     }
+                    Delta::Status(text) => {
+                        let _ = events.send(AgentEvent::Status { text });
+                    }
+                    Delta::Thinking(_) => {}
                 },
                 &stop,
             );
+            // Settled at what the answer cost, and at nothing for a request the service turned away
+            // or never got. Any other failure keeps its worst case until the turn's cost is
+            // recorded, since what it cost isn't known.
+            if let Some(t) = ticket {
+                match &r {
+                    Ok(r) => t.settle(price::cost(&r.model, &r.usage, &self.cfg.prices, local)),
+                    Err(e) if crate::http::never_answered(e) => t.settle(Some(0.0)),
+                    Err(_) => drop(t),
+                }
+            }
             match r {
                 Ok(r) => return Some(r),
                 Err(e) if e.code == ErrorCode::Cancelled => {
@@ -799,6 +940,7 @@ impl AgentLoop {
                 Err(e) => {
                     let name = slot.name.clone();
                     self.host.journal("error", json!({"backend": name, "code": e.code, "message": e.message}));
+                    self.asked.lock().unwrap_or_else(PoisonError::into_inner).got_429 = answered_429(&e);
                     // The request didn't fit the server's context window, and it said how large that
                     // is: make room to fit it, measured with the server's own count, and ask once more.
                     let detail = |k: &str| e.details.as_ref().and_then(|d| d.get(k)).and_then(Value::as_u64);
@@ -817,9 +959,10 @@ impl AgentLoop {
                             // The refused request was larger than the window, whatever else is known.
                             self.last_input = detail("prompt_tokens").unwrap_or(0).max(window.saturating_add(1));
                             self.last_history_estimate = before;
+                            self.last_overhead_estimate = self.sent_overhead_estimate;
                         }
                         self.emit(AgentEvent::Status { text: format!("{name} has room for {window} tokens; making room…") });
-                        if let Some((usage, cost)) = self.fit_context(&system, &tools) {
+                        if let Some((usage, cost)) = self.fit_context(&system, &tools).ok()? {
                             msg_usage.add(usage);
                             *msg_cost = match (*msg_cost, cost) {
                                 (Some(a), Some(b)) => Some(a + b),
@@ -828,6 +971,7 @@ impl AgentLoop {
                         }
                         // The same request would be refused the same way: ask again only when it changed.
                         if switched || context::estimate_tokens(&self.history) < before {
+                            self.resend = true;
                             continue;
                         }
                     }
@@ -859,6 +1003,7 @@ impl AgentLoop {
             }
             self.emit(AgentEvent::ToolStarted { call_id: id.clone(), tool: name.clone(), input: input.clone() });
             let (content, ok, summary, evidence_id) = self.run_one(id, name, input.clone());
+            self.emit(AgentEvent::Raw { kind: crate::raw::RawKind::ToolResult, call_id: Some(id.clone()), text: crate::raw::scrub(&content) });
             self.emit(AgentEvent::ToolFinished { call_id: id.clone(), tool: name.clone(), ok, summary, evidence_id });
             out.push(Block::ToolResult { tool_use_id: id.clone(), content, is_error: !ok });
         }
@@ -975,7 +1120,8 @@ fn wait_answer(rx: &Receiver<Answer>, stop: &Stop) -> Option<Answer> {
 
 /// A conversation with an API backend: a worker thread runs [`AgentLoop`].
 pub struct ApiConversation {
-    to_worker: Sender<Option<String>>,
+    to_worker: Sender<(Option<String>, Duration)>,
+    waited: Duration,
     events: Receiver<AgentEvent>,
     busy: Arc<AtomicBool>,
     stop: Stop,
@@ -984,6 +1130,7 @@ pub struct ApiConversation {
     queued: Vec<AgentEvent>,
     resumed: bool,
     failure: Arc<Mutex<Option<TurnFailure>>>,
+    asked: Arc<Mutex<Asked>>,
 }
 
 impl ApiConversation {
@@ -997,7 +1144,8 @@ impl ApiConversation {
             return Err(ToolError::unavailable("No AI backend could be started.").with_remediation("Add one in Settings → AI."));
         }
         let (etx, erx) = std::sync::mpsc::channel();
-        let (wtx, wrx) = std::sync::mpsc::channel::<Option<String>>();
+        let (wtx, wrx) = std::sync::mpsc::channel::<(Option<String>, Duration)>();
+        let asked: Arc<Mutex<Asked>> = Arc::default();
         let busy = Arc::new(AtomicBool::new(false));
         let stop = Stop::default();
         let cancel = Arc::new(Mutex::new(CancelToken::default()));
@@ -1022,16 +1170,22 @@ impl ApiConversation {
             meter: Meter::default(),
             last_input: 0,
             last_history_estimate: 0,
+            last_overhead_estimate: 0,
+            sent_overhead_estimate: 0,
             failure: failure.clone(),
+            asked: asked.clone(),
             failed_builds: 0,
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
+            resend: false,
+            held: Duration::ZERO,
         };
         let busy2 = busy.clone();
         std::thread::Builder::new()
             .name("ai-agent".into())
             .spawn(move || {
-                while let Ok(text) = wrx.recv() {
+                while let Ok((text, held)) = wrx.recv() {
+                    agent.held = held;
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent.handle_turn(text.as_deref())));
                     if r.is_err() {
                         let _ = etx.send(AgentEvent::Error {
@@ -1039,24 +1193,21 @@ impl ApiConversation {
                             remediation: Some("Start a new chat.".into()),
                             log: None,
                         });
-                        // A turn ends with `TurnDone`, a panic included (`handle_turn` sends it as
-                        // its last step, so a panic means it never did): whoever pumps this
-                        // conversation (the build's run) waits for it, and Pause can't end that wait.
-                        let backend = agent.chain.get(agent.current).map(|s| s.name.clone()).unwrap_or_default();
-                        let _ = etx.send(AgentEvent::TurnDone {
-                            backend,
+                        // The turn ends like any other: what watches for its end still sees one.
+                        agent.emit(AgentEvent::TurnDone {
+                            backend: agent.chain.get(agent.current).map(|s| s.name.clone()).unwrap_or_default(),
                             input_tokens: 0,
                             output_tokens: 0,
+                            tokens_unknown: true,
                             cost_usd: None,
                             cost_is_estimate: false,
-                            tokens_unknown: false,
                         });
                     }
                     busy2.store(false, Ordering::SeqCst);
                 }
             })
             .map_err(|e| ToolError::internal(format!("couldn't start the AI worker: {e}")))?;
-        Ok(ApiConversation { to_worker: wtx, events: erx, busy, stop, cancel, waiters, queued: Vec::new(), resumed, failure })
+        Ok(ApiConversation { waited: Duration::ZERO, to_worker: wtx, events: erx, busy, stop, cancel, waiters, queued: Vec::new(), resumed, failure, asked })
     }
 
     /// It continues a conversation kept in its transcript file.
@@ -1067,7 +1218,7 @@ impl ApiConversation {
     fn submit(&mut self, text: Option<String>) {
         *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.busy.store(true, Ordering::SeqCst);
-        if self.to_worker.send(text).is_err() {
+        if self.to_worker.send((text, std::mem::take(&mut self.waited))).is_err() {
             self.busy.store(false, Ordering::SeqCst);
             self.queued.push(AgentEvent::Error {
                 message: "The assistant isn't running any more.".into(),
@@ -1094,6 +1245,17 @@ impl Conversation for ApiConversation {
 
     fn retry(&mut self, _text: &str) {
         self.submit(None);
+    }
+
+    fn waiting_to_retry(&mut self, wait: Duration, refused: bool) -> Option<crate::requests::Shown> {
+        let at = std::time::Instant::now().checked_add(wait)?;
+        let asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        // A rate limit can also be an error inside a stream: only an HTTP 429 is shown as one.
+        Some(crate::requests::retry_at(&asked.backend, at, refused && asked.got_429))
+    }
+
+    fn waited_to_retry(&mut self, waited: Duration) {
+        self.waited = waited;
     }
 
     fn last_failure(&self) -> Option<TurnFailure> {
@@ -1128,11 +1290,26 @@ impl Conversation for ApiConversation {
     }
 }
 
+/// Whether the server itself answered HTTP 429. A rate limit inside a 200 stream also has the number
+/// 429, but in `status`, and that is not an HTTP status.
+pub(crate) fn answered_429(e: &ToolError) -> bool {
+    e.details.as_ref().and_then(|d| d.get(crate::http::HTTP_STATUS_KEY)).and_then(Value::as_u64) == Some(429)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+
     use super::*;
     use crate::model::TurnResult;
     use std::collections::VecDeque;
+
+    #[test]
+    fn only_an_http_429_counts_as_a_rate_limit_refusal() {
+        let refusal = crate::http::status_error("Example", 429, "{}");
+        let in_stream = ToolError::new(ErrorCode::ProgramFailed, "Stream error: slow down").with_details(json!({"status": 429}));
+        assert!(answered_429(&refusal));
+        assert!(!answered_429(&in_stream));
+    }
 
     /// Paths of boolean sub-schemas in `v`.
     fn boolean_subschemas(v: &Value, path: &str, out: &mut Vec<String>) {
@@ -1313,6 +1490,9 @@ pub(crate) mod tests {
             if id == "look" && input.get("large").and_then(Value::as_bool) == Some(true) {
                 return Ok(ToolOutput::Value(json!({"content": "n".repeat(8000)})));
             }
+            if id == "look" && input.get("leak").and_then(Value::as_bool) == Some(true) {
+                return Ok(ToolOutput::Value(json!({"a": "y".repeat(300), "note": "password: hunter2"})));
+            }
             Ok(ToolOutput::Value(json!({"ran": id})))
         }
         fn journal(&self, kind: &str, entry: Value) {
@@ -1346,21 +1526,34 @@ pub(crate) mod tests {
         panic!("timed out: {all:?}");
     }
 
+    struct Panics;
+
+    impl ChatModel for Panics {
+        fn turn(&mut self, _req: &TurnRequest<'_>, _on_delta: &mut dyn FnMut(Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+            panic!("a bug in the model's code")
+        }
+        fn model(&self) -> String {
+            "panics".into()
+        }
+    }
+
+    #[test]
+    fn a_turn_that_panics_still_ends() {
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let slot =
+            ModelSlot { name: "Fake".into(), model: Box::new(Panics), local: false, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
+        let mut c = ApiConversation::start(host, vec![slot], LoopConfig::default()).unwrap();
+        c.send("How does it work?");
+        let events = drain_until_done(&mut c, |_, _| {});
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+    }
+
     /// Upstream #1620: a turn whose worker panicked reported an error but never `TurnDone`, so the
     /// build's run waited for it for good ("Pausing…" on a finished build; Pause can't end that
     /// wait). Every turn ends with `TurnDone`, a panic included, and so does a send to a worker
     /// that is gone.
     #[test]
     fn a_turn_whose_worker_panicked_or_is_gone_still_ends_with_turn_done() {
-        struct Panics;
-        impl ChatModel for Panics {
-            fn turn(&mut self, _: &TurnRequest<'_>, _: &mut dyn FnMut(Delta), _: &Stop) -> Result<TurnResult, ToolError> {
-                panic!("a bug in the model client")
-            }
-            fn model(&self) -> String {
-                "panics".into()
-            }
-        }
         let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
         let slot =
             ModelSlot { name: "Fake".into(), model: Box::new(Panics), local: false, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
@@ -1378,7 +1571,7 @@ pub(crate) mod tests {
         let again = drain_until_done(&mut c, |_, _| {});
         assert!(matches!(again.last(), Some(AgentEvent::TurnDone { .. })), "{again:?}");
         // A conversation whose worker thread has gone: the error and the turn's end, together.
-        let (gone, _rx) = std::sync::mpsc::channel::<Option<String>>();
+        let (gone, _rx) = std::sync::mpsc::channel();
         drop(_rx);
         c.to_worker = gone;
         c.send("Anyone there?");
@@ -1455,6 +1648,64 @@ pub(crate) mod tests {
         assert!(matches!(events.last(), Some(AgentEvent::TurnDone { cost_usd: Some(_), .. })));
     }
 
+    /// #547: the raw stream gets each tool's result as the model was given it, in full (not the
+    /// one-line summary the chat shows) and with secrets hidden, before the tool is marked done.
+    #[test]
+    fn a_tool_result_reaches_the_raw_stream_in_full_and_redacted() {
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let turns = VecDeque::from([
+            turn(vec![Block::ToolUse { id: "t1".into(), name: "look".into(), input: json!({"leak": true}) }], StopReason::ToolUse),
+            turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn),
+        ]);
+        let slot = ModelSlot {
+            name: "Fake".into(),
+            model: Box::new(Scripted { turns, seen: Arc::default() }),
+            local: false,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 0,
+            tools: Default::default(),
+        };
+        let mut c = ApiConversation::start(host, vec![slot], LoopConfig { beginner: true, ..LoopConfig::default() }).unwrap();
+        c.send("look");
+        let events = drain_until_done(&mut c, |_, _| {});
+        let raw = events.iter().position(|e| matches!(e, AgentEvent::Raw { kind: crate::raw::RawKind::ToolResult, call_id: Some(id), .. } if id == "t1"));
+        let finished = events.iter().position(|e| matches!(e, AgentEvent::ToolFinished { call_id, .. } if call_id == "t1"));
+        assert!(raw.is_some() && raw < finished, "{events:?}");
+        let text = raw.and_then(|i| events.get(i)).map(|e| match e {
+            AgentEvent::Raw { text, .. } => text.clone(),
+            _ => String::new(),
+        });
+        let text = text.unwrap_or_default();
+        assert!(text.contains(&"y".repeat(300)), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+
+    /// #2251: a builder that uses all its steps ends its turn, so the build goes on to its checks;
+    /// a chat that does the same still says it stopped without an answer.
+    #[test]
+    fn a_builder_out_of_steps_ends_its_turn_and_a_chat_fails() {
+        for builder in [true, false] {
+            let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+            let looks = (0..3).map(|i| turn(vec![Block::ToolUse { id: format!("{i}"), name: "look".into(), input: json!({}) }], StopReason::ToolUse));
+            let script = Scripted { turns: looks.collect(), seen: Arc::default() };
+            let slot = ModelSlot {
+                name: "Fake".into(),
+                model: Box::new(script),
+                local: false,
+                effort: None,
+                max_turns: 2,
+                context_tokens: 0,
+                tools: Default::default(),
+            };
+            let mut c = ApiConversation::start(host, vec![slot], LoopConfig { lean_for_local: builder, ..Default::default() }).unwrap();
+            c.send("Build it");
+            let events = drain_until_done(&mut c, |_, _| {});
+            assert!(matches!(events.last(), Some(AgentEvent::TurnDone { .. })), "{events:?}");
+            assert_eq!(events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), !builder, "{events:?}");
+        }
+    }
+
     /// #399: a model that never gets its code to compile kept going for 400 steps and 9.4M tokens.
     /// A step stops after [`MAX_FAILED_BUILDS`] failed build commands in a row, says why, and keeps
     /// what was done; a build that succeeds starts the count again.
@@ -1496,6 +1747,49 @@ pub(crate) mod tests {
         let events = run(turns);
         assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
         assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "done")));
+    }
+
+    /// A note the person adds while an API-backend builder works reaches it at its next step,
+    /// after that step's tool results, and is claimed so the build doesn't send it again after
+    /// the turn. Without a notes folder the note waits.
+    #[test]
+    fn a_note_reaches_an_api_builder_between_tool_calls() {
+        use crate::rebuild::notes;
+        let run = |dir: Option<std::path::PathBuf>| {
+            let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+            let seen: Arc<Mutex<Vec<Vec<Msg>>>> = Arc::default();
+            let turns = VecDeque::from([
+                turn(vec![Block::ToolUse { id: "b1".into(), name: BUILD_COMMAND_TOOL.into(), input: json!({"ok": true}) }], StopReason::ToolUse),
+                turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn),
+            ]);
+            let slot = ModelSlot {
+                name: "Fake".into(),
+                model: Box::new(Scripted { turns, seen: seen.clone() }),
+                local: false,
+                effort: None,
+                max_turns: 10,
+                context_tokens: 0,
+                tools: Default::default(),
+            };
+            let mut c = ApiConversation::start(host, vec![slot], LoopConfig { notes: dir, ..LoopConfig::default() }).unwrap();
+            c.send("build it");
+            drain_until_done(&mut c, |_, _| {});
+            let last = seen.lock().unwrap().get(1).and_then(|m| m.last().cloned()).expect("a second request");
+            last.blocks
+        };
+        let d = tempfile::tempdir().unwrap();
+        let dir = notes::notes_dir(d.path());
+        notes::hand_over(&dir, 7, "make it blue", None).unwrap();
+        let blocks = run(Some(dir.clone()));
+        assert!(matches!(&blocks[0], Block::ToolResult { tool_use_id, .. } if tool_use_id == "b1"), "the result comes first: {blocks:?}");
+        assert!(matches!(&blocks[1], Block::Text { text } if text.contains("- make it blue") && text.contains("while you were working")), "{blocks:?}");
+        assert!(notes::was_read(&dir, 7), "claimed, so it goes to the feed and not into the next message");
+        // Nothing waiting: the results alone.
+        assert_eq!(run(Some(dir.clone())).len(), 1);
+        // No folder (a chat, the extractor): a waiting note stays for after the turn.
+        notes::hand_over(&dir, 8, "add a footer", None).unwrap();
+        assert_eq!(run(None).len(), 1);
+        assert!(!notes::was_read(&dir, 8));
     }
 
     #[test]
@@ -1688,10 +1982,15 @@ pub(crate) mod tests {
             meter: Meter::default(),
             last_input: 0,
             last_history_estimate: 0,
+            last_overhead_estimate: 0,
+            sent_overhead_estimate: 0,
             failure: Arc::default(),
+            asked: Arc::default(),
             failed_builds: 0,
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
+            resend: false,
+            held: Duration::ZERO,
         };
         let tools = [ToolDef { name: "look".into(), description: "x".repeat(4000), schema: json!({"type": "object"}) }];
 
@@ -1704,10 +2003,10 @@ pub(crate) mod tests {
         assert_eq!(agent.context_budget(), context::LOCAL_CONTEXT_TOKENS);
         agent.chain[0].context_tokens = 1000;
 
-        assert!(agent.fit_context("A short system prompt.", &[]).is_none());
+        assert!(agent.fit_context("A short system prompt.", &[]).unwrap().is_none());
         assert!(host.journal.lock().unwrap().is_empty(), "a small prompt is not judged");
 
-        agent.fit_context(&"s".repeat(4000), &tools);
+        agent.fit_context(&"s".repeat(4000), &tools).unwrap();
         let journal = host.journal.lock().unwrap();
         let (kind, entry) = journal.first().expect("the oversized prompt is judged");
         assert_eq!(kind, "context");
@@ -1747,10 +2046,15 @@ pub(crate) mod tests {
             meter: Meter::default(),
             last_input: 0,
             last_history_estimate: 0,
+            last_overhead_estimate: 0,
+            sent_overhead_estimate: 0,
             failure: Arc::default(),
+            asked: Arc::default(),
             failed_builds: 0,
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
+            resend: false,
+            held: Duration::ZERO,
         };
         agent.fit_system();
         assert!(!agent.system_lean, "a 100k budget gets every tool");
@@ -1763,6 +2067,55 @@ pub(crate) mod tests {
         agent.fit_system();
         assert!(agent.system_lean, "a 24k budget gets the lean list");
         assert_eq!((agent.last_input, agent.last_history_estimate), (0, 0), "the full list's count is forgotten");
+    }
+
+    /// R5.3: a measured request's input grows by the schemas of a toolset enabled after it, so the
+    /// next request is held for all it sends.
+    #[test]
+    fn a_toolset_enabled_after_a_measured_request_counts_in_the_next_ones_size() {
+        let (events, _) = std::sync::mpsc::channel();
+        let mut agent = AgentLoop {
+            host: Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() }),
+            chain: vec![ModelSlot {
+                name: "Paid".into(),
+                model: Box::new(Scripted { turns: VecDeque::new(), seen: Arc::new(Mutex::new(Vec::new())) }),
+                local: false,
+                effort: None,
+                max_turns: 5,
+                context_tokens: 0,
+                tools: ToolList::Auto,
+            }],
+            current: 0,
+            history: vec![Msg::user_text("Build it")],
+            system: None,
+            system_lean: false,
+            enabled: BTreeSet::from([Toolset::Core]),
+            cfg: LoopConfig::default(),
+            events,
+            waiters: Arc::default(),
+            stop: Stop::default(),
+            cancel: Arc::new(Mutex::new(CancelToken::default())),
+            meter: Meter::default(),
+            last_input: 0,
+            last_history_estimate: 0,
+            last_overhead_estimate: 0,
+            sent_overhead_estimate: 0,
+            failure: Arc::default(),
+            asked: Arc::default(),
+            failed_builds: 0,
+            server_windows: BTreeMap::new(),
+            read_windows: BTreeMap::new(),
+            resend: false,
+            held: Duration::ZERO,
+        };
+        let (system, few) = agent.offer();
+        agent.last_overhead_estimate = context::estimate_overhead(&system, &few);
+        (agent.last_input, agent.last_history_estimate) = (10_000, context::estimate_tokens(&agent.history).max(1));
+        assert_eq!(agent.input_size(&system, &few), 10_000, "nothing grew: the measurement holds");
+        agent.enabled.insert(Toolset::Runtime);
+        let more = agent.tool_defs();
+        assert!(more.len() > few.len());
+        assert!(agent.input_size(&system, &more) > 10_000, "the new schemas are sent and counted");
     }
 
     #[test]
@@ -1801,7 +2154,7 @@ pub(crate) mod tests {
         fn model(&self) -> String {
             "windowed".into()
         }
-        fn context_window(&self) -> Option<crate::window::Window> {
+        fn context_window(&self, _: &crate::requests::Tag) -> Option<crate::window::Window> {
             let n = self.asks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.window.filter(|_| n > 0).map(|tokens| crate::window::Window { tokens, source: "test" })
         }
@@ -1958,8 +2311,8 @@ pub(crate) mod tests {
         fn model(&self) -> String {
             "recorded".into()
         }
-        fn context_window(&self) -> Option<crate::window::Window> {
-            self.windowed.context_window()
+        fn context_window(&self, tag: &crate::requests::Tag) -> Option<crate::window::Window> {
+            self.windowed.context_window(tag)
         }
     }
 

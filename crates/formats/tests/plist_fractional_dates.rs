@@ -33,6 +33,23 @@ fn rounding_carries_into_the_next_second_and_day() {
 }
 
 #[test]
+fn microsecond_ties_round_to_even_and_keep_their_sign() {
+    // Each row is a binary date's seconds and the ISO form python3 3.10's plistlib gives it.
+    for (seconds, expected) in [
+        (2.5e-6, "2001-01-01T00:00:00.000002Z"),
+        (-1.5e-6, "2000-12-31T23:59:59.999998Z"),
+        (0.999_998_5, "2001-01-01T00:00:00.999998Z"),
+        // Rounding a floor-based fraction invents a tie here; the signed count keeps 999999.
+        (-1.499_999_999_987_622_3e-6, "2000-12-31T23:59:59.999999Z"),
+        // A date whose float granularity is coarser than a microsecond still lands on a tie.
+        (16_518_453_035.476_562, "2524-06-13T19:10:35.476562Z"),
+    ] {
+        let bytes = fx::to_bplist(&fx::P::Date(seconds));
+        assert_eq!(plist::parse(&bytes).unwrap().to_json(), json!({"$date": expected}), "{seconds}");
+    }
+}
+
+#[test]
 fn modern_dates_do_not_display_float_noise_as_nanosecond_precision() {
     for (seconds, expected) in
         [(700_000_000.3, "2023-03-08T20:26:40.3Z"), (-700_000_000.3, "1978-10-27T03:33:19.7Z"), (800_000_000.123_456, "2026-05-09T06:13:20.123456Z")]

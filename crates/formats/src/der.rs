@@ -48,31 +48,12 @@ impl Tlv {
 /// Read one TLV at `off`. Only single-byte tags and definite lengths of up to 4 bytes.
 /// Redundant length encodings are retained and flagged, rather than hiding their contents.
 pub fn read(data: &[u8], off: usize) -> Option<Tlv> {
-    let tag = *data.get(off)?;
-    if tag & 0x1f == 0x1f {
-        return None;
-    }
-    let l0 = *data.get(off.checked_add(1)?)?;
-    let (len, hdr, non_minimal_length) = if l0 & 0x80 == 0 {
-        (usize::from(l0), 2usize, false)
-    } else {
-        let n = usize::from(l0 & 0x7f);
-        if n == 0 || n > 4 {
-            return None;
-        }
-        let leading_zero = *data.get(off.checked_add(2)?)? == 0;
-        let mut v = 0usize;
-        for i in 0..n {
-            v = v.checked_mul(256)?.checked_add(usize::from(*data.get(off.checked_add(2 + i)?)?))?;
-        }
-        (v, 2 + n, leading_zero || v < 128)
-    };
-    let content = off.checked_add(hdr)?;
-    let end = content.checked_add(len)?;
-    if end > data.len() {
-        return None;
-    }
-    Some(Tlv { tag, start: off, content, len, non_minimal_length })
+    let input = data.get(off..)?;
+    // Keep the app's definite-length contract. In particular, signed bytes must not be
+    // reinterpreted through the BER indefinite-length path during this partial cutover.
+    let value = craft_pkcs7::inspection::Cursor::new(input).next_element().ok()??;
+    let header = value.raw().len().checked_sub(value.value().len())?;
+    Some(Tlv { tag: value.tag(), start: off, content: off.checked_add(header)?, len: value.value().len(), non_minimal_length: value.non_minimal_length() })
 }
 
 /// Whether a non-minimal length is found while walking constructed elements within the
@@ -126,35 +107,82 @@ pub fn oid(content: &[u8]) -> String {
         return "invalid".into();
     }
     let mut parts: Vec<String> = Vec::new();
-    let mut v: u64 = 0;
+    // Accumulate each subidentifier as a decimal string so arcs beyond u64
+    // (e.g. 2.25.<UUID>) decode instead of being reported as "invalid".
+    let mut v: Vec<u8> = Vec::new(); // little-endian decimal digits; empty means zero
     let mut first = true;
     let mut arc_start = true;
+    // Helpers for big-decimal small operations (kept local to avoid a dependency).
+    fn digits_to_string(d: &[u8]) -> String {
+        if d.is_empty() {
+            return "0".into();
+        }
+        let s: String = d.iter().rev().map(|x| char::from(b'0' + x)).collect();
+        let t = s.trim_start_matches('0');
+        if t.is_empty() { "0".into() } else { t.into() }
+    }
+    fn less_than_small(d: &[u8], n: u64) -> bool {
+        let s = digits_to_string(d);
+        let tn = n.to_string();
+        if s.len() != tn.len() {
+            return s.len() < tn.len();
+        }
+        s < tn
+    }
+    fn sub_small(mut d: Vec<u8>, n: u64) -> Vec<u8> {
+        let mut nd = n;
+        let mut borrow = 0i64;
+        for digit in &mut d {
+            let sd = (nd % 10) as i64 + borrow;
+            nd /= 10;
+            let mut r = i64::from(*digit) - sd;
+            if r < 0 {
+                r += 10;
+                borrow = 1;
+            } else {
+                borrow = 0;
+            }
+            *digit = r as u8;
+        }
+        while d.len() > 1 && d.last() == Some(&0) {
+            d.pop();
+        }
+        d
+    }
     for &b in content {
         // DER subidentifiers use the shortest base-128 encoding.
         if arc_start && b == 0x80 {
             return "invalid".into();
         }
         arc_start = b & 0x80 == 0;
-        v = match v.checked_mul(128) {
-            Some(x) => x | u64::from(b & 0x7f),
-            None => return "invalid".into(),
-        };
+        // v = v * 128 + (b & 0x7f)
+        let add = u32::from(b & 0x7f);
+        let mut carry = add;
+        for d in v.iter_mut() {
+            let x = u32::from(*d) * 128 + carry;
+            *d = (x % 10) as u8;
+            carry = x / 10;
+        }
+        while carry > 0 {
+            v.push((carry % 10) as u8);
+            carry /= 10;
+        }
         if b & 0x80 == 0 {
             if first {
-                let (a, b2) = if v < 40 {
-                    (0, v)
-                } else if v < 80 {
-                    (1, v - 40)
+                let (a, b2_str) = if less_than_small(&v, 40) {
+                    (0u32, digits_to_string(&v))
+                } else if less_than_small(&v, 80) {
+                    (1u32, digits_to_string(&sub_small(v.clone(), 40)))
                 } else {
-                    (2, v - 80)
+                    (2u32, digits_to_string(&sub_small(v.clone(), 80)))
                 };
                 parts.push(a.to_string());
-                parts.push(b2.to_string());
+                parts.push(b2_str);
                 first = false;
             } else {
-                parts.push(v.to_string());
+                parts.push(digits_to_string(&v));
             }
-            v = 0;
+            v.clear();
         }
     }
     if !arc_start {
@@ -241,6 +269,110 @@ fn decoded_name_value(data: &[u8], value: &Tlv) -> String {
     encoded
 }
 
+/// Compare two X.509 distinguished `Name` values (DER) by their canonical components,
+/// so an equivalent re-encoding (different string tag, case or spacing) compares equal.
+pub fn names_equal(a: &[u8], b: &[u8]) -> bool {
+    let (Some(ta), Some(tb)) = (read(a, 0), read(b, 0)) else {
+        return a == b;
+    };
+    if ta.tag != 0x30 || tb.tag != 0x30 {
+        return a == b;
+    }
+    let Some(mut ra) = parse_name(a, &ta) else {
+        return a == b;
+    };
+    let Some(mut rb) = parse_name(b, &tb) else {
+        return a == b;
+    };
+    if ra.len() != rb.len() {
+        return false;
+    }
+    for (left, right) in ra.iter_mut().zip(rb.iter_mut()) {
+        if left.len() != right.len() {
+            return false;
+        }
+        left.sort();
+        right.sort();
+        if left != right {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct NameAttribute {
+    oid: Vec<u8>,
+    value: NameValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum NameValue {
+    Text(String),
+    Binary(u8, Vec<u8>),
+}
+
+fn parse_name(data: &[u8], name_tlv: &Tlv) -> Option<Vec<Vec<NameAttribute>>> {
+    let mut rdns = Vec::new();
+    for set in children(data, name_tlv) {
+        if set.tag != 0x31 {
+            return None;
+        }
+        let mut attrs = Vec::new();
+        for atv in children(data, &set) {
+            if atv.tag != 0x30 {
+                return None;
+            }
+            let kids = children(data, &atv);
+            let (Some(oid_tlv), Some(value_tlv)) = (kids.first(), kids.get(1)) else {
+                return None;
+            };
+            if oid_tlv.tag != 0x06 {
+                return None;
+            }
+            let oid = oid_tlv.bytes(data)?.to_vec();
+            let value = match string_value(value_tlv.tag, value_tlv.bytes(data)?) {
+                Some(text) => NameValue::Text(normalize_name_text(&text)),
+                None => NameValue::Binary(value_tlv.tag, value_tlv.bytes(data)?.to_vec()),
+            };
+            attrs.push(NameAttribute { oid, value });
+        }
+        rdns.push(attrs);
+    }
+    Some(rdns)
+}
+
+fn string_value(tag: u8, bytes: &[u8]) -> Option<String> {
+    match tag {
+        0x0c => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        0x12 | 0x13 | 0x16 | 0x1a if bytes.is_ascii() => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        0x14 => Some(bytes.iter().copied().map(char::from).collect()),
+        0x1e if bytes.len().is_multiple_of(2) => bytes.as_chunks::<2>().0.iter().map(|unit| char::from_u32(u32::from(u16::from_be_bytes(*unit)))).collect(),
+        0x1c if bytes.len().is_multiple_of(4) => bytes.as_chunks::<4>().0.iter().map(|unit| char::from_u32(u32::from_be_bytes(*unit))).collect(),
+        _ => None,
+    }
+}
+
+fn normalize_name_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut previous_space = false;
+    for ch in text.trim().chars() {
+        if ch.is_whitespace() {
+            if !previous_space {
+                out.push(' ');
+            }
+            previous_space = true;
+        } else {
+            previous_space = false;
+            // Case folding for case-insensitive matching of DirectoryString values.
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+        }
+    }
+    out
+}
+
 /// A distinguished name as `CN=…, O=…`.
 pub fn name(data: &[u8], seq: &Tlv) -> String {
     let mut parts = Vec::new();
@@ -261,12 +393,38 @@ pub fn name(data: &[u8], seq: &Tlv) -> String {
     parts.join(", ")
 }
 
+/// The contents of a DER INTEGER as a signed hexadecimal value: sign octets are dropped, and a
+/// negative value is shown with `-` and its two's-complement magnitude. At most 64 octets are
+/// rendered, matching the previous bound on this field.
+fn serial_hex(content: &[u8]) -> String {
+    const MAX: usize = 64;
+    let Some(&first) = content.first() else { return String::new() };
+    let mut out = String::new();
+    if first & 0x80 == 0 {
+        let start = content.iter().position(|&b| b != 0).unwrap_or(content.len() - 1);
+        for b in content[start..].iter().take(MAX) {
+            out.push_str(&format!("{b:02x}"));
+        }
+        return out;
+    }
+    out.push('-');
+    // The magnitude is the two's complement: every octet inverted, plus the carry. The carry
+    // starts at the least significant non-zero octet and turns the zero octets below it into zero.
+    let carry = content.iter().rposition(|&b| b != 0).unwrap_or(0);
+    let start = content.iter().enumerate().position(|(i, &b)| i == carry || b != 0xff).unwrap_or(carry);
+    for (i, &b) in content.iter().enumerate().skip(start).take(MAX) {
+        let magnitude = (!b).wrapping_add(u8::from(i >= carry));
+        out.push_str(&format!("{magnitude:02x}"));
+    }
+    out
+}
+
 /// Facts read from one X.509 certificate.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CertInfo {
     pub subject: String,
     pub issuer: String,
-    /// Serial number, hex.
+    /// Serial number as a signed hexadecimal integer: a negative value keeps its `-`.
     pub serial: String,
     pub not_before: String,
     pub not_after: String,
@@ -313,7 +471,7 @@ pub fn certificate(data: &[u8]) -> Option<CertInfo> {
         }
     }
     let serial = f.get(i).filter(|t| t.tag == 0x02)?;
-    info.serial = serial.bytes(data).unwrap_or(&[]).iter().take(64).map(|b| format!("{b:02x}")).collect();
+    info.serial = serial_hex(serial.bytes(data).unwrap_or(&[]));
     if let Some(issuer) = f.get(i + 2) {
         info.issuer = name(data, issuer);
     }
@@ -335,21 +493,23 @@ pub fn certificate(data: &[u8]) -> Option<CertInfo> {
 
 /// The certificates (whole DER TLVs) inside a PKCS#7 SignedData blob, as in `META-INF/*.RSA`.
 pub fn pkcs7_certificates(data: &[u8]) -> Vec<&[u8]> {
-    let Some(ci) = read(data, 0).filter(|t| t.tag == 0x30) else { return Vec::new() };
-    let kids = children(data, &ci);
-    let is_signed = kids.first().is_some_and(|t| t.tag == 0x06 && oid(t.bytes(data).unwrap_or(&[])) == "1.2.840.113549.1.7.2");
-    if !is_signed {
+    let Ok((mut view, _)) = craft_pkcs7::inspection::cms::SignedDataView::parse(data) else { return Vec::new() };
+    // Preserve the positional certificate field: do not search later optional fields for a set.
+    let Ok(Some(certificates)) = view.remaining_fields.next_element() else { return Vec::new() };
+    if certificates.tag() != 0xa0 {
         return Vec::new();
     }
-    let Some(explicit) = kids.get(1).filter(|t| t.tag == 0xa0) else { return Vec::new() };
-    let Some(sd) = children(data, explicit).into_iter().next().filter(|t| t.tag == 0x30) else { return Vec::new() };
-    let fields = children(data, &sd);
-    let [version, digests, content, certificates, ..] = fields.as_slice() else { return Vec::new() };
-    if (version.tag, digests.tag, content.tag, certificates.tag) != (0x02, 0x31, 0x30, 0xa0) {
-        return Vec::new();
+    let Ok(mut choices) = certificates.children() else { return Vec::new() };
+    let mut out = Vec::new();
+    // The shared cursor retains the 4096-child prefix bound. Keep scanning that bounded prefix
+    // after retaining 64 certificates, as the previous child-list reader did, without validating
+    // certificate contents or turning a partial listing into an authentication result.
+    while let Ok(Some(choice)) = choices.next_element() {
+        if choice.tag() == 0x30 && out.len() < MAX_CERTS {
+            out.push(choice.raw());
+        }
     }
-    // Only the untagged SEQUENCE choice is an X.509 certificate.
-    children(data, certificates).into_iter().filter(|t| t.tag == 0x30).take(MAX_CERTS).filter_map(|t| t.whole(data)).collect()
+    out
 }
 
 /// The dotted OID of an AlgorithmIdentifier SEQUENCE's first child (the algorithm OID).
@@ -528,6 +688,22 @@ mod tests {
         der(0x30, &fields)
     }
 
+    fn certificate_with_serial(serial: &[u8]) -> Vec<u8> {
+        use craft_anything_testkit::android::{certificate_der, der};
+        let cert = certificate_der("Serial Fixture", "Fixture Org");
+        let outer = children(&cert, &read(&cert, 0).unwrap());
+        let tbs = children(&cert, &outer[0]);
+        let mut tbs_content = Vec::new();
+        for (i, field) in tbs.iter().enumerate() {
+            let bytes = if i == 1 { der(0x02, serial) } else { field.whole(&cert).unwrap().to_vec() };
+            tbs_content.extend_from_slice(&bytes);
+        }
+        let mut content = der(0x30, &tbs_content);
+        content.extend_from_slice(outer[1].whole(&cert).unwrap());
+        content.extend_from_slice(outer[2].whole(&cert).unwrap());
+        der(0x30, &content)
+    }
+
     fn signed_certificate_with_algorithms(inner: &[u8], outer: &[u8], versioned: bool) -> Vec<u8> {
         use craft_anything_testkit::{android::der, crypto};
         let original = crypto::self_signed_rsa("Algorithm Fixture", "Fixture Org");
@@ -635,6 +811,29 @@ mod tests {
     }
 
     #[test]
+    fn serial_numbers_are_decoded_as_signed_integers() {
+        for (content, hex) in [
+            (&[0x00][..], "00"),
+            (&[0x01], "01"),
+            (&[0x00, 0x80], "80"),
+            (&[0x00, 0xff], "ff"),
+            (&[0x00, 0x00, 0x80], "80"),
+            (&[0x01, 0x02], "0102"),
+            (&[0xff], "-01"),
+            (&[0xee], "-12"),
+            (&[0x80], "-80"),
+            (&[0xff, 0x01], "-ff"),
+            (&[0xff, 0x7f], "-81"),
+            (&[0x80, 0x01], "-7fff"),
+            (&[0xff, 0x00], "-0100"),
+            (&[0xff, 0xff, 0x00, 0x00], "-010000"),
+        ] {
+            let cert = certificate_with_serial(content);
+            assert_eq!(certificate(&cert).unwrap().serial, hex, "{content:02x?}");
+        }
+    }
+
+    #[test]
     fn reads_synthetic_certificate() {
         let cert = craft_anything_testkit::android::certificate_der("Craft Test", "Craft Org");
         let info = certificate(&cert).unwrap();
@@ -736,5 +935,13 @@ mod tests {
         }
         assert!(read(&[0x30, 0x85, 1, 1, 1, 1, 1], 0).is_none());
         assert!(read(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff], 0).is_none());
+    }
+    #[test]
+    fn oid_decodes_arcs_above_u64() {
+        assert_eq!(oid(&[0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x4f]), "2.18446744073709551615");
+        assert_eq!(
+            oid(&[0x69, 0x83, 0xf0, 0x9d, 0xa7, 0xeb, 0xcf, 0xde, 0xe0, 0xc7, 0xa1, 0xa7, 0xb2, 0xc0, 0x94, 0x8c, 0xc8, 0xf9, 0xd7, 0x76]),
+            "2.25.329800735698586629295641978511506172918"
+        );
     }
 }

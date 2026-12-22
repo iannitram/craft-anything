@@ -32,6 +32,58 @@ pub fn text_field_frame_compact(t: &Tokens) -> Frame {
     text_field_frame(t).inner_margin(theme::pad::FIELD_COMPACT)
 }
 
+/// The label size of the standard control (buttons, switches, drop-downs, chips), in the
+/// [`label_galley`] style, so a row of mixed controls reads as one size.
+pub const CONTROL_TEXT: f32 = theme::ControlSize::Medium.text();
+
+/// How tall the standard control is drawn: buttons, switches, drop-downs and the chips beside them.
+pub fn control_height() -> f32 {
+    theme::ControlSize::Medium.height()
+}
+
+/// A wrapping row of labels and controls that is a control tall from its first item, so a label
+/// placed before a drop-down or button is centred on it rather than on egui's shorter default row.
+pub fn control_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    let h = control_height();
+    row_from(ui, h, true, add)
+}
+
+/// [`control_row`] on one line, for a row that never wraps.
+pub fn control_line<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    let h = control_height();
+    row_from(ui, h, false, add)
+}
+
+/// A row that is `height` tall from its first item: everything in it centres on its tallest
+/// control (a big Start button), not on egui's shorter default row.
+pub fn tall_row<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    row_from(ui, height, false, add)
+}
+
+fn row_from<R>(ui: &mut Ui, height: f32, wrap: bool, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    let saved = ui.spacing().interact_size.y;
+    ui.spacing_mut().interact_size.y = height;
+    let inner = |ui: &mut Ui| {
+        ui.spacing_mut().interact_size.y = saved;
+        add(ui)
+    };
+    let r = if wrap { ui.horizontal_wrapped(inner) } else { ui.horizontal(inner) };
+    ui.spacing_mut().interact_size.y = saved;
+    r
+}
+
+/// A one-line text field drawn like the controls beside it: [`control_height`] tall, its text and
+/// its hint in the control size, centred. Chain `.desired_width`, `.password` and the rest on as usual.
+pub fn field<'t>(ui: &Ui, text: &'t mut dyn egui::TextBuffer, hint: &str) -> egui::TextEdit<'t> {
+    let font = egui::FontId::proportional(CONTROL_TEXT);
+    egui::TextEdit::singleline(text)
+        .font(font.clone())
+        .hint_text(RichText::new(tr(hint)).font(font))
+        .align(egui::Align2::LEFT_CENTER)
+        .min_size(Vec2::new(0.0, control_height() - 2.0))
+        .frame(text_field_frame_compact(&Tokens::get(ui.ctx())))
+}
+
 /// A switch with a label, in place of a checkbox. Flips `on` when clicked.
 pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     let t = Tokens::get(ui.ctx());
@@ -55,16 +107,54 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     }
     focus_ring(ui, &resp, sw);
     let state = *on;
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, state, tr(label)));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, state, tr(label)));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Every dropdown field: egui's combo box with our arrow, and a list whose rows are
 /// [`menu_item`]s sitting close together.
-pub fn dropdown(id_salt: impl egui::AsIdSalt) -> egui::ComboBox {
+pub fn dropdown(id_salt: impl egui::AsIdSalt) -> egui::ComboBox<'static> {
     egui::ComboBox::from_id_salt(id_salt).icon(combo_icon).popup_style(egui::style::StyleModifier::from(|s: &mut egui::Style| {
         s.spacing.item_spacing.y = theme::space::XXS;
     }))
+}
+
+/// A drop-down with the shared control size, bounded by its caller's slot.
+pub fn combo<R>(
+    ui: &mut Ui,
+    combo: egui::ComboBox<'_>,
+    width: f32,
+    selected: impl Into<egui::WidgetText>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let h = control_height();
+    let line = label_galley(ui, "Ag", CONTROL_TEXT, Color32::PLACEHOLDER).size().y;
+    // egui's combo box measures from the top of its slot, and in a centred layout it then lands a
+    // padding lower. So it gets a slot of exactly its height, centred in a row that is taller.
+    let slot = ui.available_rect_before_wrap();
+    let width = width.min((slot.right().min(ui.clip_rect().right()) - slot.left()).max(0.0)).max(0.0);
+    let layout = ui.layout();
+    let top = if layout.is_horizontal() && layout.vertical_align() == egui::Align::Center && slot.height() > h {
+        slot.top() + ((slot.height() - h) / 2.0).round()
+    } else {
+        slot.top()
+    };
+    let rect = egui::Rect::from_min_size(egui::pos2(slot.left(), top), Vec2::new(width, h));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Min)), |ui| {
+        ui.style_mut().text_styles.insert(egui::TextStyle::Button, theme::medium(CONTROL_TEXT));
+        // egui grows a short combo box downward only, so the padding does the centring.
+        ui.spacing_mut().button_padding.y = ((h - line) / 2.0).max(0.0);
+        // A caption-sized override around it (a card's fine print) would shrink its text.
+        ui.style_mut().override_text_style = None;
+        ui.style_mut().override_font_id = None;
+        // ComboBox::width is a minimum. Bound the painted label separately, retaining the whole
+        // text in the galley for accessibility and the native keyboard and menu interaction.
+        let spacing = ui.spacing();
+        let label_width = (width - 2.0 * spacing.button_padding.x - spacing.icon_width - spacing.icon_spacing).max(0.0);
+        let selected = selected.into().into_galley(ui, Some(egui::TextWrapMode::Truncate), label_width, egui::TextStyle::Button);
+        combo.width(width).selected_text(selected).icon(combo_icon).show_ui(ui, add)
+    })
+    .inner
 }
 
 /// How long a dropdown's list takes to fade in.
@@ -74,7 +164,7 @@ const POPUP_FADE: f64 = 0.12;
 /// wasn't drawn on the frame before (by frame, not by the clock: frames can be far apart).
 fn popup_fade(ui: &Ui) -> f32 {
     let (now, frame) = (ui.input(|i| i.time), ui.ctx().cumulative_frame_nr());
-    let id = ui.id().with("popup-fade");
+    let id = ui.scope_id().with("popup-fade");
     let (since, seen) = ui.data(|d| d.get_temp::<(f64, u64)>(id)).unwrap_or((now, frame));
     let since = if frame.saturating_sub(seen) > 1 { now } else { since };
     ui.data_mut(|d| d.insert_temp(id, (since, frame)));
@@ -89,18 +179,42 @@ fn popup_fade(ui: &Ui) -> f32 {
 /// One row of a dropdown's list or of a menu: a soft fill eases in under the pointer, and the chosen row has a
 /// tick at its end (so it doesn't rely on colour alone). `text` is shown as given.
 pub fn menu_item(ui: &mut Ui, selected: bool, text: impl Into<String>) -> Response {
+    menu_item_layout(ui, selected, text.into(), false)
+}
+
+/// A dropdown row bounded to the list's width. Keep the full accessible name when its
+/// painted label needs an ellipsis (for example, a server's long model identifier).
+pub fn menu_item_truncated(ui: &mut Ui, selected: bool, text: impl Into<String>) -> Response {
+    menu_item_layout(ui, selected, text.into(), true)
+}
+
+fn menu_item_layout(ui: &mut Ui, selected: bool, text: String, truncate: bool) -> Response {
     let t = Tokens::get(ui.ctx());
-    let text = text.into();
     ui.set_opacity(popup_fade(ui));
     // Rows sit close together, whatever list they are in.
     ui.spacing_mut().item_spacing.y = theme::space::XXS;
     let size = ControlSize::Medium;
-    let galley = ui.painter().layout_no_wrap(text.clone(), egui::FontId::proportional(size.text()), t.text);
     let tick = size.icon() + theme::space::SM;
+    let galley = if truncate {
+        egui::WidgetText::from(RichText::new(&text).font(egui::FontId::proportional(size.text())).color(t.text)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            (ui.available_width() - theme::space::SM * 2.0 - tick).max(0.0),
+            egui::FontSelection::Default,
+        )
+    } else {
+        ui.painter().layout_no_wrap(text.clone(), egui::FontId::proportional(size.text()), t.text)
+    };
     let wanted = galley.size().x + theme::space::SM * 2.0 + tick;
     // As wide as the list, which is as wide as its widest row: while the list is being measured
     // a row asks only for what it needs, or a menu would open at its widest.
-    let width = if ui.is_sizing_pass() { wanted } else { wanted.max(ui.available_width()) };
+    let width = if truncate {
+        ui.available_width()
+    } else if ui.is_sizing_pass() {
+        wanted
+    } else {
+        wanted.max(ui.available_width())
+    };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, size.height()), Sense::click());
     let h = hover_t(ui, &resp);
     let fill = if resp.is_pointer_button_down_on() { t.pressed } else { theme::mix(Color32::TRANSPARENT, t.hover, h) };
@@ -112,7 +226,7 @@ pub fn menu_item(ui: &mut Ui, selected: bool, text: impl Into<String>) -> Respon
         icons::paint(ui, at, "check", size.icon(), t.accent_ink);
     }
     focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &text));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &text));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -122,9 +236,13 @@ pub fn menu_item(ui: &mut Ui, selected: bool, text: impl Into<String>) -> Respon
 pub fn action_row(ui: &mut Ui, icon: &str, label: &str, danger: bool) -> Response {
     let t = Tokens::get(ui.ctx());
     let size = ControlSize::Medium;
-    let galley = ui.painter().layout_no_wrap(tr(label), egui::FontId::proportional(size.text()), t.text);
-    let wanted = galley.size().x + size.icon() + theme::space::SM * 3.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(wanted.max(ui.available_width()), size.height()), Sense::click());
+    // A label longer than the row (another language's) goes on to a second line: a wider row would
+    // widen the panel, which then slides under what is beside it (#2943).
+    let width = ui.available_width();
+    let room = (width - size.icon() - theme::space::SM * 3.0).max(0.0);
+    let galley = ui.painter().layout(tr(label), egui::FontId::proportional(size.text()), t.text, room);
+    let height = size.height().max(galley.size().y + theme::space::SM);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let h = hover_t(ui, &resp);
     let fill = if resp.is_pointer_button_down_on() { t.pressed } else { theme::mix(Color32::TRANSPARENT, t.hover, h) };
     ui.painter().rect_filled(rect, t.radius_sm, fill);
@@ -133,7 +251,7 @@ pub fn action_row(ui: &mut Ui, icon: &str, label: &str, danger: bool) -> Respons
     icons::paint(ui, at, icon, size.icon(), if danger { t.danger } else { theme::mix(t.icon, t.text, h) });
     ui.painter().galley_with_override_text_color(egui::pos2(at.right() + theme::space::SM, rect.center().y - galley.size().y / 2.0), galley, ink);
     focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr(label)));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr(label)));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -166,6 +284,21 @@ pub fn named(resp: Response, name: &str) -> Response {
     resp
 }
 
+/// Give the resize handle of the panel `panel` (the salt it was shown with, inside `parent`) the
+/// translated `name`; egui gives it none, so it was a nameless stop when tabbing (#2813). egui
+/// keeps the handle under the panel's id (the parent's scope id salted with the panel's) with
+/// `"__resize"`; only a handle that egui drew is named, never one made up here.
+pub fn name_resize_handle(parent: &Ui, panel: &str, name: &str) {
+    let ctx = parent.ctx();
+    let id = parent.scope_id().with_salt(egui::IdSalt::new(panel)).with("__resize");
+    if ctx.read_response(id).is_some() {
+        ctx.accesskit_node_builder(id, |b| {
+            b.set_role(egui::accesskit::Role::Splitter);
+            b.set_label(name);
+        });
+    }
+}
+
 /// A suggestion: a sentence in a hairline box that fills in a field when clicked. Wraps when
 /// it's wider than the space it has; fills the width in a justified layout (a tidy list).
 pub fn suggestion(ui: &mut Ui, text: &str) -> Response {
@@ -173,7 +306,7 @@ pub fn suggestion(ui: &mut Ui, text: &str) -> Response {
     let max_w = ui.available_width().max(60.0);
     let g = ui.painter().layout(tr(text), egui::FontId::proportional(theme::SMALL), t.text, max_w - 26.0);
     let w = if ui.layout().horizontal_justify() { max_w } else { (g.size().x + 26.0).min(max_w) };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, (g.size().y + 14.0).max(32.0)), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, (g.size().y + 14.0).max(control_height())), Sense::click());
     let h = hover_t(ui, &resp);
     ui.painter().rect(
         rect,
@@ -185,36 +318,112 @@ pub fn suggestion(ui: &mut Ui, text: &str) -> Response {
     let pos = egui::pos2(rect.left() + 13.0, rect.center().y - g.size().y / 2.0);
     ui.painter().galley_with_override_text_color(pos, g, theme::mix(t.text_dim, t.text, h));
     focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr(text)));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr(text)));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A big, radio-like choice with an icon and plain words (and an optional line under them,
 /// empty for none); the chosen one is in the app colour with a tick (so it doesn't rely on
-/// colour alone). It grows taller when the words need it.
+/// colour alone). It grows taller when the words need it. Tiles that sit beside each other go
+/// through [`choice_tiles`], which keeps them the same height.
 pub fn choice_tile(ui: &mut Ui, size: Vec2, icon: &str, label: &str, blurb: &str, on: bool) -> Response {
+    let tile = Tile { icon, label, blurb, on };
+    let (title_h, text_h) = tile_text_size(ui, &tile, size.x - TILE_TEXT_INSET);
+    paint_tile(ui, Vec2::new(size.x, size.y.max(text_h + 24.0)), &tile, title_h, text_h)
+}
+
+/// One choice in a row of [`choice_tiles`].
+pub struct Tile<'a> {
+    pub icon: &'a str,
+    pub label: &'a str,
+    /// The line under the title; empty for none.
+    pub blurb: &'a str,
+    pub on: bool,
+}
+
+/// What a tile's words leave of its width: the icon on the left and the tick on the right.
+const TILE_TEXT_INSET: f32 = 84.0;
+/// The space between tiles, across and down.
+const TILE_GAP: f32 = 10.0;
+
+/// Sibling choice tiles as one grid: as many columns as fit (at most `max_cols`, and only counts
+/// that fill every row) with every title on one line in the current language, and every tile as
+/// tall as the tallest, so their titles and the lines under them start at the same height.
+/// `min_h` is the shortest a tile may be. Returns the index of the tile clicked.
+pub fn choice_tiles(ui: &mut Ui, tiles: &[Tile], max_cols: usize, min_h: f32) -> Option<usize> {
+    let cols = tile_columns(ui, tiles, max_cols, ui.available_width());
+    let tile_w = tile_width(ui.available_width(), cols);
+    let wrap = tile_w - TILE_TEXT_INSET;
+    let (mut title_h, mut blurb_h) = (0.0_f32, None::<f32>);
+    for tile in tiles {
+        let (title, text) = tile_text_size(ui, tile, wrap);
+        title_h = title_h.max(title);
+        if !tile.blurb.is_empty() {
+            blurb_h = Some(blurb_h.unwrap_or(0.0).max(text - title - 3.0));
+        }
+    }
+    let text_h = title_h + blurb_h.map_or(0.0, |b| b + 3.0);
+    let size = Vec2::new(tile_w, min_h.max(text_h + 24.0));
+    let mut clicked = None;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(TILE_GAP);
+        for (row, chunk) in tiles.chunks(cols.max(1)).enumerate() {
+            ui.horizontal(|ui| {
+                for (i, tile) in chunk.iter().enumerate() {
+                    if paint_tile(ui, size, tile, title_h, text_h).clicked() {
+                        clicked = Some(row * cols + i);
+                    }
+                }
+            });
+        }
+    });
+    clicked
+}
+
+/// How many columns [`choice_tiles`] uses in `width`: the most (up to `max_cols`) that fill every
+/// row and keep every title on one line; one column when none does.
+pub fn tile_columns(ui: &Ui, tiles: &[Tile], max_cols: usize, width: f32) -> usize {
     let t = Tokens::get(ui.ctx());
-    let wrap = size.x - 84.0;
-    let g = ui.painter().layout(tr(label), theme::medium(theme::BODY), t.text, wrap);
-    let sub = (!blurb.is_empty()).then(|| ui.painter().layout(tr(blurb), egui::FontId::proportional(theme::SMALL), t.text_dim, wrap));
-    let text_h = g.size().y + sub.as_ref().map_or(0.0, |s| s.size().y + 3.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(size.x, size.y.max(text_h + 24.0)), Sense::click());
+    let widest = tiles.iter().map(|x| ui.painter().layout_no_wrap(tr(x.label), theme::medium(theme::BODY), t.text).size().x).fold(0.0_f32, f32::max);
+    (2..=max_cols.min(tiles.len())).rev().find(|&c| tiles.len().is_multiple_of(c) && widest <= tile_width(width, c) - TILE_TEXT_INSET).unwrap_or(1)
+}
+
+fn tile_width(width: f32, cols: usize) -> f32 {
+    ((width - TILE_GAP * (cols as f32 - 1.0)) / cols.max(1) as f32).floor()
+}
+
+/// The title's height and the whole text's (title, then the blurb 3 points under it) at `wrap`.
+fn tile_text_size(ui: &Ui, tile: &Tile, wrap: f32) -> (f32, f32) {
+    let t = Tokens::get(ui.ctx());
+    let title = ui.painter().layout(tr(tile.label), theme::medium(theme::BODY), t.text, wrap).size().y;
+    let blurb =
+        (!tile.blurb.is_empty()).then(|| ui.painter().layout(tr(tile.blurb), egui::FontId::proportional(theme::SMALL), t.text_dim, wrap).size().y + 3.0);
+    (title, title + blurb.unwrap_or(0.0))
+}
+
+/// One tile at `size`, its text block `text_h` tall and centred, the blurb starting `title_h`
+/// under the title's top (the tallest title in its row, so blurbs line up across the row).
+fn paint_tile(ui: &mut Ui, size: Vec2, tile: &Tile, title_h: f32, text_h: f32) -> Response {
+    let t = Tokens::get(ui.ctx());
+    let wrap = size.x - TILE_TEXT_INSET;
+    let g = ui.painter().layout(tr(tile.label), theme::medium(theme::BODY), t.text, wrap);
+    let sub = (!tile.blurb.is_empty()).then(|| ui.painter().layout(tr(tile.blurb), egui::FontId::proportional(theme::SMALL), t.text_dim, wrap));
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let h = hover_t(ui, &resp);
-    let (fill, stroke) = if on {
+    let (fill, stroke) = if tile.on {
         (t.accent_soft, Stroke::new(2.0, t.accent))
     } else {
         (theme::mix(t.field, t.hover, h), Stroke::new(1.0, theme::mix(t.card_border, t.field_border, h)))
     };
     ui.painter().rect(rect, t.radius, fill, stroke, egui::StrokeKind::Inside);
     let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 28.0, rect.center().y), Vec2::splat(24.0));
-    icons::paint(ui, icon_rect, icon, theme::icon::XL, if on { t.accent_ink } else { t.icon });
+    icons::paint(ui, icon_rect, tile.icon, theme::icon::XL, if tile.on { t.accent_ink } else { t.icon });
     let top = egui::pos2(icon_rect.right() + 12.0, rect.center().y - text_h / 2.0);
-    let title_h = g.size().y;
     ui.painter().galley(top, g, t.text);
     if let Some(s) = sub {
         ui.painter().galley(top + Vec2::new(0.0, title_h + 3.0), s, t.text_dim);
     }
-    if on {
+    if tile.on {
         icons::paint(
             ui,
             egui::Rect::from_center_size(egui::pos2(rect.right() - 20.0, rect.center().y), Vec2::splat(18.0)),
@@ -224,7 +433,8 @@ pub fn choice_tile(ui: &mut Ui, size: Vec2, icon: &str, label: &str, blurb: &str
         );
     }
     focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, resp.enabled(), on, tr(label)));
+    let (on, label) = (tile.on, tr(tile.label));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, resp.enabled(), on, label.clone()));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -247,11 +457,75 @@ pub fn frameless_field(resp: &Response) {
     resp.ctx.data_mut(|d| d.insert_temp(resp.id.with("frameless-field"), true));
 }
 
+/// Cut, Copy and Paste on a right-click in any text box (#2488): egui's text boxes have no menu of
+/// their own, so with the mouse alone nothing could be pasted, an API key included. Run once a
+/// frame, after the screens. A choice gives the box its focus back and asks the window for the
+/// clipboard action, which egui then applies to it. Not in a browser: its eframe drops these
+/// requests, and there the browser's own shortcuts work.
+pub fn text_box_menu(ctx: &egui::Context) {
+    use egui::text_edit::TextEditState;
+    if cfg!(target_arch = "wasm32") {
+        return;
+    }
+    let (key, kept) = (egui::Id::unique("text-box-menu"), egui::Id::unique("text-box-selection"));
+    // egui moves a box's cursor on any press, the right button's too, so the selection the menu
+    // acts on is the one the focused box had before: kept from each frame the right button is left alone.
+    let right = egui::PointerButton::Secondary;
+    if !ctx.input(|i| i.pointer.button_pressed(right) || i.pointer.button_down(right) || i.pointer.button_released(right))
+        && let Some(id) = ctx.memory(|m| m.focused())
+        && let Some(range) = TextEditState::load(ctx, id).and_then(|s| s.cursor.char_range())
+    {
+        let password = ctx.output(|o| o.ime.as_ref().is_some_and(|ime| ime.purpose == egui::IMEPurpose::Password));
+        ctx.data_mut(|d| d.insert_temp(kept, (id, range, password)));
+    }
+    if ctx.input(|i| i.pointer.secondary_clicked())
+        && let Some(target) = text_box_under_pointer(ctx)
+    {
+        // Its selection comes back, and only a selection outside a password field can be cut or copied.
+        let selection =
+            ctx.data(|d| d.get_temp::<(egui::Id, egui::text::CCursorRange, bool)>(kept)).filter(|(id, range, _)| *id == target && !range.is_empty());
+        if let (Some((_, range, _)), Some(mut state)) = (selection, TextEditState::load(ctx, target)) {
+            state.cursor.set_char_range(Some(range));
+            state.store(ctx, target);
+        }
+        ctx.data_mut(|d| d.insert_temp(key, (target, selection.is_some_and(|(_, _, password)| !password))));
+    }
+    let Some((target, copies)) = ctx.data(|d| d.get_temp::<(egui::Id, bool)>(key)) else { return };
+    let Some(response) = ctx.read_response(target) else {
+        ctx.data_mut(|d| d.remove::<(egui::Id, bool)>(key));
+        return;
+    };
+    let shown = response.context_menu(|ui| {
+        let choices =
+            [("Cut", egui::ViewportCommand::RequestCut), ("Copy", egui::ViewportCommand::RequestCopy), ("Paste", egui::ViewportCommand::RequestPaste)];
+        for (label, command) in choices.into_iter().skip(if copies { 0 } else { 2 }) {
+            if menu_item(ui, false, tr(label)).clicked() {
+                ui.ctx().memory_mut(|m| m.request_focus(target));
+                ui.ctx().send_viewport_cmd(command);
+                ui.close();
+            }
+        }
+    });
+    if shown.is_none() && !response.secondary_clicked() {
+        ctx.data_mut(|d| d.remove::<(egui::Id, bool)>(key));
+    }
+}
+
+/// The text box under the pointer, on the layer the pointer is over.
+fn text_box_under_pointer(ctx: &egui::Context) -> Option<egui::Id> {
+    let pos = ctx.pointer_interact_pos()?;
+    let layer = ctx.layer_id_at(pos)?;
+    let under: Vec<egui::Id> =
+        ctx.viewport(|v| v.this_pass.widgets.get_layer(layer).filter(|w| w.enabled && w.interact_rect.contains(pos)).map(|w| w.id).collect());
+    // Every text box keeps its state under its own id; nothing else does.
+    under.into_iter().rev().find(|id| egui::text_edit::TextEditState::load(ctx, *id).is_some())
+}
+
 /// The focus edge of whichever text field is being typed in: the same hairline and halo as
 /// [`focus_ring`], faded in and out. Drawn once a frame, after the screens, because a field's
 /// own frame can't know it has focus.
 pub fn text_focus_ring(ctx: &egui::Context) {
-    let key = egui::Id::new("text-focus-ring");
+    let key = egui::Id::unique("text-focus-ring");
     let focused =
         ctx.memory(|m| m.focused()).filter(|id| ctx.text_edit_focused() && !ctx.data(|d| d.get_temp::<bool>(id.with("frameless-field")).unwrap_or(false)));
     // The field that had it last fades out.
@@ -369,7 +643,7 @@ impl egui::Widget for Button<'_> {
         }
         ui.painter().galley_with_override_text_color(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, fg);
         focus_ring(ui, &resp, rect);
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tr(label)));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tr(label)));
         if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
     }
 }
@@ -403,14 +677,25 @@ pub fn danger(ui: &mut Ui, icon: Option<&str>, label: &str) -> Response {
 
 /// A borderless text button in the accent colour.
 pub fn link(ui: &mut Ui, label: &str) -> Response {
+    link_text(ui, RichText::new(tr(label)))
+}
+
+/// [`link`] at the size of the text beside it, so a link closing a line reads as part of it.
+pub fn link_sized(ui: &mut Ui, label: &str, size: f32) -> Response {
+    link_text(ui, RichText::new(tr(label)).size(size))
+}
+
+/// [`link`] with its text styled by the caller (an id in the mono font), and not translated.
+pub fn link_text(ui: &mut Ui, text: RichText) -> Response {
     let t = Tokens::get(ui.ctx());
-    let r = ui.add(egui::Label::new(RichText::new(tr(label)).color(t.accent_ink)).sense(Sense::click()));
-    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if r.hovered() {
-        let y = r.rect.bottom();
-        ui.painter().hline(r.rect.x_range(), y, Stroke::new(1.0, t.accent_ink));
-    }
-    r
+    // egui's link, so screen readers hear a link with its text as the name, not plain text
+    // (#2813); it underlines itself on hover and on keyboard focus. Not selectable: egui's text
+    // selection gives a selectable link the role of plain text again. Set on this `ui`, not in a
+    // scope, so the link still wraps with the line it closes.
+    let selectable = std::mem::replace(&mut ui.style_mut().interaction.selectable_labels, false);
+    let r = ui.add(egui::Link::new(text.color(t.accent_ink)));
+    ui.style_mut().interaction.selectable_labels = selectable;
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A [`link`] at the size of the caption it sits in.
@@ -445,17 +730,16 @@ pub fn segmented_scaled(ui: &mut Ui, options: &[&str], selected: usize, height: 
     for (i, w) in widths.iter().enumerate() {
         let seg = egui::Rect::from_min_size(egui::pos2(x, rect.top() + pad), Vec2::new(*w, height - 2.0 * pad));
         let name = options.get(i).copied().unwrap_or_default();
-        let resp = ui.interact(seg, ui.id().with(("seg", name)), Sense::click());
+        let resp = ui.interact(seg, ui.scope_id().with(("seg", name)), Sense::click());
         let on = i == selected;
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, tr(name)));
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tr(name)));
         segments.push((seg, resp));
         x += w;
     }
-    // The card slides to the chosen segment (measured from the switch's own
-    // left edge, so moving the whole switch doesn't set it off). Named by its options, not by
-    // where it is drawn, so it keeps its place when the screen around it changes.
+    // The row scopes its controls with push_id. Keep the same animation as the layout moves,
+    // while letting rows with identical options slide independently.
     let before: f32 = widths.iter().take(selected).sum();
-    let slide = |part: &str, to: f32| ui.ctx().animate_value_with_time(egui::Id::new(("seg-slide", part, options)), to, SLIDE);
+    let slide = |part: &str, to: f32| ui.ctx().animate_value_with_time(ui.scope_id().with(("seg-slide", part, options)), to, SLIDE);
     let (card_x, card_w) = (slide("x", before), slide("w", widths.get(selected).copied().unwrap_or_default()));
     let card = egui::Rect::from_min_size(egui::pos2(rect.left() + pad + card_x, rect.top() + pad), Vec2::new(card_w, height - 2.0 * pad));
     ui.painter().rect(card, t.radius_sm, t.field, Stroke::new(scale, t.card_border), egui::StrokeKind::Inside);
@@ -495,17 +779,36 @@ pub fn pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) -> Response {
     pill_sized(ui, text, fg, bg, theme::CAPTION)
 }
 
+/// The size of a pill around a label of this size, set at `text_size`.
+pub fn pill_size(label: Vec2, text_size: f32) -> Vec2 {
+    Vec2::new(label.x + text_size * 18.0 / 11.0, label.y + text_size * 6.0 / 11.0)
+}
+
 /// [`pill`] with a given label size, its padding scaled to match.
 pub fn pill_sized(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, text_size: f32) -> Response {
     let label = tr(text);
     let g = label_galley(ui, &label, text_size, fg);
-    let size = Vec2::new(g.size().x + text_size * 18.0 / 11.0, g.size().y + text_size * 6.0 / 11.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(pill_size(g.size(), text_size), Sense::hover());
     // A full pill, whatever its size.
     ui.painter().rect_filled(rect, rect.height() / 2.0, bg);
     ui.painter().galley_with_override_text_color(rect.center() - g.size() / 2.0, g, fg);
     // Painted text: say it to screen readers too.
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
+    resp
+}
+
+/// A status label as tall as a [`secondary`] button, with the same padding and corners, so it sits
+/// level with the buttons beside it in a row. [`pill`] stays the small one for running text.
+/// Takes a translated label, keeping the catalog lookup visible at the call site.
+pub fn status_chip(ui: &mut Ui, label: &str, fg: Color32, bg: Color32) -> Response {
+    let t = Tokens::get(ui.ctx());
+    let g = label_galley(ui, label, CONTROL_TEXT, fg);
+    let pad = ui.spacing().button_padding;
+    let size = Vec2::new(g.size().x + pad.x * 2.0 + 6.0, control_height());
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, t.radius, bg);
+    ui.painter().galley_with_override_text_color(rect.center() - g.size() / 2.0, g, fg);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label));
     resp
 }
 
@@ -603,7 +906,7 @@ pub fn big_card(ui: &mut Ui, size: Vec2, icon: &str, title: &str, blurb: &str, b
     let wrap = ui.painter().layout(tr(blurb), egui::FontId::proportional(theme::SMALL), t.text_dim, rect.width() - 44.0);
     ui.painter().galley(title_pos + Vec2::new(0.0, title_h + 8.0), wrap, t.text_dim);
     focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr(title)));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr(title)));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -681,7 +984,7 @@ impl egui::Widget for ProgressBar {
         let (rect, response) = ui.allocate_exact_size(self.size, Sense::hover());
         let fraction = self.fraction.filter(|f| f.is_finite()).map(|f| f.clamp(0.0, 1.0));
         response.widget_info(|| {
-            let mut info = egui::WidgetInfo::new(egui::WidgetType::ProgressIndicator);
+            let mut info = egui::WidgetInfo::new(egui::Role::ProgressIndicator);
             info.value = fraction.map(|f| f64::from(f) * 100.0);
             info
         });
@@ -738,7 +1041,7 @@ impl egui::Widget for Spinner {
     fn ui(self, ui: &mut Ui) -> Response {
         let size = self.size.unwrap_or_else(|| ui.style().spacing.interact_size.y);
         let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-        response.widget_info(|| egui::WidgetInfo::new(egui::WidgetType::ProgressIndicator));
+        response.widget_info(|| egui::WidgetInfo::new(egui::Role::ProgressIndicator));
         if ui.is_rect_visible(rect) {
             let color = self.color.unwrap_or_else(|| ui.visuals().strong_text_color());
             let radius = (rect.height().min(rect.width()) / 2.0) - 2.0;
@@ -807,7 +1110,7 @@ pub fn working_since(ui: &mut Ui, title: &str, detail: Option<&str>, began: Opti
     let t = Tokens::get(ui.ctx());
     let now = ui.input(|i| i.time);
     // The clock restarts when the row wasn't on screen a moment ago.
-    let id = ui.id().with("working-since");
+    let id = ui.scope_id().with("working-since");
     let (since, seen) = ui.data(|d| d.get_temp::<(f64, f64)>(id)).unwrap_or((now, now));
     let since = if now - seen > 1.0 { now } else { since };
     ui.data_mut(|d| d.insert_temp(id, (since, now)));
@@ -858,6 +1161,79 @@ pub fn open_log_button(ui: &mut Ui, path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2488: a right-click on a text box offers Paste, which gives the box its focus and asks the
+    /// window for the clipboard's text; a right-click elsewhere offers nothing.
+    #[test]
+    fn a_right_click_on_a_text_box_offers_paste() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(400.0, 300.0)).build_ui_state(
+            |ui, text: &mut String| {
+                ui.label("Not a box");
+                ui.add(egui::TextEdit::singleline(text).id(egui::Id::unique("key")).hint_text("Key"));
+                text_box_menu(ui.ctx());
+            },
+            String::new(),
+        );
+        h.run();
+        h.get_by_label("Not a box").click_secondary();
+        h.run();
+        assert!(h.query_by_label("Paste").is_none(), "only a text box has the menu");
+        h.get_by_role(egui::accesskit::Role::TextInput).click_secondary();
+        h.run();
+        h.get_by_label("Paste").click();
+        let mut asked = false;
+        for _ in 0..3 {
+            h.step();
+            asked |= h.output().viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::RequestPaste));
+        }
+        assert!(asked, "the window is asked for the clipboard's text");
+        assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("key"))), "the box has the focus the paste goes to");
+        assert!(h.query_by_label("Paste").is_none(), "the menu closes");
+    }
+
+    /// #2488: the right press moves the cursor, so the menu keeps the selection made before it;
+    /// a password field's text is never cut or copied.
+    #[test]
+    fn the_text_box_menu_copies_the_selection_and_never_a_password() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(400.0, 300.0)).build_ui_state(
+            |ui, (text, secret): &mut (String, String)| {
+                ui.add(egui::TextEdit::singleline(text).id(egui::Id::unique("text")).hint_text("Text"));
+                ui.add(egui::TextEdit::singleline(secret).id(egui::Id::unique("secret")).hint_text("Secret").password(true));
+                text_box_menu(ui.ctx());
+            },
+            ("hello world".to_string(), "sk-secret".to_string()),
+        );
+        h.run();
+        let select_all = |h: &mut egui_kittest::Harness<'_, (String, String)>, id: &str| {
+            let id = egui::Id::unique(id);
+            h.ctx.memory_mut(|m| m.request_focus(id));
+            h.run();
+            let mut state = egui::text_edit::TextEditState::load(&h.ctx, id).unwrap();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(5))));
+            state.store(&h.ctx, id);
+            h.run();
+        };
+        select_all(&mut h, "text");
+        h.get_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().click_secondary();
+        h.run();
+        h.get_by_label("Copy").click();
+        let mut asked = false;
+        for _ in 0..3 {
+            h.step();
+            asked |= h.output().viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::RequestCopy));
+        }
+        assert!(asked, "Copy asks the window to copy");
+        let range = egui::text_edit::TextEditState::load(&h.ctx, egui::Id::unique("text")).and_then(|s| s.cursor.char_range()).unwrap();
+        assert!(!range.is_empty(), "the selection made before the right-click is what's copied");
+
+        select_all(&mut h, "secret");
+        h.get_by_role(egui::accesskit::Role::PasswordInput).click_secondary();
+        h.run();
+        assert!(h.query_by_label("Paste").is_some());
+        assert!(h.query_by_label("Cut").is_none() && h.query_by_label("Copy").is_none(), "a password is never cut or copied");
+    }
     use std::time::Duration;
 
     /// The wait before the next frame a settled screen drawn by `add` asks for.
@@ -878,6 +1254,31 @@ mod tests {
     /// spend drawing (`predicted_dt`, a 60th of a second here) off it.
     fn paced(wait: Duration, every: Duration) -> bool {
         wait <= every && wait + Duration::from_millis(17) >= every
+    }
+
+    #[test]
+    fn identical_switches_draw_their_own_selected_cards() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (row, selected) in [0, 2].into_iter().enumerate() {
+                ui.push_id(row, |ui| {
+                    segmented(ui, &["Allow", "Ask", "Refuse"], selected, ControlSize::Small);
+                });
+            }
+        });
+        output.textures_delta.clear();
+        let field = Tokens::get(&ctx).field;
+        let cards: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.fill == field => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        let [first, second] = cards.as_slice() else { panic!("expected two selection cards, got {cards:?}") };
+        assert!(first.right() < second.left(), "each card should sit on its own choice: {cards:?}");
     }
 
     /// #579: egui's `Spinner` asks to be redrawn at once, every frame, for as long as it shows;
@@ -924,7 +1325,9 @@ mod tests {
             let path = entry.path();
             if path.extension().is_some_and(|e| e == "rs") && path.file_name().is_some_and(|n| n != "widgets.rs") {
                 let text = std::fs::read_to_string(&path).unwrap();
-                if text.lines().any(|l| !l.trim_start().starts_with("//") && (l.contains("egui::Spinner") || l.contains("egui::ProgressBar"))) {
+                // `ui.spinner()` is egui's own spinner too, by another name.
+                let egui_own = |l: &str| l.contains("egui::Spinner") || l.contains(".spinner()") || l.contains("egui::ProgressBar");
+                if text.lines().any(|l| !l.trim_start().starts_with("//") && egui_own(l)) {
                     used.push(path.file_name().unwrap().to_string_lossy().into_owned());
                 }
             }

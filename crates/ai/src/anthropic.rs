@@ -3,6 +3,8 @@
 
 use crate::http::{self, SseEvent};
 use crate::model::{Block, ChatModel, Delta, Effort, Msg, Speaker, Stop, StopReason, ToolDef, TurnRequest, TurnResult, Usage};
+use crate::requests::{Count, Reported, Said, Tag};
+use craft_anything_engine::ai_requests::RequestType;
 use craft_anything_evidence::{ErrorCode, ToolError};
 use serde_json::{Value, json};
 
@@ -34,12 +36,15 @@ pub fn effort_for(model: &str, effort: Effort) -> Effort {
 }
 pub const API_VERSION: &str = "2023-06-01";
 pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+/// Lets a request say what happens to a thinking block whose conversation changed since it was
+/// written (`thinking.block_binding`).
+pub const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 pub const MAX_TOKENS: u32 = 64_000;
 
 /// Most content blocks we track in one response.
 const MAX_BLOCKS: usize = 4096;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Anthropic {
     pub base_url: String,
     pub api_key: String,
@@ -48,6 +53,19 @@ pub struct Anthropic {
     pub fallbacks: bool,
     /// The AI's own limit on one streamed answer; none uses the defaults.
     pub stream_limit: Option<std::time::Duration>,
+    pub backend: Option<String>,
+}
+
+impl std::fmt::Debug for Anthropic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Anthropic")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .field("model", &self.model)
+            .field("fallbacks", &self.fallbacks)
+            .field("stream_limit", &self.stream_limit)
+            .finish()
+    }
 }
 
 impl Anthropic {
@@ -58,6 +76,7 @@ impl Anthropic {
             model: if model.is_empty() { DEFAULT_MODEL.to_string() } else { model.to_string() },
             fallbacks: true,
             stream_limit: None,
+            backend: None,
         }
     }
 
@@ -67,22 +86,26 @@ impl Anthropic {
     }
 
     pub fn headers(&self) -> Vec<(&'static str, String)> {
-        let mut h = vec![("x-api-key", self.api_key.clone()), ("anthropic-version", API_VERSION.to_string())];
-        if self.fallbacks {
-            h.push(("anthropic-beta", FALLBACK_BETA.to_string()));
-        }
-        h
+        let betas = if self.fallbacks { format!("{THINKING_BINDING_BETA},{FALLBACK_BETA}") } else { THINKING_BINDING_BETA.to_string() };
+        vec![("x-api-key", self.api_key.clone()), ("anthropic-version", API_VERSION.to_string()), ("anthropic-beta", betas)]
     }
 
     /// The request body for one streamed turn.
     pub fn body(&self, req: &TurnRequest<'_>) -> Value {
+        // A streamed answer can include empty text, and trimming old reasoning can empty a
+        // whole turn. The Messages API refuses either when it is sent back as input.
+        let messages: Vec<_> =
+            req.messages.iter().map(message_json).filter(|message| message["content"].as_array().is_some_and(|content| !content.is_empty())).collect();
         let mut body = json!({
             "model": self.model,
             "max_tokens": req.max_tokens,
             "stream": true,
             "system": [{"type": "text", "text": req.system, "cache_control": {"type": "ephemeral"}}],
-            "messages": req.messages.iter().map(message_json).collect::<Vec<_>>(),
-            "thinking": {"type": "adaptive", "display": "summarized"},
+            "messages": messages,
+            // Summarising or trimming earlier turns, or a resumed build's new system prompt, changes
+            // what an earlier thinking block was written after; the API then drops that block
+            // and the ones after it instead of refusing the whole request (#1585).
+            "thinking": {"type": "adaptive", "display": "summarized", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
             "output_config": {"effort": effort_for(&self.model, req.effort).as_str()},
         });
         if !req.tools.is_empty() {
@@ -111,17 +134,54 @@ impl Anthropic {
         {
             m.insert("fallbacks".into(), json!("default"));
         }
+        mark_conversation_for_cache(&mut body);
         body
+    }
+
+    /// Count its requests for the backend `name`.
+    pub fn named(mut self, name: &str) -> Self {
+        self.backend = Some(name.to_string());
+        self
     }
 
     /// Model ids available to this key.
     pub fn list_models(&self, timeout: std::time::Duration) -> Result<Vec<String>, ToolError> {
+        self.list_models_as(RequestType::ModelList, timeout)
+    }
+
+    pub(crate) fn list_models_as(&self, request_type: RequestType, timeout: std::time::Duration) -> Result<Vec<String>, ToolError> {
+        let tag = Tag::of(request_type);
+        let count = Count::of(&self.backend, "", &tag);
         let agent = http::quick_agent(timeout);
-        let v = http::get_json(&agent, "Anthropic", &self.url("models"), &self.headers())?;
+        let deadline = std::time::Instant::now() + timeout;
+        let v = http::get_json(&agent, "Anthropic", &self.url("models"), &self.headers(), deadline, count)?;
         Ok(v.get("data")
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string)).collect())
             .unwrap_or_default())
+    }
+}
+
+/// Put a cache breakpoint on the conversation's last block, so the next step of a tool loop reads
+/// everything up to here from the cache instead of paying for all of it again. With the tools' and
+/// the system prompt's, that's three of the four breakpoints a request may have. A thinking block
+/// can't carry one, and an empty text block can't be cached, so the last other block takes it.
+fn mark_conversation_for_cache(body: &mut Value) {
+    let cacheable = |b: &Value| match b.get("type").and_then(Value::as_str) {
+        Some("thinking" | "redacted_thinking") => false,
+        Some("text") => b.get("text").and_then(Value::as_str).is_some_and(|t| !t.is_empty()),
+        _ => true,
+    };
+    if let Some(block) = body
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .and_then(|m| m.last_mut())
+        .and_then(|m| m.get_mut("content"))
+        .and_then(Value::as_array_mut)
+        .and_then(|c| c.iter_mut().rev().find(|b| cacheable(b)))
+        .and_then(Value::as_object_mut)
+    {
+        block.insert("cache_control".into(), json!({"type": "ephemeral"}));
     }
 }
 
@@ -135,6 +195,7 @@ pub fn message_json(m: &Msg) -> Value {
         .iter()
         .filter_map(|b| {
             Some(match b {
+                Block::Text { text } if text.is_empty() => return None,
                 Block::Text { text } => json!({"type": "text", "text": text}),
                 Block::Thinking { thinking, signature } => json!({"type": "thinking", "thinking": thinking, "signature": signature}),
                 Block::RedactedThinking { data } => json!({"type": "redacted_thinking", "data": data}),
@@ -142,6 +203,10 @@ pub fn message_json(m: &Msg) -> Value {
                 Block::ToolExtra { .. } => return None,
                 Block::ToolResult { tool_use_id, content, is_error } => {
                     json!({"type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error})
+                }
+                Block::Image { name, data, .. } if data.is_empty() => json!({"type": "text", "text": Block::image_note(name)}),
+                Block::Image { media_type, data, .. } => {
+                    json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
                 }
             })
         })
@@ -168,6 +233,7 @@ enum Partial {
 pub struct StreamState {
     blocks: Vec<Partial>,
     pub usage: Usage,
+    said: Said,
     pub stop: Option<StopReason>,
     pub model: String,
     pub done: bool,
@@ -256,6 +322,8 @@ impl StreamState {
                 }
                 if let Some(u) = v.get("usage") {
                     self.read_usage(u);
+                    // The count in `message_start` is only the opening one.
+                    self.said.output |= u.get("output_tokens").and_then(Value::as_u64).is_some();
                 }
             }
             "message_stop" => self.done = true,
@@ -279,6 +347,7 @@ impl StreamState {
 
     fn read_usage(&mut self, u: &Value) {
         let g = |k: &str| u.get(k).and_then(Value::as_u64);
+        self.said.input |= g("input_tokens").is_some();
         if let Some(n) = g("input_tokens") {
             self.usage.input_tokens = n;
         }
@@ -320,18 +389,31 @@ impl StreamState {
     }
 }
 
+impl http::Reply for StreamState {
+    fn apply(&mut self, ev: &SseEvent, on_delta: &mut dyn FnMut(Delta)) -> Result<(), ToolError> {
+        self.apply(ev, on_delta)
+    }
+
+    fn done(&self) -> bool {
+        self.done
+    }
+
+    fn reported(&self) -> Reported {
+        Reported::from_usage(self.usage, self.said)
+    }
+
+    fn finish(self, fallback_model: &str) -> Result<TurnResult, ToolError> {
+        self.finish(fallback_model)
+    }
+}
+
 impl ChatModel for Anthropic {
     fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
+        stop.check().map_err(|e| e.with_details(json!({ http::UNSENT_KEY: true })))?;
         let agent = http::stream_agent(self.stream_limit);
-        let reader = http::post_json(&agent, "Anthropic", &self.url("messages"), &self.headers(), &self.body(req))?;
-        let mut state = StreamState::default();
-        http::parse_sse(reader, |ev| {
-            stop.check()?;
-            state.apply(&ev, on_delta)?;
-            Ok(!state.done)
-        })?;
-        stop.check()?;
-        state.finish(&self.model)
+        let count = Count::of(&self.backend, &self.model, &req.tag).map(|c| Count { stop: Some(stop), ..c });
+        let (body, call) = http::post_json(&agent, "Anthropic", &self.url("messages"), &self.headers(), &self.body(req), count)?;
+        http::read_reply(body, call, StreamState::default(), &self.model, on_delta, stop)
     }
 
     fn model(&self) -> String {
@@ -376,7 +458,7 @@ mod tests {
             ToolDef { name: "a".into(), description: "d".into(), schema: json!({"type": "object"}) },
             ToolDef { name: "b".into(), description: "d".into(), schema: json!({"type": "object"}) },
         ];
-        let b = a.body(&TurnRequest { system: "sys", messages: &msgs, tools: &tools, effort: Effort::High, max_tokens: MAX_TOKENS });
+        let b = a.body(&TurnRequest { system: "sys", messages: &msgs, tools: &tools, effort: Effort::High, max_tokens: MAX_TOKENS, tag: Default::default() });
         assert_eq!(b["model"], "claude-opus-5-5");
         assert_eq!(b["thinking"]["type"], "adaptive");
         assert_eq!(b["output_config"]["effort"], "high");
@@ -386,11 +468,54 @@ mod tests {
         assert!(b["tools"][0].get("cache_control").is_none());
         assert_eq!(b["tools"][1]["cache_control"]["type"], "ephemeral");
         assert_eq!(b["system"][0]["cache_control"]["type"], "ephemeral");
-        assert!(a.headers().iter().any(|(k, v)| *k == "anthropic-beta" && v == FALLBACK_BETA));
+        // #1585: a thinking block from before a summary is dropped, not a reason to refuse the turn.
+        assert_eq!(b["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
+        let betas = |a: &Anthropic| a.headers().into_iter().find(|(k, _)| *k == "anthropic-beta").map(|(_, v)| v).unwrap_or_default();
+        assert_eq!(betas(&a).split(',').collect::<Vec<_>>(), [THINKING_BINDING_BETA, FALLBACK_BETA]);
         let mut off = a.clone();
         off.fallbacks = false;
-        assert!(off.body(&TurnRequest { system: "s", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 10 }).get("fallbacks").is_none());
-        assert!(off.headers().iter().all(|(k, _)| *k != "anthropic-beta"));
+        let without = off.body(&TurnRequest { system: "s", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 10, tag: Default::default() });
+        assert!(without.get("fallbacks").is_none());
+        assert_eq!(without["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
+        assert_eq!(betas(&off), THINKING_BINDING_BETA, "block_binding is refused without its beta header");
+    }
+
+    /// Each step of a tool loop sends the whole conversation again. A cache breakpoint on its last
+    /// block lets the next step read everything before it from the cache instead of paying for it.
+    #[test]
+    fn the_conversation_so_far_is_marked_for_the_cache() {
+        let a = Anthropic::new(None, "k".into(), "");
+        let tools = vec![ToolDef { name: "a".into(), description: "d".into(), schema: json!({"type": "object"}) }];
+        let body =
+            |msgs: &[Msg]| a.body(&TurnRequest { system: "s", messages: msgs, tools: &tools, effort: Effort::High, max_tokens: 10, tag: Default::default() });
+        let marked = |b: &Value| -> Vec<String> {
+            let mut at = Vec::new();
+            for (i, m) in b["messages"].as_array().into_iter().flatten().enumerate() {
+                for (j, block) in m["content"].as_array().into_iter().flatten().enumerate() {
+                    if block.get("cache_control").is_some() {
+                        at.push(format!("{i}/{j}"));
+                    }
+                }
+            }
+            at
+        };
+        let thinking = || Block::Thinking { thinking: "plan".into(), signature: "SIG".into() };
+        let call = Msg { role: Speaker::Assistant, blocks: vec![thinking(), Block::ToolUse { id: "t1".into(), name: "a".into(), input: json!({}) }] };
+        let results = Msg {
+            role: Speaker::User,
+            blocks: vec![Block::ToolResult { tool_use_id: "t1".into(), content: "one".into(), is_error: false }, Block::Text { text: "and then".into() }],
+        };
+        let steps = vec![Msg::user_text("hi"), call, results];
+        let b = body(&steps);
+        assert_eq!(marked(&b), ["2/1"], "only the last block of the last message");
+        assert_eq!(b["messages"][2]["content"][1]["cache_control"]["type"], "ephemeral");
+        assert!(b["system"][0].get("cache_control").is_some() && b["tools"][0].get("cache_control").is_some());
+
+        // A thinking block can't carry a breakpoint: the one before it does.
+        let ends_thinking = vec![Msg::user_text("hi"), Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: "so".into() }, thinking()] }];
+        assert_eq!(marked(&body(&ends_thinking)), ["1/0"]);
+        // A request with no messages (the pace probe) is sent as before.
+        assert!(marked(&body(&[])).is_empty());
     }
 
     /// Every level goes to a model that has it; one that lacks it gets the nearest level below.
@@ -404,7 +529,7 @@ mod tests {
             let client = Anthropic::new(None, "sk-test".into(), model);
             for effort in [Effort::None, Effort::Minimal] {
                 assert_eq!(effort_for(model, effort), Effort::Low);
-                let body = client.body(&TurnRequest { system: "s", messages: &[], tools: &[], effort, max_tokens: 10 });
+                let body = client.body(&TurnRequest { system: "s", messages: &[], tools: &[], effort, max_tokens: 10, tag: Default::default() });
                 assert_eq!(body["output_config"]["effort"], "low");
                 assert_eq!(Effort::parse(effort.as_str()), Some(effort));
             }
@@ -416,7 +541,7 @@ mod tests {
         assert_eq!(Effort::Max.within(&[]), Effort::Max);
         assert_eq!(Effort::parse("extreme"), None);
         let a = Anthropic::new(None, "k".into(), "claude-sonnet-4-6");
-        let b = a.body(&TurnRequest { system: "s", messages: &[], tools: &[], effort: Effort::Xhigh, max_tokens: 10 });
+        let b = a.body(&TurnRequest { system: "s", messages: &[], tools: &[], effort: Effort::Xhigh, max_tokens: 10, tag: Default::default() });
         assert_eq!(b["output_config"]["effort"], "high");
     }
 
@@ -450,6 +575,80 @@ mod tests {
         assert_eq!(r.usage, Usage { input_tokens: 10, output_tokens: 7, cache_read_tokens: 4, cache_write_tokens: 0 });
         assert_eq!(r.message.blocks[0], Block::Thinking { thinking: "hmm".into(), signature: "sig".into() });
         assert_eq!(r.message.tool_uses(), vec![("t1".into(), "x".into(), json!({"a": 1}))]);
+    }
+
+    /// Original synthetic events following the Messages streaming format:
+    /// https://platform.claude.com/docs/en/build-with-claude/streaming
+    #[test]
+    fn empty_streamed_text_is_not_sent_back_with_tool_results() {
+        let events = [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":"","signature":"test-signature"}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"read-1","name":"read_file","input":{}}}),
+            json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"notes.txt\"}"}}),
+            json!({"type":"content_block_stop","index":2}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ];
+        let mut state = StreamState::default();
+        for event in events {
+            state.apply(&SseEvent { event: None, data: event.to_string() }, &mut |_| {}).unwrap();
+        }
+        let answer = state.finish("test-model").unwrap();
+        let messages = vec![
+            Msg::user_text("Read the notes"),
+            answer.message,
+            Msg { role: Speaker::User, blocks: vec![Block::ToolResult { tool_use_id: "read-1".into(), content: String::new(), is_error: false }] },
+        ];
+        let body = Anthropic::new(None, "test-key".into(), "test-model").body(&TurnRequest {
+            system: "s",
+            messages: &messages,
+            tools: &[],
+            effort: Effort::High,
+            max_tokens: 100,
+            tag: Default::default(),
+        });
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([
+                {"type":"thinking","thinking":"","signature":"test-signature"},
+                {"type":"tool_use","id":"read-1","name":"read_file","input":{"path":"notes.txt"}}
+            ]),
+            "omit empty text, but preserve signed thinking and the tool call exactly"
+        );
+        assert_eq!(body["messages"][2]["content"][0]["content"], "", "an empty tool result is valid");
+        assert_eq!(body["messages"][2]["content"][0]["tool_use_id"], "read-1");
+        assert_eq!(body["messages"][2]["content"][0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn a_trimmed_reasoning_only_turn_is_omitted_from_the_next_request() {
+        let mut messages = vec![
+            Msg::user_text("Build the project"),
+            Msg { role: Speaker::Assistant, blocks: vec![Block::Thinking { thinking: "old plan".into(), signature: "old-signature".into() }] },
+            Msg::user_text("Continue"),
+        ];
+        for _ in 0..crate::context::KEEP_RECENT / 2 {
+            messages.push(Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: "Step complete".into() }] });
+            messages.push(Msg::user_text("Continue"));
+        }
+        assert_eq!(crate::context::trim_old(&mut messages), 1);
+        let body = Anthropic::new(None, "test-key".into(), "test-model").body(&TurnRequest {
+            system: "s",
+            messages: &messages,
+            tools: &[],
+            effort: Effort::High,
+            max_tokens: 100,
+            tag: Default::default(),
+        });
+        let sent = body["messages"].as_array().unwrap();
+        assert_eq!(sent.len(), messages.len() - 1, "a turn left with no content must not be replayed");
+        assert!(sent.iter().all(|m| !m["content"].as_array().unwrap().is_empty()));
+        assert_eq!(sent[0]["content"][0]["text"], "Build the project");
+        assert_eq!(sent[1]["content"][0]["text"], "Continue");
+        assert_eq!(sent[2]["content"][0]["text"], "Step complete");
     }
 
     #[test]

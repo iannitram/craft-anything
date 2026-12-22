@@ -9,7 +9,7 @@
 //!   reference/           pictures of the original the person added (the look to match)
 //!   app/                 the generated project (its own git repository)
 //!   checks/              comparisons of the build against the target, one folder per round
-//!   inbox/               questions and approvals waiting for the person
+//!   inbox/               the save lock, questions and approvals waiting for the person
 //!   build-activity.log   what the runs did, line by line (with .old.log, the one before it)
 //! ```
 //!
@@ -21,6 +21,7 @@ use crate::inbox::{next_counter, now_ms};
 use crate::project::write_atomic;
 use crate::versioned::{self, upgrade};
 use craft_anything_evidence::{ErrorCode, ToolError};
+use craft_anything_platform::fs::{open_regular_file, read_file_capped};
 use craft_anything_platform::sync::Mutex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,19 @@ pub mod build_loop;
 pub mod progress;
 
 pub const MANIFEST: &str = "craft.json";
+
+/// The lock every writer of [`MANIFEST`] holds from its read to its write, so a save from another
+/// process can't land between them and be lost. It lives inside the project's reserved inbox, not
+/// at the root, so a file the person already has named `craft.lock` is never opened or changed.
+pub const MANIFEST_LOCK: &str = "inbox/craft.lock";
+/// What requests of builds under way have reserved against the project's spending limit (R5.3,
+/// `ai::rebuild::ledger`), and the lock every change to it holds.
+pub const SPENDING_HOLDS: &str = "inbox/spending-holds.json";
+pub const SPENDING_LOCK: &str = "inbox/spending.lock";
+/// How long a save waits for [`MANIFEST_LOCK`] before saying the project is busy.
+const MANIFEST_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often a waiting save asks for [`MANIFEST_LOCK`] again.
+const MANIFEST_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// Folders a copy of a project leaves out: what a build makes again, which can be gigabytes.
 const REBUILT: &[&str] = &["node_modules", "target", ".godot", "Library", "Temp", ".venv", "__pycache__", ".next", ".turbo"];
@@ -80,11 +94,27 @@ fn copy_tree(from: &Path, to: &Path, skip: &dyn Fn(&Path) -> bool, depth: usize)
     Ok(())
 }
 
+/// Ghidra was stopped for this project's builds (`tools::deep::STOPPED`), and its lock file.
+pub const GHIDRA_STOPPED: &str = "ghidra-stopped";
+pub const GHIDRA_STOP_LOCK: &str = "ghidra-stop.lock";
+
 /// The current `craft.json` format version. Bumping it means appending a step to [`MANIFEST_STEPS`].
-pub const MANIFEST_VERSION: u32 = 5;
+pub const MANIFEST_VERSION: u32 = 11;
 
 /// The steps that bring an older `craft.json` forward; step `i` goes from version `i` to `i + 1`.
-const MANIFEST_STEPS: &[versioned::Step<Value>] = &[manifest_v0_to_v1, manifest_v1_to_v2, manifest_v2_to_v3, manifest_v3_to_v4, manifest_v4_to_v5];
+const MANIFEST_STEPS: &[versioned::Step<Value>] = &[
+    manifest_v0_to_v1,
+    manifest_v1_to_v2,
+    manifest_v2_to_v3,
+    manifest_v3_to_v4,
+    manifest_v4_to_v5,
+    manifest_v5_to_v6,
+    manifest_v6_to_v7,
+    manifest_v7_to_v8,
+    manifest_v8_to_v9,
+    manifest_v9_to_v10,
+    manifest_v10_to_v11,
+];
 const _: () = assert!(MANIFEST_STEPS.len() == MANIFEST_VERSION as usize, "one step per craft.json version");
 
 /// Version 0 (no `version` field) has the same shape as version 1; only the number is new.
@@ -129,6 +159,54 @@ fn manifest_v4_to_v5(doc: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Version 6 adds the toolchain a move to another language was confirmed with (`toolchain`), none
+/// by default. The number is new so an older build, which would drop it when it saves (and a
+/// Java port's checks could go back to Maven), opens such a project read-only instead.
+fn manifest_v5_to_v6(doc: &mut Value) -> Result<(), String> {
+    if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
+}
+
+/// Version 7 keeps the person's latest website-language choice. Earlier preview builds also
+/// wrote the optional field at version 6; migration keeps those values unchanged.
+fn manifest_v6_to_v7(doc: &mut Value) -> Result<(), String> {
+    if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
+}
+
+/// Version 8 adds the spending limit on builds billed to an API key (`build_budget_usd`). A
+/// project from before it has none, as it had none then: nobody's limit changes unseen. The number
+/// is new so an older build, which would drop a limit when it saves, opens such a project
+/// read-only instead.
+fn manifest_v7_to_v8(doc: &mut Value) -> Result<(), String> {
+    if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
+}
+
+/// Version 9 adds the project's own ceiling for the builder's shell commands
+/// (`command_limit_minutes`). A project from before it has none and goes on using the one in
+/// Settings. The number is new so an older build, which would drop it when it saves, opens such a
+/// project read-only instead.
+fn manifest_v8_to_v9(doc: &mut Value) -> Result<(), String> {
+    if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
+}
+
+/// Version 10 adds what a project still has to be told about its build limits before its next
+/// build (`limits_to_tell`). A project from before it was made before the limits' defaults
+/// changed, so the step marks it `changed`: its next build first says so, once. A value an early
+/// build of this change already wrote is kept.
+fn manifest_v9_to_v10(doc: &mut Value) -> Result<(), String> {
+    let obj = doc.as_object_mut().ok_or("the manifest isn't a JSON object")?;
+    if !obj.contains_key("limits_to_tell") {
+        obj.insert("limits_to_tell".into(), Value::from("changed"));
+    }
+    Ok(())
+}
+
+/// Version 11 adds the stage of the build method the next run works on (`build_stage`, #2186),
+/// none by default: the whole method, as before. The number is new so an older build, which would
+/// drop the person's stage when it saves, opens such a project read-only instead.
+fn manifest_v10_to_v11(doc: &mut Value) -> Result<(), String> {
+    if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
+}
+
 /// Read a `craft.json` document of any version this build understands. A newer manifest is read
 /// as far as its fields are known and keeps its version, so [`Workspace::save`] refuses to write it.
 pub fn read_manifest(bytes: &[u8]) -> Result<Manifest, ToolError> {
@@ -138,18 +216,26 @@ pub fn read_manifest(bytes: &[u8]) -> Result<Manifest, ToolError> {
         Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| ToolError::invalid(format!("its version ({v}) isn't a whole number")))?,
     };
     if found > MANIFEST_VERSION {
-        return serde_json::from_value(doc).map_err(|e| {
-            ToolError::unsupported(format!(
+        let read: Result<Manifest, _> = serde_json::from_value(doc);
+        return read
+            .map(|mut m| {
+                m.number_checks();
+                m
+            })
+            .map_err(|e| {
+                ToolError::unsupported(format!(
                 "This project was made by a newer Craft Anything (craft.json version {found}; this one reads up to {MANIFEST_VERSION}) and can't be read: {e}"
             ))
             .with_remediation("Update Craft Anything to open it.")
-        });
+            });
     }
     let reached = upgrade(&mut doc, found, 0, MANIFEST_STEPS).map_err(|e| ToolError::invalid(format!("it couldn't be brought up to date: {e}")))?;
     if let Some(obj) = doc.as_object_mut() {
         obj.insert("version".into(), Value::from(reached));
     }
-    serde_json::from_value(doc).map_err(|e| ToolError::invalid(e.to_string()))
+    let mut manifest: Manifest = serde_json::from_value(doc).map_err(|e| ToolError::invalid(e.to_string()))?;
+    manifest.number_checks();
+    Ok(manifest)
 }
 
 /// The JSON Schema of `craft.json` as published in `docs/schemas/craft.schema.json`.
@@ -191,6 +277,17 @@ impl TargetRef {
             TargetRef::None => String::new(),
         }
     }
+}
+
+/// What a project still has to be told about its build limits before its next build (R5.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitsToTell {
+    /// A new project: the limits it will use, before its first build.
+    New,
+    /// A project from before the limits' defaults changed: the command time limit's new ceiling,
+    /// and a spending limit offered when it has none.
+    Changed,
 }
 
 /// Where a workspace is in its life.
@@ -250,11 +347,21 @@ impl Step {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(from = "CheckRecord")]
 pub struct CheckResult {
+    /// The round of checks it ran in (its screenshots are in `checks/round-N/`). A round runs
+    /// several checks, so this alone doesn't tell one result from another.
     pub round: u32,
+    /// Its place among all of the build's checks, from 1: its position in [`Manifest::checks`],
+    /// which only grows, so the numbers carry on across runs. The feed titles each card by it.
+    /// 0 until it is recorded there (see [`Manifest::number_checks`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub number: u32,
     /// Which check ran: [`CheckResult::BUILD`], [`CheckResult::WEB_VISUAL`], or another check's id.
     pub check: String,
     /// The build works: it built, or it was served and compared.
     pub passed: bool,
+    /// An optional check did not run. Readiness is still determined by `good`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
     /// 0..=100, higher is closer. `None` when the build wasn't compared.
     pub similarity: Option<f64>,
     pub note: String,
@@ -316,8 +423,10 @@ impl CheckResult {
     pub fn new(check: &str, round: u32, passed: bool, note: impl Into<String>) -> CheckResult {
         CheckResult {
             round,
+            number: 0,
             check: check.into(),
             passed,
+            skipped: false,
             similarity: None,
             note: note.into(),
             artifacts: Vec::new(),
@@ -338,6 +447,12 @@ impl CheckResult {
             && self.similarity.is_none_or(|s| s >= self.good_enough.unwrap_or(good_enough))
     }
 
+    /// The number its card is titled by ("Check 3"): its place among the build's checks, or its
+    /// round for a result that was never recorded in a manifest.
+    pub fn shown_number(&self) -> u32 {
+        if self.number == 0 { self.round } else { self.number }
+    }
+
     /// The claims that don't hold yet.
     pub fn failed_claims(&self) -> impl Iterator<Item = &Claim> {
         self.claims.iter().filter(|c| !c.passed)
@@ -350,9 +465,13 @@ impl CheckResult {
 struct CheckRecord {
     round: u32,
     #[serde(default)]
+    number: u32,
+    #[serde(default)]
     check: Option<String>,
     #[serde(default)]
     passed: Option<bool>,
+    #[serde(default)]
+    skipped: bool,
     similarity: Option<f64>,
     note: String,
     #[serde(default)]
@@ -374,8 +493,10 @@ impl From<CheckRecord> for CheckResult {
         let compared = r.similarity.is_some();
         CheckResult {
             round: r.round,
+            number: r.number,
             check: r.check.unwrap_or_else(|| (if compared { CheckResult::WEB_VISUAL } else { CheckResult::BUILD }).into()),
             passed: r.passed.unwrap_or(compared || r.note.starts_with("Build succeeded")),
+            skipped: r.skipped,
             similarity: r.similarity,
             note: r.note,
             artifacts: r.artifacts,
@@ -388,6 +509,56 @@ impl From<CheckRecord> for CheckResult {
     }
 }
 
+/// The latest explicit language instruction handed to a website's builder. `Original` is kept
+/// explicitly: clearing the field would revive a language named in the initial request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WebsiteLanguage {
+    Original,
+    Requested { tag: String },
+}
+
+/// One stage of the build method (#2186), in the order a build goes through them. A later build
+/// run with no saved session to carry on is told only its stage's part of the method; the first
+/// build, and a project with no stage recorded, get the whole method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildStage {
+    /// Study the evidence and settle the open questions.
+    Investigate,
+    /// Plan the work as a checklist.
+    Map,
+    /// Write the code.
+    Code,
+    /// Make it build.
+    Compile,
+    /// Check it against the original.
+    Test,
+}
+
+impl BuildStage {
+    /// Every stage, in the order a build goes through them.
+    pub const ALL: [BuildStage; 5] = [BuildStage::Investigate, BuildStage::Map, BuildStage::Code, BuildStage::Compile, BuildStage::Test];
+
+    /// The stage's name in plain words.
+    pub fn label(self) -> &'static str {
+        match self {
+            BuildStage::Investigate => "investigate",
+            BuildStage::Map => "map",
+            BuildStage::Code => "code",
+            BuildStage::Compile => "compile",
+            BuildStage::Test => "test",
+        }
+    }
+}
+
+/// A recorded stage, or none when it names one this build doesn't know (a newer build's), so the
+/// project still opens and the run falls back to the whole method.
+fn known_stage<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<BuildStage>, D::Error> {
+    let v = Option::<Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
+}
+
 /// A workspace's manifest (`craft.json`): what the person asked for, the target, status and history.
 /// Its schema is published in `docs/schemas/craft.schema.json` (`cargo xtask schemas`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -398,10 +569,24 @@ pub struct Manifest {
     pub name: String,
     /// What the person asked for, in their words.
     pub request: String,
+    /// The person's most recent explicit website-language request, after it reached the builder.
+    /// None predates this record or means no language was explicitly requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website_language: Option<WebsiteLanguage>,
+    /// The stage of the build method the next build run without a saved session works on (#2186).
+    /// The person sets it; nothing moves it on by itself. None, or a stage this build doesn't
+    /// know: the whole method, as before stages were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "known_stage")]
+    #[schemars(with = "Option<BuildStage>")]
+    pub build_stage: Option<BuildStage>,
     pub target: TargetRef,
     /// The stack chosen for the build ("React + TypeScript (Vite)", "Rust + Bevy"…).
     #[serde(default)]
     pub stack: String,
+    /// The toolchain a move to `stack` was confirmed with ("Gradle", for a Java port that wrote
+    /// build.gradle.kts beside an old pom.xml), when the stack has more than one; none: not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain: Option<String>,
     #[serde(default)]
     pub status: Status,
     /// One line on what's happening or what went wrong.
@@ -435,6 +620,21 @@ pub struct Manifest {
     /// What generated pictures and 3D models may cost before the person is asked (US dollars).
     #[serde(default = "default_asset_budget")]
     pub asset_budget_usd: f64,
+    /// What builds billed to an API key may spend in this project before the build stops and asks
+    /// (US dollars); none: no limit. Subscription and local-model builds don't count against it.
+    /// The person's, like the asset budget: read it through [`Manifest::build_budget`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_budget_usd: Option<f64>,
+    /// The most minutes one of the builder's own shell commands may run in this project; none:
+    /// the ceiling in Settings (`build.command_limit_minutes`). The person's, like the spending
+    /// limit: read it through [`crate::settings::BuildSettings::command_limit_for`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_limit_minutes: Option<u32>,
+    /// What the project's next build first tells the person about its build limits; none once
+    /// they were told. A new project starts with `new` (set where the app, CLI and MCP make one), a
+    /// project from before version 10 with `changed`. The person's, like the spending limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits_to_tell: Option<LimitsToTell>,
     /// The person lets the builder generate pictures and 3D models (paid, so off until they turn
     /// it on; it also needs a key for an asset provider).
     #[serde(default)]
@@ -487,6 +687,15 @@ fn is_zero(n: &u32) -> bool {
 }
 
 impl Manifest {
+    /// Number every check by its place in [`Manifest::checks`], from 1. The list only grows, so
+    /// a check keeps its number, and a later run's checks carry on from the last one; a record
+    /// saved before checks were numbered (or by a build that drops the field) is numbered here.
+    pub fn number_checks(&mut self) {
+        for (i, c) in self.checks.iter_mut().enumerate() {
+            c.number = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
+        }
+    }
+
     /// The person's own project: their files are the app, edited in place, with nothing to recreate.
     pub fn own_project(&self) -> bool {
         self.app_in_root && self.target == TargetRef::None
@@ -499,6 +708,8 @@ impl Manifest {
             version: MANIFEST_VERSION,
             name: name.trim().to_string(),
             request: request.trim().to_string(),
+            website_language: None,
+            build_stage: None,
             target,
             stack: String::new(),
             status: Status::New,
@@ -508,11 +719,15 @@ impl Manifest {
             checks: Vec::new(),
             agent_session: None,
             agent_session_by: None,
+            toolchain: None,
             agent_session_deep: None,
             capture_deep: None,
             allowed_actions: Vec::new(),
             last_reply: String::new(),
             asset_budget_usd: ASSET_BUDGET_USD,
+            build_budget_usd: None,
+            command_limit_minutes: None,
+            limits_to_tell: None,
             generate_assets: false,
             app_in_root: false,
             start_files: Vec::new(),
@@ -538,9 +753,19 @@ impl Manifest {
         self.agent_session_for(agent).filter(|_| self.agent_session_deep.unwrap_or(true) == deep)
     }
 
+    /// The spending limit on builds billed to an API key; none: no limit. A stored amount that
+    /// isn't a sensible number (negative, or too large to be one) is read as the default limit, so
+    /// a damaged file never means no limit.
+    pub fn build_budget(&self) -> Option<f64> {
+        self.build_budget_usd.map(|b| if b.is_finite() && b >= 0.0 { b } else { BUILD_BUDGET_USD })
+    }
+
     /// Take the fields the person owns from `other` (what's on disk).
     fn take_person_fields(&mut self, other: &Manifest) {
         self.asset_budget_usd = other.asset_budget_usd;
+        self.build_budget_usd = other.build_budget_usd;
+        self.command_limit_minutes = other.command_limit_minutes;
+        self.limits_to_tell = other.limits_to_tell;
         self.generate_assets = other.generate_assets;
         self.allowed_actions = other.allowed_actions.clone();
         self.builder.clone_from(&other.builder);
@@ -548,11 +773,16 @@ impl Manifest {
         self.approvals.clone_from(&other.approvals);
         self.name.clone_from(&other.name);
         self.build_loop.clone_from(&other.build_loop);
+        self.website_language.clone_from(&other.website_language);
+        self.build_stage = other.build_stage;
     }
 }
 
 /// The starting budget for generated assets.
 pub const ASSET_BUDGET_USD: f64 = 5.0;
+
+/// The spending limit a new project's builds start with when they're billed to an API key (#399).
+pub const BUILD_BUDGET_USD: f64 = 10.0;
 
 fn default_asset_budget() -> f64 {
     ASSET_BUDGET_USD
@@ -561,7 +791,8 @@ fn default_asset_budget() -> f64 {
 /// One generated asset (a picture or a 3D model) and what it cost.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssetRecord {
-    /// Where it was saved, relative to app/.
+    /// Where it was saved, relative to app/; empty for a generation that failed after it was, or
+    /// may have been, charged for (its cost still counts against the budget).
     pub file: String,
     /// "image" or "model".
     pub kind: String,
@@ -574,8 +805,9 @@ pub struct AssetRecord {
 /// The list of generated assets, in the workspace folder.
 const ASSETS: &str = "assets.json";
 
-/// What a project's builds and questions have taken and used, every run together (`usage.json`).
-/// A rebuild turn and a question can add to it; everything else reads it.
+/// What a project's builds and questions have taken and used, every run together (`usage.json`),
+/// plus the latest build run's own tally for the Try again line. A rebuild turn and a question can
+/// add to the totals; everything else reads it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectUsage {
@@ -595,6 +827,152 @@ pub struct ProjectUsage {
     pub api_billed_usd: f64,
     /// Some of it came with a price; agents that report none leave tokens only.
     pub priced: bool,
+    /// Counting started again after an unreadable record was set aside ([`ProjectUsage::reset`]),
+    /// so the builds before then aren't in these figures.
+    pub restarted: bool,
+    /// What the latest build run's turns used, kept in the project so the Try again line
+    /// survives an app restart. A question's own cost is not part of this run.
+    pub last_run: Option<RunUsage>,
+    /// The highest build attempt id given out. A new run's tally takes the next one, so a live
+    /// tally can be told apart from an older attempt even when their figures happen to match.
+    pub last_attempt: u64,
+    /// The plan's usage limits as the coding agent of the last recorded turn reported them (#941).
+    /// `None` until a turn is recorded. It is a snapshot replaced by later turns, not a count, so
+    /// an older build that drops it when it saves loses nothing the next turn doesn't bring back;
+    /// the format version stays the same for that reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanUsage>,
+}
+
+/// What a coding agent said about its plan's usage limits, read from what it already reports
+/// during a run (Claude Code's `rate_limit_event`); nothing is asked of any service for it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlanUsage {
+    /// The backend whose turns these limits are from.
+    pub agent: String,
+    /// One entry per limit window, as last reported. Empty means this agent hasn't reported any
+    /// in this project: either it never does, or its plan has no such limits.
+    pub windows: Vec<LimitWindow>,
+    /// When the agent last reported a window, in Unix seconds.
+    pub reported_at: Option<u64>,
+}
+
+/// One usage-limit window of a plan, such as the 5-hour session limit or the weekly limit.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitWindow {
+    /// The agent's own name for the window (`five_hour`, `seven_day`, `seven_day_opus`…).
+    pub window: String,
+    pub status: LimitStatus,
+    /// The fraction of the window used, 0 to 1; it can pass 1 when use runs past the cap. Absent
+    /// when the agent said only the window's status.
+    pub used: Option<f64>,
+    /// When the window starts again, in Unix seconds.
+    pub resets_at: Option<u64>,
+}
+
+/// Where a limit window stands, as the agent said it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitStatus {
+    Allowed,
+    /// Past the agent's warning threshold, still allowed.
+    Warning,
+    /// Used up: turns are refused until it resets.
+    Rejected,
+    /// A status this build doesn't know.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// The most windows kept for one agent; real plans have a handful. Readers of an agent's report
+/// return no more than this, so one report always fits.
+pub const MAX_LIMIT_WINDOWS: usize = 8;
+
+impl PlanUsage {
+    /// Take one turn of `agent`: the windows it reported (`reported`, possibly none) at `now`
+    /// (Unix seconds). Agents report a window only when it changes, so a turn of the same agent
+    /// that reports nothing keeps what it said before; a turn of another agent starts over, since
+    /// the earlier figures are another plan's.
+    pub fn record(previous: Option<PlanUsage>, agent: &str, reported: &[LimitWindow], now: u64) -> PlanUsage {
+        let mut plan = previous.filter(|p| p.agent == agent).unwrap_or_else(|| PlanUsage { agent: agent.to_string(), ..PlanUsage::default() });
+        for w in reported {
+            if let Some(known) = plan.windows.iter_mut().find(|k| k.window == w.window) {
+                *known = w.clone();
+            } else if plan.windows.len() < MAX_LIMIT_WINDOWS {
+                plan.windows.push(w.clone());
+            }
+        }
+        if !reported.is_empty() {
+            plan.reported_at = Some(now);
+        }
+        plan
+    }
+}
+
+/// What one build run's agent turns (the builder's and any extractor's) used, for the line beside
+/// Try again.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunUsage {
+    /// Which build attempt this tally belongs to (0 for a record from before attempts were
+    /// kept). It stays the same across every save within the run and changes for a new one.
+    pub attempt: u64,
+    /// Agent turns in the build run: the builder's turns and any extractor turns, all of which
+    /// spend the run's money. A question's turn is counted only in the project totals.
+    pub turns: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// At least one turn didn't report tokens. The counts only include reported usage.
+    pub tokens_incomplete: bool,
+    /// Everything reported, in US dollars.
+    pub cost_usd: f64,
+    /// The part of `cost_usd` charged to an API key; the rest is an estimate.
+    pub api_billed_usd: f64,
+    /// Some turn reported a price.
+    pub priced: bool,
+    /// At least one turn didn't report a price, so this isn't the whole run's cost.
+    pub unpriced: bool,
+}
+
+impl RunUsage {
+    /// Add one builder turn's tokens and reported cost (a price that isn't a sensible number is
+    /// treated as unreported).
+    pub fn add_turn(&mut self, input: u64, output: u64, tokens_unknown: bool, cost_usd: Option<f64>, estimate: bool) {
+        self.turns = self.turns.saturating_add(1);
+        self.tokens_incomplete |= tokens_unknown;
+        self.input_tokens = self.input_tokens.saturating_add(input);
+        self.output_tokens = self.output_tokens.saturating_add(output);
+        match cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
+            Some(c) => {
+                self.cost_usd += c;
+                if !estimate {
+                    self.api_billed_usd += c;
+                }
+                self.priced = true;
+            }
+            None => self.unpriced = true,
+        }
+    }
+
+    pub fn tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    /// The shape the UI's existing total formatters understand.
+    pub fn as_project_usage(&self) -> ProjectUsage {
+        ProjectUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            tokens_incomplete: self.tokens_incomplete,
+            cost_usd: self.cost_usd,
+            api_billed_usd: self.api_billed_usd,
+            priced: self.priced,
+            ..ProjectUsage::default()
+        }
+    }
 }
 
 /// What a project's runs did, line by line; the run is its only writer.
@@ -604,28 +982,240 @@ pub const ACTIVITY_LOG_OLD: &str = "build-activity.old.log";
 
 /// Where [`ProjectUsage`] is kept in the project folder.
 pub const USAGE_FILE: &str = "usage.json";
-pub const USAGE_VERSION: u32 = 1;
+/// The lock every read-modify-write of [`USAGE_FILE`] holds, so writers in different processes
+/// can't lose each other's updates.
+pub const USAGE_LOCK: &str = "inbox/usage.lock";
+/// Where [`ProjectUsage::reset`] moves an unreadable [`USAGE_FILE`], kept for the person to look at.
+pub const USAGE_SET_ASIDE: &str = "usage.unreadable.json";
+/// The current `usage.json` format version. Bumping it means appending a step to [`USAGE_STEPS`].
+pub const USAGE_VERSION: u32 = 4;
+/// The steps that bring an older `usage.json` forward; step `i` goes from version `i` to `i + 1`.
+const USAGE_STEPS: &[versioned::Step<Value>] = &[usage_v0_to_v1, usage_v1_to_v2, usage_v2_to_v3, usage_v3_to_v4];
+const _: () = assert!(USAGE_STEPS.len() == USAGE_VERSION as usize, "one step per usage.json version");
+
+/// Version 0 (no `version` field) has the same shape as version 1; only the number is new.
+fn usage_v0_to_v1(doc: &mut Value) -> Result<(), String> {
+    if doc.is_object() { Ok(()) } else { Err("usage.json isn't a JSON object".into()) }
+}
+
+/// Version 2 adds `restarted`. The number is new so an older build, which would drop it when it
+/// saves (the figures would then show as the whole), refuses the record as newer instead. A
+/// `restarted` an early build of this change already wrote at version 1 is kept.
+fn usage_v1_to_v2(doc: &mut Value) -> Result<(), String> {
+    let obj = doc.as_object_mut().ok_or("usage.json isn't a JSON object")?;
+    obj.entry("restarted").or_insert(Value::Bool(false));
+    Ok(())
+}
+
+/// Version 3 adds `last_run`, the latest build run's tally. A record from before it has no run to
+/// show, so the field starts empty and the Try again line simply has nothing to say.
+fn usage_v2_to_v3(doc: &mut Value) -> Result<(), String> {
+    let obj = doc.as_object_mut().ok_or("usage.json isn't a JSON object")?;
+    obj.entry("last_run").or_insert(Value::Null);
+    Ok(())
+}
+
+/// Version 4 adds the build attempt a `last_run` tally belongs to. A tally from before it has no
+/// attempt id (`0`), which no live run matches; saving under this version keeps it from now on.
+fn usage_v3_to_v4(doc: &mut Value) -> Result<(), String> {
+    let obj = doc.as_object_mut().ok_or("usage.json isn't a JSON object")?;
+    obj.entry("last_attempt").or_insert(Value::from(0));
+    if let Some(run) = obj.get_mut("last_run").and_then(Value::as_object_mut) {
+        run.entry("attempt").or_insert(Value::from(0));
+    }
+    Ok(())
+}
+
+/// Both are regular files with the same bytes. They are compared a piece at a time, since a record
+/// too big to read as usage is unreadable too and may be set aside.
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    use std::io::Read as _;
+    let (Ok((mut a, about_a)), Ok((mut b, about_b))) = (open_regular_file(a), open_regular_file(b)) else { return false };
+    if about_a.len() != about_b.len() {
+        return false;
+    }
+    let (mut piece_a, mut piece_b) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
+    let mut left = about_a.len();
+    while left > 0 {
+        let n = usize::try_from(left).map_or(piece_a.len(), |left| left.min(piece_a.len()));
+        if a.read_exact(&mut piece_a[..n]).is_err() || b.read_exact(&mut piece_b[..n]).is_err() || piece_a[..n] != piece_b[..n] {
+            return false;
+        }
+        left -= n as u64;
+    }
+    true
+}
+
+/// Copy `from` into a new file `to`, created only where nothing is, so a file already there is
+/// never replaced. A copy that fails part-way is removed.
+fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    let copied = std::fs::File::open(from).and_then(|mut source| std::io::copy(&mut source, &mut file)).and_then(|_| file.sync_all());
+    if copied.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(to);
+    }
+    copied
+}
+
+/// Read a `usage.json` document of any version this build understands. A newer one is read as far
+/// as its fields are known and keeps its version, so [`ProjectUsage::update`] refuses to write it.
+fn read_usage(bytes: &[u8]) -> Option<ProjectUsage> {
+    let mut doc: Value = serde_json::from_slice(bytes).ok()?;
+    let found = match doc.get("version") {
+        None => 0,
+        Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok())?,
+    };
+    if found <= USAGE_VERSION {
+        let reached = upgrade(&mut doc, found, 0, USAGE_STEPS).ok()?;
+        doc.as_object_mut()?.insert("version".into(), Value::from(reached));
+    }
+    serde_json::from_value(doc).ok()
+}
 /// A build's turn and a question can record their cost at the same time. The save is
 /// read-modify-write, so both go through one lock or one would overwrite the other.
 static USAGE_UPDATE: Mutex<()> = Mutex::new(());
+/// A real usage.json is a few hundred bytes; anything this big isn't one.
+const MAX_USAGE_BYTES: u64 = 1024 * 1024;
 
-impl ProjectUsage {
-    /// The saved usage of the project at `root`; nothing yet (or unreadable) is all zeros.
-    pub fn load(root: &Path) -> ProjectUsage {
-        std::fs::read(root.join(USAGE_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+/// What reading a project's usage.json found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UsageRead {
+    /// There is no file: nothing has been used yet.
+    None,
+    Known(ProjectUsage),
+    /// The file is there but couldn't be read or understood, so what was used isn't known.
+    /// It is never shown as zero.
+    Unreadable,
+}
+
+impl UsageRead {
+    /// The usage as far as it's known: `None` when the file couldn't be read.
+    pub fn known(self) -> Option<ProjectUsage> {
+        match self {
+            UsageRead::None => Some(ProjectUsage::default()),
+            UsageRead::Known(u) => Some(u),
+            UsageRead::Unreadable => None,
+        }
     }
 
-    /// Change the saved usage (the run's job). A file from a newer Craft Anything is left alone.
-    pub fn update(root: &Path, f: impl FnOnce(&mut ProjectUsage)) -> Result<(), ToolError> {
+    pub fn is_unreadable(&self) -> bool {
+        matches!(self, UsageRead::Unreadable)
+    }
+}
+
+impl ProjectUsage {
+    /// Read the saved usage of the project at `root`. Only a missing file means nothing was used;
+    /// any other failure, or a file that doesn't parse, is [`UsageRead::Unreadable`].
+    pub fn read(root: &Path) -> UsageRead {
+        match read_file_capped(&root.join(USAGE_FILE), MAX_USAGE_BYTES) {
+            // A reset stopped between setting the record aside and starting the new one: counting
+            // has started again all the same, so it isn't a record of everything.
+            Err(e) if e.code == ErrorCode::NotFound && std::fs::symlink_metadata(root.join(USAGE_SET_ASIDE)).is_ok() => {
+                UsageRead::Known(ProjectUsage::restarted(Self::restarted_attempt(&root.join(USAGE_FILE), &root.join(USAGE_SET_ASIDE))))
+            }
+            Err(e) if e.code == ErrorCode::NotFound => UsageRead::None,
+            Err(_) => UsageRead::Unreadable,
+            Ok(bytes) => read_usage(&bytes).map_or(UsageRead::Unreadable, UsageRead::Known),
+        }
+    }
+
+    /// The attempt the saved latest-run tally belongs to, for matching a live UI tally to it.
+    /// `None` when there is no tally, or one from before attempt ids were kept.
+    pub fn last_run_attempt(&self) -> Option<u64> {
+        self.last_run.as_ref().map(|run| run.attempt).filter(|attempt| *attempt != 0)
+    }
+
+    /// Change the saved usage (the run's job). A file from a newer Craft Anything, or one that
+    /// can't be read, is left alone: writing over it would lose what it counted. Returns the
+    /// attempt of the saved latest-run tally, if it has one.
+    pub fn update(root: &Path, f: impl FnOnce(&mut ProjectUsage)) -> Result<Option<u64>, ToolError> {
         let _updating = USAGE_UPDATE.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut u = ProjectUsage::load(root);
+        let _saving = lock_usage(root)?;
+        let Some(mut u) = ProjectUsage::read(root).known() else {
+            return Err(ToolError::invalid(format!("{USAGE_FILE} couldn't be read, so it isn't changed."))
+                .with_remediation(format!("Set it aside and start counting again with {}.", crate::tools::project_tools::USAGE_RESET_TOOL)));
+        };
         if u.version > USAGE_VERSION {
             return Err(ToolError::unsupported(format!("{USAGE_FILE} was written by a newer Craft Anything, so it isn't changed.")));
         }
+        // A closure may clear the tally (a new attempt does), so raise the highest id it had before
+        // it runs: the next attempt must follow it, not reuse an id a cleared tally can't show.
+        let before = u.last_run_attempt().unwrap_or(0);
+        u.last_attempt = u.last_attempt.max(before);
         f(&mut u);
+        u.last_attempt = u.last_attempt.max(u.last_run_attempt().unwrap_or(0));
         u.version = USAGE_VERSION;
         let json = serde_json::to_vec_pretty(&u).map_err(|e| ToolError::internal(e.to_string()))?;
-        write_atomic(&root.join(USAGE_FILE), &json)
+        write_atomic(&root.join(USAGE_FILE), &json)?;
+        Ok(u.last_run_attempt())
+    }
+
+    /// Set an unreadable usage.json aside as [`USAGE_SET_ASIDE`] and start counting again, so the
+    /// project's runs are counted once more. A readable file is never replaced. The new record is
+    /// `restarted`, and its token counts are lower bounds, since what the old one held isn't known.
+    pub fn reset(root: &Path) -> Result<PathBuf, ToolError> {
+        ProjectUsage::reset_linking(root, &|from, to| std::fs::hard_link(from, to))
+    }
+
+    /// `reset`, with the way the record is linked given as a parameter, so a test can make linking
+    /// fail without needing a drive that can't link.
+    fn reset_linking(root: &Path, link: &dyn Fn(&Path, &Path) -> std::io::Result<()>) -> Result<PathBuf, ToolError> {
+        let _updating = USAGE_UPDATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let _saving = lock_usage(root)?;
+        if !ProjectUsage::read(root).is_unreadable() {
+            return Err(ToolError::invalid(format!("{USAGE_FILE} can be read, so it isn't set aside.")));
+        }
+        let (usage, aside) = (root.join(USAGE_FILE), root.join(USAGE_SET_ASIDE));
+        let already = || {
+            ToolError::invalid(format!("{USAGE_SET_ASIDE} is already there from an earlier record, so this one isn't set aside over it."))
+                .with_remediation(format!("Move {USAGE_SET_ASIDE} out of the project folder, then try again."))
+        };
+        // An earlier set-aside record is the only copy of what it held, and another Craft Anything
+        // may be setting this one aside too: a hard link is made only where nothing is, so neither
+        // ever replaces it (a rename would, on Unix). On a drive without hard links a copy is made
+        // the same way. The new record then replaces usage.json.
+        let set_aside = match link(&usage, &aside) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+            Err(_) if std::fs::symlink_metadata(&usage).is_ok_and(|m| m.is_file()) => copy_new(&usage, &aside),
+            // Anything else in its place (a folder) can't be copied: checked, then moved. It holds
+            // no record, and on Unix a folder isn't renamed over a file.
+            Err(_) if std::fs::symlink_metadata(&aside).is_ok() => Err(std::io::ErrorKind::AlreadyExists.into()),
+            Err(_) => std::fs::rename(&usage, &aside),
+            Ok(()) => Ok(()),
+        };
+        match set_aside {
+            Ok(()) => {}
+            // An earlier reset stopped after setting this same record aside: it carries on.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && same_bytes(&usage, &aside) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(already()),
+            Err(e) => return Err(ToolError::io(usage.display(), e)),
+        }
+        let json =
+            serde_json::to_vec_pretty(&ProjectUsage::restarted(Self::restarted_attempt(&usage, &aside))).map_err(|e| ToolError::internal(e.to_string()))?;
+        write_atomic(&usage, &json)?;
+        Ok(aside)
+    }
+
+    /// A record counted again from now: earlier use isn't in it, so its tokens are a lower bound.
+    fn restarted(last_attempt: u64) -> ProjectUsage {
+        ProjectUsage { version: USAGE_VERSION, tokens_incomplete: true, restarted: true, last_attempt, ..ProjectUsage::default() }
+    }
+
+    /// A fresh attempt floor for a restarted record: the ids the old record and its set-aside
+    /// predecessor showed, and the current time in milliseconds. The time makes a reset in another
+    /// process move the ids forward even when the old record can't be parsed, so a stale live tally
+    /// can't match a new attempt.
+    fn restarted_attempt(usage: &Path, aside: &Path) -> u64 {
+        let id = |path: &Path| {
+            read_file_capped(path, MAX_USAGE_BYTES).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).map_or(0, |doc| {
+                doc.get("last_attempt")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .max(doc.get("last_run").and_then(|run| run.get("attempt")).and_then(Value::as_u64).unwrap_or(0))
+            })
+        };
+        id(usage).max(id(aside)).max(now_ms()).max(1)
     }
 
     /// One agent turn's tokens and reported cost (a price that isn't a sensible number is skipped).
@@ -640,6 +1230,34 @@ impl ProjectUsage {
             }
             self.priced = true;
         }
+    }
+
+    /// One agent turn of the build run (the builder's or the extractor's): add it to the project
+    /// totals and to the latest run, which is what Try again shows. `first_turn` replaces any
+    /// earlier run's tally in this same update, so a failed reset cannot make this run's turns
+    /// append to the previous one. A question's cost goes through [`ProjectUsage::add_turn`]
+    /// instead, so it never changes the build run's line.
+    pub fn add_run_turn(&mut self, input: u64, output: u64, tokens_unknown: bool, cost_usd: Option<f64>, estimate: bool, first_turn: bool) {
+        self.tokens_incomplete |= tokens_unknown;
+        self.add_turn(input, output, cost_usd, estimate);
+        if first_turn {
+            self.last_run = None;
+        }
+        self.run_tally().add_turn(input, output, tokens_unknown, cost_usd, estimate);
+    }
+
+    /// The latest run's tally, starting it with the next attempt id when it doesn't have one yet.
+    /// Every save in one attempt finds the same id; a new attempt's first turn gets a new one.
+    pub fn run_tally(&mut self) -> &mut RunUsage {
+        let run = self.last_run.get_or_insert_with(RunUsage::default);
+        if run.attempt == 0 {
+            self.last_attempt = self.last_attempt.saturating_add(1);
+            run.attempt = self.last_attempt;
+        } else {
+            // A tally installed directly (a hand edit or a test) mustn't push the next id back.
+            self.last_attempt = self.last_attempt.max(run.attempt);
+        }
+        run
     }
 
     /// The part of the cost that is a coding agent's estimate rather than a key's charge.
@@ -660,6 +1278,53 @@ impl ProjectUsage {
 pub struct Workspace {
     pub root: PathBuf,
     pub manifest: Manifest,
+}
+
+/// Take [`MANIFEST_LOCK`], waiting a moment for another save. The returned file holds the lock;
+/// dropping it releases it. Every caller keeps it from reading the manifest to writing it.
+fn lock_manifest(root: &Path) -> Result<std::fs::File, ToolError> {
+    crate::inbox::ensure_dir(root)?;
+    let path = root.join(MANIFEST_LOCK);
+    let file = craft_anything_platform::fs::open_lock_file(&path, true)?;
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < MANIFEST_LOCK_WAIT => std::thread::sleep(MANIFEST_LOCK_POLL),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(ToolError::new(ErrorCode::TimedOut, "Another writer is saving this project.")
+                    .with_remediation("Try again in a moment. Your change wasn't saved."));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(ToolError::io(path.display(), error)),
+        }
+    }
+}
+
+/// Take [`USAGE_LOCK`], waiting a moment for another writer. The returned file holds the lock;
+/// dropping it releases it. Every caller keeps it across reading, changing and replacing
+/// [`USAGE_FILE`], so a writer in another process can't lose the change.
+fn lock_usage(root: &Path) -> Result<std::fs::File, ToolError> {
+    crate::inbox::ensure_dir(root)?;
+    let path = root.join(USAGE_LOCK);
+    let file = craft_anything_platform::fs::open_lock_file(&path, true)?;
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < MANIFEST_LOCK_WAIT => std::thread::sleep(MANIFEST_LOCK_POLL),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(ToolError::new(ErrorCode::TimedOut, "Another writer is saving this project's usage.")
+                    .with_remediation("Try again in a moment. The run keeps those figures for its next save."));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(ToolError::io(path.display(), error)),
+        }
+    }
+}
+
+/// The refusal for a `craft.json` this build must not change.
+fn newer_manifest_error(newer: u32, name: &str) -> ToolError {
+    ToolError::unsupported(format!("{name} was made by a newer Craft Anything (craft.json version {newer}), so this one doesn't change it."))
+        .with_remediation("Update Craft Anything to keep working on this project. Nothing was written.")
 }
 
 /// The absolute form of a project path, for a child that changes into the project folder. An
@@ -684,21 +1349,74 @@ pub fn normalized(path: &Path) -> PathBuf {
     out
 }
 
-/// A folder-name slug: lower-case words joined by dashes, at most 40 characters.
+/// Whether `path` is the `investigation.cany` store inside a build project workspace
+/// (a folder named `investigation.cany` whose parent contains `craft.json`).
+pub fn is_workspace_investigation(path: &Path) -> bool {
+    let norm = normalized(path);
+    norm.file_name().is_some_and(|n| n == "investigation.cany") && norm.parent().is_some_and(|p| p.join(MANIFEST).is_file())
+}
+
+/// A folder-name slug: lower-case words joined by dashes, at most 40 characters. Letters and
+/// digits of any script are kept, so a Thai, Japanese or Russian name keeps its words (a folder
+/// name holds them on every system); a mark drawn on a letter (a Thai tone mark, a combining
+/// accent) stays with it.
 pub fn slug(s: &str) -> String {
     let mut out = String::new();
+    let mut count = 0usize;
+    // Where the last letter with its marks starts: the cut falls between such groups.
+    let mut group = 0usize;
     for c in s.chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c.to_ascii_lowercase());
+        let mark = joins_previous(c) && !out.is_empty() && !out.ends_with('-');
+        if count >= 40 && !mark {
+            break;
+        }
+        if out.len() + c.to_lowercase().map(char::len_utf8).sum::<usize>() > SLUG_BYTES {
+            if mark {
+                out.truncate(group);
+            }
+            break;
+        }
+        if c.is_alphanumeric() || mark {
+            if !mark {
+                group = out.len();
+            }
+            out.extend(c.to_lowercase());
+            count += usize::from(!mark);
         } else if !out.ends_with('-') && !out.is_empty() {
             out.push('-');
-        }
-        if out.len() >= 40 {
-            break;
+            count += 1;
         }
     }
     let out = out.trim_matches('-').to_string();
     if out.is_empty() { "project".into() } else { out }
+}
+
+/// The most bytes a slug holds: a folder name is limited to 255 bytes on common file systems, and
+/// Thai takes three bytes a character, so 40 characters with their marks could pass it. The rest
+/// is room for a `-999` suffix.
+const SLUG_BYTES: usize = 200;
+
+/// A mark drawn on the character before it: combining diacritics, and the Thai vowels and tone
+/// marks written above and below a letter (U+0E31, U+0E34–0E3A, U+0E47–0E4E), some of which
+/// aren't alphanumeric, the Cyrillic, Hebrew and Arabic combining marks, and the Japanese voiced
+/// sound marks (U+3099–309A).
+fn joins_previous(c: char) -> bool {
+    matches!(u32::from(c), 0x0300..=0x036F | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+            | 0x0483..=0x0487 | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7 | 0x064B..=0x065F | 0x0670 | 0x3099..=0x309A)
+}
+
+/// At most `n` characters of `s`, the marks on the last one kept with it.
+fn first_chars(s: &str, n: usize) -> &str {
+    let mut count = 0;
+    for (i, c) in s.char_indices() {
+        if !joins_previous(c) {
+            if count == n {
+                return s[..i].trim_end();
+            }
+            count += 1;
+        }
+    }
+    s
 }
 
 /// A short name from a request and target: the site's host, the file's stem, or the first words.
@@ -709,13 +1427,21 @@ pub fn suggest_name(request: &str, target: &TargetRef) -> String {
             host.trim_start_matches("www.").to_string()
         }
         TargetRef::Local { path } => path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-        TargetRef::None => request.split_whitespace().take(5).collect::<Vec<_>>().join(" "),
+        // The first five words, and at most 40 characters: Thai and Japanese have no spaces
+        // between words, so a whole request would otherwise be one "word".
+        TargetRef::None => first_chars(&request.split_whitespace().take(5).collect::<Vec<_>>().join(" "), 40).to_string(),
     }
 }
 
 impl Workspace {
     /// Create a new workspace folder under `projects_dir` (a fresh, unique folder).
     pub fn create(projects_dir: &Path, name: &str, request: &str, target: TargetRef) -> Result<Workspace, ToolError> {
+        Workspace::create_with(projects_dir, name, request, target, |_| {})
+    }
+
+    /// [`Workspace::create`], with `init` filling in what the project starts with before its first
+    /// save, so a project on disk never lacks them (a second save could fail and leave it without).
+    pub fn create_with(projects_dir: &Path, name: &str, request: &str, target: TargetRef, init: impl FnOnce(&mut Manifest)) -> Result<Workspace, ToolError> {
         std::fs::create_dir_all(projects_dir).map_err(|e| ToolError::io(projects_dir.display(), e))?;
         let base = slug(name);
         let mut root = projects_dir.join(&base);
@@ -728,7 +1454,9 @@ impl Workspace {
             root = projects_dir.join(format!("{base}-{n}"));
             n += 1;
         }
-        let ws = Workspace { root, manifest: Manifest::new(name, request, target) };
+        let mut manifest = Manifest::new(name, request, target);
+        init(&mut manifest);
+        let ws = Workspace { root, manifest };
         ws.save()?;
         Ok(ws)
     }
@@ -768,15 +1496,29 @@ impl Workspace {
         // Ready stays ready; anything else can carry on (with a new conversation).
         copy.manifest.status = if m.status == Status::Ready { Status::Ready } else { Status::Stopped };
         copy.save()?;
-        let (budget, generate, builder, allowed, questions, approvals) =
-            (m.asset_budget_usd, m.generate_assets, m.builder.clone(), m.allowed_actions.clone(), m.questions, m.approvals.clone());
+        let (budget, build_budget, command_limit, generate, builder, allowed, questions, approvals) = (
+            m.asset_budget_usd,
+            m.build_budget_usd,
+            m.command_limit_minutes,
+            m.generate_assets,
+            m.builder.clone(),
+            m.allowed_actions.clone(),
+            m.questions,
+            m.approvals.clone(),
+        );
+        let disk = Workspace::open(&self.root)?.manifest;
+        let (language, stage) = (disk.website_language, disk.build_stage);
         copy.set_person(|c| {
             c.asset_budget_usd = budget;
+            c.build_budget_usd = build_budget;
+            c.command_limit_minutes = command_limit;
             c.generate_assets = generate;
             c.builder = builder;
             c.allowed_actions = allowed;
             c.questions = questions;
             c.approvals = approvals;
+            c.website_language = language;
+            c.build_stage = stage;
         })?;
         Ok(copy)
     }
@@ -815,7 +1557,20 @@ impl Workspace {
     /// them. A folder that's already a project, or that has something named like a file Craft
     /// Anything keeps there, is refused, so nothing of theirs is ever replaced.
     pub fn create_at(folder: &Path, name: &str, request: &str, target: TargetRef, existing: Option<ExistingFiles>) -> Result<Workspace, ToolError> {
+        Workspace::create_at_with(folder, name, request, target, existing, |_| {})
+    }
+
+    /// [`Workspace::create_at`], with `init` as in [`Workspace::create_with`].
+    pub fn create_at_with(
+        folder: &Path,
+        name: &str,
+        request: &str,
+        target: TargetRef,
+        existing: Option<ExistingFiles>,
+        init: impl FnOnce(&mut Manifest),
+    ) -> Result<Workspace, ToolError> {
         let mut manifest = Manifest::new(name, request, target);
+        init(&mut manifest);
         match folder_state(folder)? {
             FolderState::Empty => std::fs::create_dir_all(folder).map_err(|e| ToolError::io(folder.display(), e))?,
             FolderState::Project => {
@@ -868,36 +1623,89 @@ impl Workspace {
 
     /// Save the manifest. The fields the person owns (see [`Workspace::set_person`]) are kept as
     /// they are on disk, so a writer holding an older copy (a run that started before the person
-    /// raised the budget) can't undo their change.
+    /// raised the budget) can't undo their change. The read and the write happen under
+    /// [`MANIFEST_LOCK`], so no save from another process can land between them and be lost.
     pub fn save(&self) -> Result<(), ToolError> {
+        self.refuse_read_only()?;
+        let _lock = lock_manifest(&self.root)?;
         let mut m = self.manifest.clone();
-        if let Ok(disk) = Workspace::open(&self.root) {
-            m.take_person_fields(&disk.manifest);
+        if let Some(disk) = self.saved_now()? {
+            m.take_person_fields(&disk);
         }
-        self.write_manifest(&m)
+        self.write_manifest_locked(&m)
     }
 
     /// Change the fields the person owns (the asset budget, whether assets are generated, the
     /// actions always allowed): start from what's on disk, apply `f` and save. This is the only
-    /// way they change.
+    /// way they change. The read, `f` and the write happen under [`MANIFEST_LOCK`], so what `f`
+    /// decides on is still what's saved when another process is saving too. `f` must not save the
+    /// manifest itself: the lock is already held.
     pub fn set_person(&mut self, f: impl FnOnce(&mut Manifest)) -> Result<(), ToolError> {
-        if let Ok(disk) = Workspace::open(&self.root) {
-            self.manifest.take_person_fields(&disk.manifest);
+        self.refuse_read_only()?;
+        let _lock = lock_manifest(&self.root)?;
+        if let Some(disk) = self.saved_now()? {
+            self.manifest.take_person_fields(&disk);
         }
         f(&mut self.manifest);
-        self.write_manifest(&self.manifest)
+        self.write_manifest_locked(&self.manifest)
     }
 
-    fn write_manifest(&self, m: &Manifest) -> Result<(), ToolError> {
-        if self.is_read_only() {
-            return Err(ToolError::unsupported(format!(
-                "{} was made by a newer Craft Anything (craft.json version {}), so this one doesn't change it.",
-                self.manifest.name, self.manifest.version
-            ))
-            .with_remediation("Update Craft Anything to keep working on this project. Nothing was written."));
+    /// As [`Workspace::set_person`], but `f` sees the person's fields as saved now and may refuse
+    /// the change (nothing is written then). A check of what may change belongs here, not on an
+    /// earlier read: the person may have saved since. A project file that can't be read now is an
+    /// error here, so `f` never decides on this copy's older values.
+    pub fn try_set_person(&mut self, f: impl FnOnce(&mut Manifest) -> Result<(), ToolError>) -> Result<(), ToolError> {
+        self.refuse_read_only()?;
+        let _lock = lock_manifest(&self.root)?;
+        let disk = Workspace::open(&self.root)?;
+        self.manifest.take_person_fields(&disk.manifest);
+        f(&mut self.manifest)?;
+        self.write_manifest_locked(&self.manifest)
+    }
+
+    /// The project file as saved now, the caller holding [`MANIFEST_LOCK`]; none when there is no
+    /// file yet (a project being made). One that is there but can't be read is an error: the
+    /// person's fields in it aren't known, so this copy's older ones are never written over it
+    /// (#2881).
+    fn saved_now(&self) -> Result<Option<Manifest>, ToolError> {
+        match Workspace::open(&self.root) {
+            Ok(disk) => Ok(Some(disk.manifest)),
+            Err(e) if e.code == ErrorCode::NotFound => Ok(None),
+            Err(e) => Err(e.with_remediation("Nothing was written. Put the project file right, or restore it from a copy, then try again.")),
+        }
+    }
+
+    /// The version of the copy read here and the one on disk: saving is refused when either is
+    /// newer than this build understands. This is checked again under [`MANIFEST_LOCK`]; checking
+    /// first keeps a project already known to be read-only from gaining a lock file.
+    fn refuse_read_only(&self) -> Result<(), ToolError> {
+        let newer = self.manifest.version.max(self.version_on_disk());
+        if newer > MANIFEST_VERSION {
+            return Err(newer_manifest_error(newer, &self.manifest.name));
+        }
+        Ok(())
+    }
+
+    /// Write `m`, the caller holding [`MANIFEST_LOCK`], so the version read here is still the one
+    /// on disk when the write lands.
+    fn write_manifest_locked(&self, m: &Manifest) -> Result<(), ToolError> {
+        let newer = m.version.max(self.version_on_disk());
+        if newer > MANIFEST_VERSION {
+            return Err(newer_manifest_error(newer, &self.manifest.name));
         }
         let bytes = serde_json::to_vec_pretty(m).map_err(|e| ToolError::internal(e.to_string()))?;
         write_atomic(&self.root.join(MANIFEST), &bytes)
+    }
+
+    /// The version of the `craft.json` on disk now (0 when it can't be read). A newer build running
+    /// at the same time may have brought the file forward since this copy was read, and a save from
+    /// this copy would drop the fields it added (review of #2099).
+    fn version_on_disk(&self) -> u32 {
+        std::fs::read(self.root.join(MANIFEST))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|d| d.get("version")?.as_u64())
+            .map_or(0, |v| u32::try_from(v).unwrap_or(u32::MAX))
     }
 
     /// Set the status and note, and save.
@@ -953,9 +1761,9 @@ impl Workspace {
         std::fs::read(self.root.join(ASSETS)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
-    /// What the builds have taken and used so far.
-    pub fn usage(&self) -> ProjectUsage {
-        ProjectUsage::load(&self.root)
+    /// What the builds have taken and used so far, or that it can't be known.
+    pub fn usage(&self) -> UsageRead {
+        ProjectUsage::read(&self.root)
     }
 
     /// What generated assets have cost so far.
@@ -972,15 +1780,18 @@ impl Workspace {
         write_atomic(&self.root.join(ASSETS), &json)
     }
 
-    /// Pictures attached to messages (what the person wants changed), kept apart from the
-    /// pictures of the original.
+    /// Pictures and videos attached to messages (what the person wants changed), kept apart
+    /// from the pictures of the original.
     pub fn attachments_dir(&self) -> PathBuf {
         self.root.join("attachments")
     }
 
-    /// Copy a message's pictures into attachments/. Returns where each one went.
+    /// Copy a message's pictures and videos into attachments/ (picture-N.ext, video-N.ext).
+    /// Returns where each one went. Other files are skipped. All or nothing: a file over its
+    /// kind's limit (by its size, or by what is read from it) or a failed copy leaves
+    /// attachments/ as it was.
     pub fn add_attachments(&self, files: &[PathBuf]) -> Result<Vec<PathBuf>, ToolError> {
-        copy_pictures(&self.attachments_dir(), files)
+        copy_attachments(&self.attachments_dir(), files, &mut |p| open_regular_file(p).map(|(f, _)| Box::new(f) as Box<dyn std::io::Read>))
     }
     pub fn checks_dir(&self) -> PathBuf {
         self.root.join("checks")
@@ -1042,9 +1853,12 @@ pub const AGENT_SESSION_FILE: &str = "agent-session.jsonl";
 /// mustn't already have any of them.
 pub const OWN_NAMES: &[&str] = &[
     MANIFEST,
+    GHIDRA_STOPPED,
+    GHIDRA_STOP_LOCK,
     crate::feed::FEED_FILE,
     crate::questions::QUESTIONS_FILE,
     USAGE_FILE,
+    USAGE_SET_ASIDE,
     ACTIVITY_LOG,
     ACTIVITY_LOG_OLD,
     ASSETS,
@@ -1313,12 +2127,8 @@ fn pictures_in(dir: &Path) -> Vec<PathBuf> {
 fn copy_pictures(dir: &Path, files: &[PathBuf]) -> Result<Vec<PathBuf>, ToolError> {
     // Check the whole list first: a mixed add must not leave the valid pictures half-copied when
     // one is too large.
-    for f in files {
-        if picture_too_large(f) {
-            let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.display().to_string());
-            return Err(ToolError::new(ErrorCode::OverLimit, format!("{name} can't be attached: a message takes pictures up to 20 MB."))
-                .with_remediation("Attach a smaller picture, or save it as a JPEG."));
-        }
+    if let Some(f) = files.iter().find(|f| picture_too_large(f)) {
+        return Err(attachment_refusal(f));
     }
     std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
     let mut next = pictures_in(dir).iter().map(|p| picture_number(p)).max().unwrap_or(0);
@@ -1371,6 +2181,224 @@ pub fn picture_too_large(p: &Path) -> bool {
 /// size, so not while drawing.
 pub fn attachable_picture(p: &Path) -> bool {
     is_picture(p) && p.metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_PICTURE_BYTES)
+}
+
+/// Video types a message can carry. The builder gets the file itself, not pictures of its frames
+/// (nothing here decodes video).
+pub fn is_video(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["mp4", "webm", "mov"].contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// The largest video a message sends ([`Workspace::add_attachments`] refuses bigger files).
+pub const MAX_VIDEO_BYTES: u64 = 100 * 1024 * 1024;
+
+/// What a message's attachment is, by its name: a picture the builder can look at, or a video it
+/// gets as a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Picture,
+    Video,
+}
+
+impl AttachmentKind {
+    /// The largest file of this kind a message takes.
+    pub fn max_bytes(self) -> u64 {
+        match self {
+            AttachmentKind::Picture => MAX_PICTURE_BYTES,
+            AttachmentKind::Video => MAX_VIDEO_BYTES,
+        }
+    }
+}
+
+/// A picture or a video, by its name; `None` for anything a message can't carry.
+pub fn attachment_kind(p: &Path) -> Option<AttachmentKind> {
+    if is_picture(p) {
+        Some(AttachmentKind::Picture)
+    } else if is_video(p) {
+        Some(AttachmentKind::Video)
+    } else {
+        None
+    }
+}
+
+/// Whether a message can carry this kind of file (a picture or a video), by its name.
+pub fn is_attachment(p: &Path) -> bool {
+    attachment_kind(p).is_some()
+}
+
+/// Whether `p` is a video larger than a message can take. Reads its size, so not while drawing.
+pub fn video_too_large(p: &Path) -> bool {
+    is_video(p) && p.metadata().is_ok_and(|m| m.is_file() && m.len() > MAX_VIDEO_BYTES)
+}
+
+/// A video file a message can take: a video ([`is_video`]) of at most 100 MB. Reads its size, so
+/// not while drawing.
+pub fn attachable_video(p: &Path) -> bool {
+    is_video(p) && p.metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_VIDEO_BYTES)
+}
+
+/// Whether `p` is a picture or video larger than a message takes. Reads its size, so not while
+/// drawing.
+pub fn attachment_too_large(p: &Path) -> bool {
+    picture_too_large(p) || video_too_large(p)
+}
+
+/// The refusal for an attachment over its kind's limit, naming the file and the limit.
+fn attachment_refusal(p: &Path) -> ToolError {
+    attachment_refusal_as(p, if is_video(p) { AttachmentKind::Video } else { AttachmentKind::Picture })
+}
+
+/// [`attachment_refusal`] for a file whose kind is already known.
+fn attachment_refusal_as(p: &Path, kind: AttachmentKind) -> ToolError {
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+    if kind == AttachmentKind::Video {
+        ToolError::new(ErrorCode::OverLimit, format!("{name} can't be attached: a message takes videos up to 100 MB."))
+            .with_remediation("Attach a shorter clip, or save it at a lower resolution.")
+    } else {
+        ToolError::new(ErrorCode::OverLimit, format!("{name} can't be attached: a message takes pictures up to 20 MB."))
+            .with_remediation("Attach a smaller picture, or save it as a JPEG.")
+    }
+}
+
+/// Opens an attachment for reading ([`Workspace::add_attachments`] opens the file itself; tests
+/// put a stand-in reader there).
+type OpenAttachment<'a> = dyn FnMut(&Path) -> Result<Box<dyn std::io::Read>, ToolError> + 'a;
+
+/// Copy a message's pictures and videos into `dir` as picture-N.ext and video-N.ext, numbering on
+/// from what's there, in the order given; other files are skipped. All or nothing: each file is
+/// first copied to a temporary name in `dir`, read no further than its kind's limit (the file can
+/// grow after its size was checked), and only once every copy has worked are they renamed.
+/// On any failure what this call wrote is removed.
+fn copy_attachments(dir: &Path, files: &[PathBuf], open: &mut OpenAttachment) -> Result<Vec<PathBuf>, ToolError> {
+    // Refuse a file that is already too large before anything is written, by name.
+    if let Some(f) = files.iter().find(|f| attachment_too_large(f)) {
+        return Err(attachment_refusal(f));
+    }
+    let wanted: Vec<(&PathBuf, AttachmentKind)> =
+        files.iter().filter_map(|f| attachment_kind(f).map(|k| (f, k))).filter(|(f, _)| f.metadata().is_ok_and(|m| m.is_file())).collect();
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
+    let mut next_picture = pictures_in(dir).iter().map(|p| picture_number(p)).max().unwrap_or(0);
+    let mut next_video = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| video_number(&e.path())).max().unwrap_or(0);
+    let mut staged = Staged::default();
+    for (f, kind) in wanted {
+        let (prefix, next, fallback) = match kind {
+            AttachmentKind::Picture => ("picture", &mut next_picture, "png"),
+            AttachmentKind::Video => ("video", &mut next_video, "mp4"),
+        };
+        *next = next.saturating_add(1);
+        let ext = f.extension().and_then(|e| e.to_str()).unwrap_or(fallback).to_ascii_lowercase();
+        let to = dir.join(format!("{prefix}-{next}.{ext}"));
+        let tmp = staged.reserve(dir)?;
+        copy_capped(open(f)?, &tmp.1, f, kind)?;
+        staged.files.push((tmp.0, to));
+        staged.pending = None;
+    }
+    staged.commit()
+}
+
+/// N in `video-N.ext`, for numbering.
+fn video_number(p: &Path) -> Option<u32> {
+    p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("video-")).and_then(|n| n.parse().ok())
+}
+
+/// Copy `from` into the temporary file `to`, reading at most one byte past `kind`'s limit: a file
+/// that turns out larger than its size said is refused like one that was too large to begin with.
+fn copy_capped(from: Box<dyn std::io::Read>, mut to: &std::fs::File, source: &Path, kind: AttachmentKind) -> Result<(), ToolError> {
+    use std::io::Read as _;
+    let max = kind.max_bytes();
+    let copied = std::io::copy(&mut from.take(max.saturating_add(1)), &mut to).map_err(|e| ToolError::io(source.display(), e))?;
+    if copied > max {
+        return Err(attachment_refusal_as(source, kind));
+    }
+    to.sync_all().map_err(|e| ToolError::io(source.display(), e))
+}
+
+/// The copies a call has written so far: temporary files and the names they get once every copy
+/// has worked. Dropping it before [`Staged::commit`] removes them, so a failure leaves nothing.
+#[derive(Default)]
+struct Staged {
+    /// (temporary file, final name), in the order attached.
+    files: Vec<(PathBuf, PathBuf)>,
+    /// Renamed already, removed again if a later rename fails.
+    done: Vec<PathBuf>,
+    /// The temporary file being written, not yet in `files`.
+    pending: Option<PathBuf>,
+}
+
+impl Staged {
+    /// A new, empty temporary file in `dir`, under a name no attachment has (starts with a dot).
+    fn reserve(&mut self, dir: &Path) -> Result<(PathBuf, std::fs::File), ToolError> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        for _ in 0..64 {
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = dir.join(format!(".attaching-{}-{n}", std::process::id()));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(file) => {
+                    self.pending = Some(tmp.clone());
+                    return Ok((tmp, file));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(ToolError::io(tmp.display(), e)),
+            }
+        }
+        Err(ToolError::io(dir.display(), std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not reserve an unused temporary file")))
+    }
+
+    /// Give every copy its name. If one rename fails, the ones already renamed are removed too.
+    fn commit(mut self) -> Result<Vec<PathBuf>, ToolError> {
+        while !self.files.is_empty() {
+            let (tmp, to) = self.files.remove(0);
+            self.pending = Some(tmp.clone());
+            if to.exists() {
+                return Err(ToolError::io(to.display(), std::io::Error::new(std::io::ErrorKind::AlreadyExists, "another attachment took this name")));
+            }
+            std::fs::rename(&tmp, &to).map_err(|e| ToolError::io(to.display(), e))?;
+            self.pending = None;
+            self.done.push(to);
+        }
+        Ok(std::mem::take(&mut self.done))
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let left = self.files.iter().map(|(tmp, _)| tmp).chain(&self.done).chain(&self.pending);
+        for p in left {
+            if let Err(e) = std::fs::remove_file(p)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!("couldn't remove {} after a failed attach: {e}", p.display());
+            }
+        }
+    }
+}
+
+/// What the builder is told after a message's text: where its pictures are, so it opens them,
+/// and where its videos are, said plainly to be files and not frames.
+pub fn with_attachments(text: &str, files: &[PathBuf], root: &Path) -> String {
+    let list = |kind: AttachmentKind| {
+        files
+            .iter()
+            .filter(|p| attachment_kind(p) == Some(kind))
+            .map(|p| p.strip_prefix(root).unwrap_or(p).display().to_string().replace('\\', "/"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (pictures, videos) = (list(AttachmentKind::Picture), list(AttachmentKind::Video));
+    let mut out = text.to_string();
+    if !pictures.is_empty() {
+        out.push_str(&format!("\n\nAttached pictures: {pictures}. Open each one with the Read tool; they show what the person means."));
+    }
+    if !videos.is_empty() {
+        out.push_str(&format!(
+            "\n\nAttached videos: {videos}. These are video files: you get the file, not pictures of its frames. \
+             Watch one only if your tools can play video; otherwise work from the message, and say that you couldn't watch it."
+        ));
+    }
+    out
 }
 
 /// Where pictures pasted from the clipboard wait until their message is sent: this person's own
@@ -1490,6 +2518,159 @@ mod tests {
     }
 
     #[test]
+    fn a_message_takes_mp4_webm_and_mov_videos_up_to_100_mb() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, len: u64| {
+            let p = dir.path().join(name);
+            std::fs::File::create(&p).unwrap().set_len(len).unwrap();
+            p
+        };
+        let (mp4, webm, mov) = (file("a.mp4", 10), file("b.WEBM", 10), file("c.Mov", 10));
+        let exact = file("exact.mp4", MAX_VIDEO_BYTES);
+        let big = file("big.mp4", MAX_VIDEO_BYTES + 1);
+        for yes in [&mp4, &webm, &mov, &exact] {
+            assert!(attachable_video(yes), "{}", yes.display());
+            assert_eq!(attachment_kind(yes), Some(AttachmentKind::Video));
+        }
+        for other in [file("d.mkv", 10), file("e.avi", 10), file("f.txt", 10)] {
+            assert_eq!(attachment_kind(&other), None, "{}", other.display());
+            assert!(!attachable_video(&other));
+        }
+        assert_eq!(attachment_kind(&file("g.png", 10)), Some(AttachmentKind::Picture));
+        assert!(video_too_large(&big) && attachment_too_large(&big));
+        assert!(!attachable_video(&big));
+        assert!(!video_too_large(&exact), "exactly 100 MB is allowed");
+        // A video's limit isn't a picture's: 30 MB is fine for a video.
+        let mid = file("mid.mov", 30 * 1024 * 1024);
+        assert!(!attachment_too_large(&mid));
+        assert!(attachment_too_large(&file("mid.png", 30 * 1024 * 1024)));
+    }
+
+    #[test]
+    fn a_messages_videos_are_kept_in_attachments_beside_its_pictures() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "App", "Make it", TargetRef::None).unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for f in ["bug.MP4", "look.png", "again.webm", "notes.txt"] {
+            std::fs::write(src.join(f), "x").unwrap();
+        }
+        let files: Vec<PathBuf> = ["bug.MP4", "look.png", "notes.txt", "again.webm"].iter().map(|f| src.join(f)).collect();
+        let got = ws.add_attachments(&files).unwrap();
+        let a = ws.attachments_dir();
+        assert_eq!(got, vec![a.join("video-1.mp4"), a.join("picture-1.png"), a.join("video-2.webm")], "in the order attached");
+        assert!(got.iter().all(|p| p.is_file()));
+        // A second message numbers on.
+        assert_eq!(ws.add_attachments(&[src.join("again.webm")]).unwrap(), vec![a.join("video-3.webm")]);
+
+        // A video over 100 MB refuses the whole message before its picture is copied.
+        let big = src.join("long.mov");
+        std::fs::File::create(&big).unwrap().set_len(MAX_VIDEO_BYTES + 1).unwrap();
+        let err = ws.add_attachments(&[src.join("look.png"), big]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::OverLimit, "{err:?}");
+        assert!(err.message.contains("long.mov") && err.message.contains("videos up to 100 MB"), "{}", err.message);
+        assert!(!a.join("picture-2.png").exists(), "nothing is copied before the refusal");
+    }
+
+    /// Every name in `dir`, temporary copies included.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_video_that_grows_past_100_mb_after_its_size_check_is_refused_while_copying() {
+        let dir = tempfile::tempdir().unwrap();
+        let attachments = dir.path().join("attachments");
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let (pic, vid) = (src.join("look.png"), src.join("clip.mp4"));
+        std::fs::write(&pic, "x").unwrap();
+        std::fs::write(&vid, "small").unwrap();
+        assert!(!attachment_too_large(&vid), "it passes the size check");
+        // Between the check and the copy, the video grows to one byte over the limit.
+        let mut open = |p: &Path| {
+            if p == vid {
+                std::fs::OpenOptions::new().write(true).open(p).unwrap().set_len(MAX_VIDEO_BYTES + 1).unwrap();
+            }
+            open_regular_file(p).map(|(f, _)| Box::new(f) as Box<dyn std::io::Read>)
+        };
+        let err = copy_attachments(&attachments, &[pic.clone(), vid.clone()], &mut open).unwrap_err();
+        assert_eq!(err.code, ErrorCode::OverLimit, "{err:?}");
+        assert!(err.message.contains("clip.mp4") && err.message.contains("videos up to 100 MB"), "{}", err.message);
+        assert_eq!(names_in(&attachments), Vec::<String>::new(), "neither the picture nor a part of the video is kept");
+
+        // Exactly the limit is still copied whole.
+        std::fs::OpenOptions::new().write(true).open(&vid).unwrap().set_len(MAX_VIDEO_BYTES).unwrap();
+        let mut open = |p: &Path| open_regular_file(p).map(|(f, _)| Box::new(f) as Box<dyn std::io::Read>);
+        let got = copy_attachments(&attachments, &[vid], &mut open).unwrap();
+        assert_eq!(got, vec![attachments.join("video-1.mp4")]);
+        assert_eq!(std::fs::metadata(&got[0]).unwrap().len(), MAX_VIDEO_BYTES);
+        assert_eq!(names_in(&attachments), ["video-1.mp4"]);
+    }
+
+    /// Gives a few bytes, then fails, as a disk or a network share can partway through a read.
+    struct FailsPartway(bool);
+
+    impl std::io::Read for FailsPartway {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                return Err(std::io::Error::other("the drive went away"));
+            }
+            let n = buf.len().min(3);
+            buf[..n].fill(b'x');
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_failure_on_the_second_file_leaves_attachments_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "App", "Make it", TargetRef::None).unwrap();
+        let a = ws.attachments_dir();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for f in ["one.png", "two.mp4", "three.png"] {
+            std::fs::write(src.join(f), "x").unwrap();
+        }
+        // An earlier message's picture stays.
+        assert_eq!(ws.add_attachments(&[src.join("one.png")]).unwrap(), vec![a.join("picture-1.png")]);
+
+        let files: Vec<PathBuf> = ["one.png", "two.mp4", "three.png"].iter().map(|f| src.join(f)).collect();
+        let mut opened = 0;
+        let mut open = |p: &Path| -> Result<Box<dyn std::io::Read>, ToolError> {
+            opened += 1;
+            if opened == 2 { Ok(Box::new(FailsPartway(false))) } else { open_regular_file(p).map(|(f, _)| Box::new(f) as Box<dyn std::io::Read>) }
+        };
+        let err = copy_attachments(&a, &files, &mut open).unwrap_err();
+        assert_eq!(err.code, ErrorCode::FileError, "{err:?}");
+        assert!(err.message.contains("two.mp4"), "the error names the file: {}", err.message);
+        assert_eq!(opened, 2, "the third file isn't read after the second failed");
+        assert_eq!(names_in(&a), ["picture-1.png"], "the first file's copy and the second's partial copy are gone");
+
+        // Sent again once it can be read, it numbers on from what's kept.
+        let got = ws.add_attachments(&files).unwrap();
+        assert_eq!(got, vec![a.join("picture-2.png"), a.join("video-1.mp4"), a.join("picture-3.png")]);
+        assert_eq!(names_in(&a), ["picture-1.png", "picture-2.png", "picture-3.png", "video-1.mp4"]);
+    }
+
+    #[test]
+    fn the_builder_is_told_an_attached_video_is_a_file_not_frames() {
+        let root = Path::new("/p");
+        let pic = root.join("attachments/picture-1.png");
+        let vid = root.join("attachments/video-1.mp4");
+        assert_eq!(with_attachments("Fix it", &[], root), "Fix it");
+        let only_pictures = with_attachments("Fix it", std::slice::from_ref(&pic), root);
+        assert_eq!(only_pictures, "Fix it\n\nAttached pictures: attachments/picture-1.png. Open each one with the Read tool; they show what the person means.");
+        let both = with_attachments("Fix it", &[vid.clone(), pic], root);
+        assert!(both.contains("Attached pictures: attachments/picture-1.png."), "{both}");
+        assert!(both.contains("Attached videos: attachments/video-1.mp4."), "{both}");
+        assert!(both.contains("you get the file, not pictures of its frames"), "{both}");
+        assert!(!both.contains("Attached pictures: attachments/video-1.mp4"), "a video isn't listed as a picture: {both}");
+    }
+
+    #[test]
     fn a_picture_is_told_by_its_first_bytes_not_its_name() {
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str, bytes: &[u8]| {
@@ -1541,7 +2722,7 @@ mod tests {
     #[test]
     fn a_projects_usage_adds_up_across_runs_and_a_newer_file_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(ProjectUsage::load(dir.path()), ProjectUsage::default(), "nothing yet");
+        assert_eq!(ProjectUsage::read(dir.path()), UsageRead::None, "nothing yet");
         for cost in [Some(1.25), None, Some(f64::NAN), Some(2.0)] {
             ProjectUsage::update(dir.path(), |u| {
                 u.work_ms += 1_000;
@@ -1549,11 +2730,325 @@ mod tests {
             })
             .unwrap();
         }
-        let u = ProjectUsage::load(dir.path());
+        let u = ProjectUsage::read(dir.path()).known().unwrap();
         assert_eq!((u.version, u.work_ms, u.tokens(), u.cost_usd, u.priced), (USAGE_VERSION, 4_000, 440, 3.25, true));
         std::fs::write(dir.path().join(USAGE_FILE), r#"{"version": 99, "work_ms": 5}"#).unwrap();
         assert!(ProjectUsage::update(dir.path(), |u| u.work_ms = 0).is_err());
-        assert_eq!(ProjectUsage::load(dir.path()).work_ms, 5, "read as far as it's known, never written over");
+        assert_eq!(ProjectUsage::read(dir.path()).known().unwrap().work_ms, 5, "read as far as it's known, never written over");
+    }
+
+    /// The latest run's tally is kept in usage.json, so the Try again line survives a restart; a
+    /// version 2 record has no run to show and comes forward with an empty one.
+    #[test]
+    fn a_usage_record_keeps_the_last_runs_tally() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join(USAGE_FILE),
+            br#"{"version":3,"input_tokens":17,"output_tokens":9,"last_run":{"turns":1,"input_tokens":17,"output_tokens":9,"tokens_incomplete":false,"cost_usd":0.25,"api_billed_usd":0.25,"priced":true,"unpriced":false}}"#,
+        )
+        .unwrap();
+        let v = serde_json::to_value(ProjectUsage::read(root).known().unwrap()).unwrap();
+        assert_eq!((v["last_run"]["turns"].as_u64(), v["last_run"]["attempt"].as_u64()), (Some(1), Some(0)), "a tally from before attempts keeps no id: {v}");
+
+        std::fs::write(root.join(USAGE_FILE), br#"{"version":2,"work_ms":8,"restarted":true}"#).unwrap();
+        let upgraded = ProjectUsage::read(root).known().unwrap();
+        assert_eq!(upgraded.version, USAGE_VERSION);
+        assert!(upgraded.last_run.is_none(), "an older record has no run to show");
+        assert!(upgraded.restarted, "the version 2 field is kept");
+    }
+
+    /// One run keeps its attempt id across every save, and a new attempt gets a new one, so the
+    /// UI can match a live tally to the saved record it belongs to.
+    #[test]
+    fn a_run_keeps_its_attempt_id_across_saves_and_a_new_attempt_gets_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let first =
+            ProjectUsage::update(dir.path(), |u| u.add_run_turn(10, 5, false, Some(0.25), false, true)).unwrap().expect("the first turn starts an attempt");
+        assert_eq!(ProjectUsage::read(dir.path()).known().unwrap().last_run_attempt(), Some(first));
+
+        let same = ProjectUsage::update(dir.path(), |u| u.add_run_turn(7, 2, true, None, false, false)).unwrap();
+        assert_eq!(same, Some(first), "a later turn in the same run keeps its attempt");
+        let question = ProjectUsage::update(dir.path(), |u| u.add_turn(100, 50, Some(0.1), false)).unwrap();
+        assert_eq!(question, Some(first), "a question doesn't start a new attempt");
+
+        let next = ProjectUsage::update(dir.path(), |u| u.add_run_turn(1, 1, false, None, false, true)).unwrap().expect("a new attempt gets an id");
+        assert!(next > first, "a new attempt is distinct: {next} after {first}");
+        let saved = ProjectUsage::read(dir.path()).known().unwrap();
+        assert_eq!(saved.last_attempt, next);
+        assert_eq!(saved.last_run.as_ref().map(|run| (run.attempt, run.turns)), Some((next, 1)));
+    }
+
+    /// A tally installed directly with an id can't make the next attempt go backwards.
+    #[test]
+    fn a_directly_installed_attempt_raises_the_next_id() {
+        let mut u = ProjectUsage { last_run: Some(RunUsage { attempt: 7, ..RunUsage::default() }), ..ProjectUsage::default() };
+        assert_eq!(u.run_tally().attempt, 7);
+        assert_eq!(u.last_attempt, 7);
+        u.last_run = None;
+        assert_eq!(u.run_tally().attempt, 8, "the next attempt follows the installed one");
+    }
+
+    /// Clearing a tally that was installed through `update` keeps the highest id it carried, so a
+    /// later attempt can't reuse one an earlier record showed.
+    #[test]
+    fn clearing_a_tally_installed_through_update_keeps_its_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed =
+            ProjectUsage::update(dir.path(), |u| u.last_run = Some(RunUsage { attempt: 7, ..RunUsage::default() })).unwrap().expect("the installed attempt");
+        assert_eq!(installed, 7);
+
+        ProjectUsage::update(dir.path(), |u| u.last_run = None).unwrap();
+        let cleared = ProjectUsage::read(dir.path()).known().unwrap();
+        assert!(cleared.last_run.is_none(), "the tally is cleared");
+        assert_eq!(cleared.last_attempt, 7, "the id it carried is kept");
+
+        let next = ProjectUsage::update(dir.path(), |u| u.add_run_turn(1, 1, false, None, false, true)).unwrap().expect("the next attempt gets an id");
+        assert_eq!(next, 8, "the next attempt follows the cleared one");
+    }
+
+    /// A build turn is part of the latest run; a question's turn is only a project total.
+    #[test]
+    fn a_build_turn_updates_the_last_run_but_a_question_does_not() {
+        let mut u = ProjectUsage::default();
+        u.add_run_turn(10, 5, false, Some(0.4), false, true);
+        let run = u.last_run.as_ref().expect("the build turn starts a run");
+        assert_eq!((run.turns, run.tokens(), run.cost_usd), (1, 15, 0.4));
+
+        u.add_turn(100, 50, Some(1.0), false);
+        assert_eq!(u.last_run.as_ref().map(RunUsage::tokens), Some(15), "a question is not part of the build's line");
+        assert_eq!(u.tokens(), 165, "the project totals include both");
+
+        u.add_run_turn(2, 3, true, None, false, false);
+        let run = u.last_run.as_ref().unwrap();
+        assert_eq!((run.turns, run.tokens()), (2, 20));
+        assert!(run.tokens_incomplete && run.unpriced, "the second turn's unknown use is said: {run:?}");
+        assert_eq!(run.as_project_usage().tokens(), 20);
+
+        let mut stale = ProjectUsage::default();
+        stale.add_turn(100, 50, Some(1.0), false);
+        stale.last_run = Some(RunUsage { turns: 3, input_tokens: 90, output_tokens: 30, ..RunUsage::default() });
+        stale.add_run_turn(7, 2, false, Some(0.1), false, true);
+        let run = stale.last_run.as_ref().unwrap();
+        assert_eq!((run.turns, run.tokens()), (1, 9), "the first turn replaces the previous run's tally, not appends to it");
+        assert_eq!(stale.tokens(), 159, "project totals stay cumulative");
+    }
+
+    /// An unreadable usage.json is unknown, never zeros, and a run doesn't write over it.
+    #[test]
+    fn an_unreadable_usage_file_is_unknown_and_left_alone() {
+        let unreadable = |root: &Path, why: &str| {
+            assert_eq!(ProjectUsage::read(root), UsageRead::Unreadable, "{why}");
+            assert!(ProjectUsage::read(root).known().is_none(), "{why}");
+            assert!(ProjectUsage::update(root, |u| u.add_turn(1, 1, Some(1.0), false)).is_err(), "{why}");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(USAGE_FILE);
+        for bytes in [&b"{ not json"[..], b"", b"null", b"\xff\xfe"] {
+            std::fs::write(&file, bytes).unwrap();
+            unreadable(dir.path(), &format!("{bytes:?}"));
+            assert_eq!(std::fs::read(&file).unwrap(), bytes, "the bytes are left as they were");
+        }
+
+        // A folder where the file should be.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(USAGE_FILE)).unwrap();
+        unreadable(dir.path(), "a folder");
+        assert!(dir.path().join(USAGE_FILE).is_dir());
+
+        // Too big to be a real one.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(dir.path().join(USAGE_FILE)).unwrap().set_len(MAX_USAGE_BYTES + 1).unwrap();
+        unreadable(dir.path(), "too big");
+
+        // A file it may not read.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(USAGE_FILE);
+            std::fs::write(&file, br#"{"version":1,"cost_usd":2.0}"#).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Root reads it anyway; the case only means something where the permission holds.
+            if std::fs::read(&file).is_err() {
+                unreadable(dir.path(), "no read permission");
+            }
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // A readable one is known, with the fields it has.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(USAGE_FILE), br#"{"version":1,"cost_usd":2.0,"priced":true}"#).unwrap();
+        let UsageRead::Known(u) = ProjectUsage::read(dir.path()) else { panic!("a readable file is known") };
+        assert_eq!((u.cost_usd, u.priced), (2.0, true));
+    }
+
+    /// R5.3: an unreadable usage.json stopped every count. Setting it aside keeps it and starts a
+    /// record that counts again, marked as leaving out what came before; a readable one is kept.
+    #[test]
+    fn an_unreadable_usage_file_is_set_aside_and_counting_starts_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(ProjectUsage::reset(root).is_err(), "no file: nothing to set aside");
+        assert!(!root.join(USAGE_SET_ASIDE).exists());
+
+        std::fs::write(root.join(USAGE_FILE), b"{ not json").unwrap();
+        let refused = ProjectUsage::update(root, |u| u.work_ms = 1).unwrap_err();
+        assert!(refused.remediation.as_deref().is_some_and(|r| r.contains(crate::tools::project_tools::USAGE_RESET_TOOL)), "{refused:?}");
+
+        assert_eq!(ProjectUsage::reset(root).unwrap(), root.join(USAGE_SET_ASIDE));
+        assert_eq!(std::fs::read(root.join(USAGE_SET_ASIDE)).unwrap(), b"{ not json", "kept as it was");
+        let fresh = ProjectUsage::read(root).known().unwrap();
+        assert!(fresh.restarted && fresh.tokens_incomplete && !fresh.priced && fresh.work_ms == 0, "{fresh:?}");
+        assert!(fresh.last_attempt > 0, "a restarted record starts with a fresh attempt floor: {fresh:?}");
+        ProjectUsage::update(root, |u| {
+            u.work_ms += 1_000;
+            u.add_turn(100, 10, Some(0.4), false);
+        })
+        .unwrap();
+        let u = ProjectUsage::read(root).known().unwrap();
+        assert_eq!((u.work_ms, u.tokens(), u.cost_usd, u.restarted), (1_000, 110, 0.4, true), "counted again, still marked");
+        let floor = fresh.last_attempt;
+        let attempt = ProjectUsage::update(root, |u| u.add_run_turn(1, 1, false, None, false, true)).unwrap().expect("the next attempt gets an id");
+        assert_eq!(attempt, floor.saturating_add(1), "a new run follows the reset's floor, not an old id");
+
+        // A readable record is never set aside, and an earlier set-aside one is never replaced.
+        let before = std::fs::read(root.join(USAGE_FILE)).unwrap();
+        assert!(ProjectUsage::reset(root).is_err());
+        assert_eq!(std::fs::read(root.join(USAGE_FILE)).unwrap(), before);
+        std::fs::write(root.join(USAGE_FILE), b"").unwrap();
+        let again = ProjectUsage::reset(root).unwrap_err();
+        assert!(again.message.contains(USAGE_SET_ASIDE), "{again:?}");
+        assert_eq!(std::fs::read(root.join(USAGE_SET_ASIDE)).unwrap(), b"{ not json");
+        assert_eq!(std::fs::read(root.join(USAGE_FILE)).unwrap(), b"", "left as it was");
+
+        // A folder where the file should be is moved aside too.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(USAGE_FILE)).unwrap();
+        ProjectUsage::reset(dir.path()).unwrap();
+        assert!(dir.path().join(USAGE_SET_ASIDE).is_dir() && dir.path().join(USAGE_FILE).is_file());
+
+        // Stopped between setting the record aside and writing the new one: what's counted next
+        // is still marked as leaving out what came before.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(USAGE_SET_ASIDE), b"{ not json").unwrap();
+        let u = ProjectUsage::read(dir.path()).known().unwrap();
+        assert!(u.restarted && u.tokens_incomplete, "{u:?}");
+        assert!(u.last_attempt > 0, "an interrupted reset still has a fresh attempt floor: {u:?}");
+        ProjectUsage::update(dir.path(), |u| u.work_ms = 5).unwrap();
+        let u = ProjectUsage::read(dir.path()).known().unwrap();
+        assert!(u.restarted && u.tokens_incomplete && u.work_ms == 5, "{u:?}");
+    }
+
+    /// #2212 review: a reset that stopped after the hard link (a failed write, or the process
+    /// ending) left the same record in both files, and trying again refused for good.
+    #[test]
+    fn a_reset_stopped_after_setting_the_record_aside_finishes_when_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(USAGE_FILE), b"{ not json").unwrap();
+        // A copy, not a link, so the test runs on a drive without hard links too.
+        std::fs::write(root.join(USAGE_SET_ASIDE), b"{ not json").unwrap();
+        assert_eq!(ProjectUsage::reset(root).unwrap(), root.join(USAGE_SET_ASIDE));
+        let fresh = ProjectUsage::read(root).known().unwrap();
+        assert!(fresh.restarted && fresh.tokens_incomplete, "{fresh:?}");
+        assert_eq!(std::fs::read(root.join(USAGE_SET_ASIDE)).unwrap(), b"{ not json", "the set-aside record is kept as it was");
+    }
+
+    /// #2494 review: a record too big to read as usage compared as different from its own set-aside
+    /// copy, so a reset that stopped after setting it aside refused for good.
+    #[test]
+    fn a_stopped_reset_of_a_record_too_big_to_read_finishes_when_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::File::create(root.join(USAGE_FILE)).unwrap().set_len(MAX_USAGE_BYTES + 1).unwrap();
+        std::fs::copy(root.join(USAGE_FILE), root.join(USAGE_SET_ASIDE)).unwrap();
+        assert_eq!(ProjectUsage::reset(root).unwrap(), root.join(USAGE_SET_ASIDE));
+        assert!(ProjectUsage::read(root).known().is_some_and(|u| u.restarted), "counting starts again");
+        assert!(std::fs::metadata(root.join(USAGE_SET_ASIDE)).unwrap().len() > MAX_USAGE_BYTES, "the set-aside record is kept");
+    }
+
+    /// #2212 review: without hard links, reset checked that nothing was set aside and then renamed
+    /// over it, so a second Craft Anything in between could replace the set-aside record.
+    #[test]
+    fn without_hard_links_a_reset_copies_the_record_and_never_replaces_one_set_aside() {
+        let no_links = |_: &Path, _: &Path| Err(std::io::Error::other("no hard links here"));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(USAGE_FILE), b"{ not json").unwrap();
+        assert_eq!(ProjectUsage::reset_linking(root, &no_links).unwrap(), root.join(USAGE_SET_ASIDE));
+        assert_eq!(std::fs::read(root.join(USAGE_SET_ASIDE)).unwrap(), b"{ not json", "copied as it was");
+        assert!(ProjectUsage::read(root).known().is_some_and(|u| u.restarted), "counting starts again");
+
+        // Another record set aside already: this one is refused and neither changes.
+        std::fs::write(root.join(USAGE_FILE), b"").unwrap();
+        let refused = ProjectUsage::reset_linking(root, &no_links).unwrap_err();
+        assert!(refused.message.contains(USAGE_SET_ASIDE), "{refused:?}");
+        assert_eq!(std::fs::read(root.join(USAGE_SET_ASIDE)).unwrap(), b"{ not json", "the earlier record is kept");
+        assert_eq!(std::fs::read(root.join(USAGE_FILE)).unwrap(), b"", "left as it was");
+    }
+
+    /// #2212 review: a restarted record stayed version 1, which a build from before `restarted`
+    /// accepts and saves without the field. It is now saved at a version such a build refuses.
+    #[test]
+    fn a_version_1_usage_record_is_saved_at_the_current_version_and_keeps_restarted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let on_disk = || serde_json::from_slice::<Value>(&std::fs::read(root.join(USAGE_FILE)).unwrap()).unwrap();
+
+        std::fs::write(root.join(USAGE_FILE), br#"{"version":1,"work_ms":7,"cost_usd":2.0,"priced":true}"#).unwrap();
+        let u = ProjectUsage::read(root).known().unwrap();
+        assert!(u.work_ms == 7 && u.priced && !u.restarted, "a version 1 record reads as it was: {u:?}");
+        ProjectUsage::update(root, |u| u.work_ms += 1).unwrap();
+        let saved = on_disk();
+        assert!(saved["version"].as_u64().is_some_and(|v| v > 1), "an older build that reads up to 1 refuses it: {saved}");
+        assert_eq!((saved["work_ms"].as_u64(), saved["restarted"].as_bool()), (Some(8), Some(false)));
+
+        // Written restarted at version 1 by #2212 before the number moved: the mark survives.
+        std::fs::write(root.join(USAGE_FILE), br#"{"version":1,"work_ms":3,"tokens_incomplete":true,"restarted":true}"#).unwrap();
+        assert!(ProjectUsage::read(root).known().is_some_and(|u| u.restarted && u.tokens_incomplete));
+        ProjectUsage::update(root, |u| u.work_ms += 1).unwrap();
+        assert_eq!(on_disk()["restarted"].as_bool(), Some(true), "still marked after the step");
+
+        // A record newer than this build is read as far as it's known and never written over.
+        let newer = format!(r#"{{"version":{},"work_ms":9,"restarted":true}}"#, USAGE_VERSION + 1);
+        std::fs::write(root.join(USAGE_FILE), &newer).unwrap();
+        assert!(ProjectUsage::read(root).known().is_some_and(|u| u.restarted && u.work_ms == 9));
+        assert!(ProjectUsage::update(root, |u| u.work_ms = 0).is_err());
+        assert_eq!(std::fs::read_to_string(root.join(USAGE_FILE)).unwrap(), newer, "left as it was");
+    }
+
+    /// #941: agents report a limit window only when it changes, so a quiet turn of the same agent
+    /// keeps what was known; another agent's turn starts over, since those figures were another
+    /// plan's; a window reported again replaces its old figures.
+    #[test]
+    fn plan_limits_carry_over_quiet_turns_of_the_same_agent_only() {
+        let w = |window: &str, used: f64| LimitWindow { window: window.into(), status: LimitStatus::Allowed, used: Some(used), resets_at: None };
+        let first = PlanUsage::record(None, "Claude Code", &[w("five_hour", 0.2), w("seven_day", 0.1)], 100);
+        let quiet = PlanUsage::record(Some(first.clone()), "Claude Code", &[], 200);
+        assert_eq!(quiet, first, "a turn that reports nothing keeps the figures and when they were said");
+        let moved = PlanUsage::record(Some(quiet), "Claude Code", &[w("five_hour", 0.6)], 300);
+        assert_eq!(moved.windows, [w("five_hour", 0.6), w("seven_day", 0.1)]);
+        assert_eq!(moved.reported_at, Some(300));
+        let other = PlanUsage::record(Some(moved), "Codex", &[], 400);
+        assert_eq!((other.agent.as_str(), other.windows.len(), other.reported_at), ("Codex", 0, None));
+    }
+
+    /// A usage.json from before #941 has no `plan`, and one with it survives being saved again.
+    #[test]
+    fn a_usage_record_keeps_its_plan_limits_and_reads_without_them() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(USAGE_FILE), br#"{"version":2,"work_ms":7}"#).unwrap();
+        assert_eq!(ProjectUsage::read(dir.path()).known().unwrap().plan, None);
+        let window = LimitWindow { window: "seven_day".into(), status: LimitStatus::Rejected, used: Some(1.0), resets_at: Some(9) };
+        ProjectUsage::update(dir.path(), |u| u.plan = Some(PlanUsage::record(None, "Claude Code", std::slice::from_ref(&window), 5))).unwrap();
+        ProjectUsage::update(dir.path(), |u| u.work_ms += 1).unwrap();
+        let plan = ProjectUsage::read(dir.path()).known().unwrap().plan.unwrap();
+        assert_eq!(plan.windows, [window]);
+        // A status a later agent adds is unknown here, not a failure to read the record.
+        std::fs::write(dir.path().join(USAGE_FILE), br#"{"version":2,"plan":{"agent":"a","windows":[{"window":"x","status":"paused"}]}}"#).unwrap();
+        let plan = ProjectUsage::read(dir.path()).known().unwrap().plan.unwrap();
+        assert_eq!(plan.windows[0].status, LimitStatus::Unknown);
     }
 
     /// A build turn and a question can save their cost together: neither may overwrite the other.
@@ -1573,9 +3068,127 @@ mod tests {
                 });
             }
         });
-        let u = ProjectUsage::load(root);
+        let u = ProjectUsage::read(root).known().unwrap();
         assert!((u.cost_usd - 2.0).abs() < 1e-6, "{u:?}");
         assert!(u.priced);
+    }
+
+    /// A usage save waits for the project's usage lock, so a writer in another process can't land
+    /// between its read and its replacement.
+    #[test]
+    fn a_usage_save_waits_for_the_projects_usage_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let held = lock_usage(root).unwrap();
+        assert!(root.join(USAGE_LOCK).is_file(), "the lock lives in the project's inbox");
+        let (done, finished) = mpsc::channel();
+        let saving_root = root.to_path_buf();
+        let saving = std::thread::spawn(move || {
+            let outcome = ProjectUsage::update(&saving_root, |u| u.work_ms = 5);
+            let _ = done.send(outcome);
+        });
+        assert!(finished.recv_timeout(Duration::from_millis(150)).is_err(), "the save must wait for the lock");
+        drop(held);
+        let outcome = finished.recv_timeout(Duration::from_secs(10)).expect("the save starts after the lock is free");
+        assert!(outcome.is_ok(), "{outcome:?}");
+        saving.join().unwrap();
+        assert_eq!(ProjectUsage::read(root).known().unwrap().work_ms, 5);
+    }
+
+    /// A run's save holds the project lock from its reread to its write: a person's save can't
+    /// land between them, and the person's newer value survives. A save that can't get the lock
+    /// reports busy instead of waiting forever (see the test below).
+    #[test]
+    fn a_save_waits_for_the_project_lock_and_keeps_the_persons_newer_value() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = Workspace::create(dir.path(), "game", "A snake game", TargetRef::None).unwrap();
+        let root = run.root.clone();
+        run.manifest.status = Status::Building;
+        run.manifest.note = "Building".into();
+        // Another process is saving the person's change and holds the lock. Its write below stands
+        // in for a real `set_person`, which does the same read and write inside this lock.
+        let held = craft_anything_platform::fs::open_lock_file(&root.join(MANIFEST_LOCK), true).unwrap();
+        held.try_lock().unwrap();
+        let (started_tx, started) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let thread_root = root.clone();
+        let saving = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let outcome = run.save();
+            let _ = done.send(outcome.map(|()| Workspace::open(&thread_root).unwrap().manifest));
+        });
+        started.recv().unwrap();
+        assert!(finished.recv_timeout(Duration::from_millis(150)).is_err(), "the save must wait for the lock");
+        // The person's save writes a lower budget before it lets the lock go.
+        let mut person = Workspace::open(&root).unwrap().manifest;
+        person.asset_budget_usd = 3.0;
+        write_atomic(&root.join(MANIFEST), &serde_json::to_vec_pretty(&person).unwrap()).unwrap();
+        drop(held);
+        let saved = finished.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        saving.join().unwrap();
+        assert_eq!(saved.asset_budget_usd, 3.0, "the person's newer budget is kept");
+        assert_eq!((saved.status, saved.note.as_str()), (Status::Building, "Building"), "the run's own fields are saved");
+    }
+
+    /// The check an agent's asset-budget change makes runs in the same lock as the save: a
+    /// person's lower budget written while the agent saves can't be raised by the agent's older
+    /// read. This is the interleaving review of #2773 found.
+    #[test]
+    fn an_agent_budget_change_waits_and_checks_the_persons_newest_value() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = Workspace::create(dir.path(), "game", "A snake game", TargetRef::None).unwrap();
+        let root = agent.root.clone();
+        // The person's save is the bare write below, inside the held lock; a real `set_person`
+        // takes the same lock across its read and write.
+        let held = craft_anything_platform::fs::open_lock_file(&root.join(MANIFEST_LOCK), true).unwrap();
+        held.try_lock().unwrap();
+        let (read_tx, read) = mpsc::channel();
+        let (go, proceed) = mpsc::channel();
+        let lowering = std::thread::spawn(move || {
+            agent.try_set_person(|m| {
+                let _ = read_tx.send(m.asset_budget_usd);
+                let _ = proceed.recv_timeout(Duration::from_secs(5));
+                // The rule `project_assets_budget` applies to an agent.
+                if 5.0 > m.asset_budget_usd {
+                    return Err(ToolError::new(ErrorCode::NoPermission, "an agent can't raise it"));
+                }
+                m.asset_budget_usd = 5.0;
+                Ok(())
+            })
+        });
+        let saw = read.recv_timeout(Duration::from_millis(150));
+        // The person saves a lower budget while the agent waits to check.
+        let mut person = Workspace::open(&root).unwrap().manifest;
+        person.asset_budget_usd = 3.0;
+        write_atomic(&root.join(MANIFEST), &serde_json::to_vec_pretty(&person).unwrap()).unwrap();
+        drop(held);
+        let _ = go.send(());
+        let outcome = lowering.join().unwrap();
+        assert!(saw.is_err(), "the manifest must not be read before the lock is taken: {saw:?}");
+        assert_eq!(outcome.unwrap_err().code, ErrorCode::NoPermission);
+        assert_eq!(Workspace::open(&root).unwrap().manifest.asset_budget_usd, 3.0, "the raise is refused, not saved");
+    }
+
+    /// A save that can't take the lock in time says the project is busy and writes nothing.
+    #[test]
+    fn a_save_that_cannot_get_the_project_lock_reports_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "game", "A snake game", TargetRef::None).unwrap();
+        let before = std::fs::read(ws.root.join(MANIFEST)).unwrap();
+        let held = craft_anything_platform::fs::open_lock_file(&ws.root.join(MANIFEST_LOCK), true).unwrap();
+        held.try_lock().unwrap();
+        let refused = ws.set_person(|m| m.asset_budget_usd = 42.0).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::TimedOut);
+        assert_eq!(std::fs::read(ws.root.join(MANIFEST)).unwrap(), before, "nothing is written");
+        drop(held);
+        ws.set_person(|m| m.asset_budget_usd = 42.0).unwrap();
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.asset_budget_usd, 42.0);
     }
 
     #[test]
@@ -1603,6 +3216,51 @@ mod tests {
         run.set_person(|m| m.asset_budget_usd = 25.0).unwrap();
         let disk = Workspace::open(&run.root).unwrap().manifest;
         assert_eq!((disk.asset_budget_usd, disk.generate_assets), (25.0, true));
+        // A check made while saving sees what the person saved since, and a refusal writes nothing.
+        Workspace::open(&run.root).unwrap().set_person(|m| m.asset_budget_usd = 1.0).unwrap();
+        let seen = std::cell::Cell::new(f64::NAN);
+        let refused = run.try_set_person(|m| {
+            seen.set(m.asset_budget_usd);
+            Err(ToolError::invalid("refused"))
+        });
+        assert!(refused.is_err());
+        assert!(seen.get() < 25.0, "the check saw the old copy's budget: {}", seen.get());
+        assert!(Workspace::open(&run.root).unwrap().manifest.asset_budget_usd < 25.0, "nothing was written");
+        // With the project file unreadable there is nothing current to check against: no decision, no write.
+        let unreadable = b"not a project file";
+        std::fs::write(run.root.join(MANIFEST), unreadable).unwrap();
+        let asked = std::cell::Cell::new(false);
+        let outcome = run.try_set_person(|_| {
+            asked.set(true);
+            Ok(())
+        });
+        assert!(outcome.is_err() && !asked.get());
+        assert_eq!(std::fs::read(run.root.join(MANIFEST)).unwrap(), unreadable);
+    }
+
+    /// #2881: a run holding an older copy doesn't write it over a project file it can't read (the
+    /// person's fields in it aren't known), by `save` or by `set_person`; once the file reads
+    /// again the save goes through. A project with no file yet is still written.
+    #[test]
+    fn a_save_never_writes_over_a_project_file_it_cannot_read() {
+        let d = tempfile::tempdir().unwrap();
+        let mut run = Workspace::create(d.path(), "Kept", "x", TargetRef::None).unwrap();
+        let good = std::fs::read(run.root.join(MANIFEST)).unwrap();
+        let damaged = b"{ not a project file";
+        std::fs::write(run.root.join(MANIFEST), damaged).unwrap();
+        run.manifest.note = "Building".into();
+        assert!(run.save().is_err());
+        assert_eq!(std::fs::read(run.root.join(MANIFEST)).unwrap(), damaged, "save wrote over it");
+        let called = std::cell::Cell::new(false);
+        assert!(run.set_person(|_| called.set(true)).is_err());
+        assert!(!called.get(), "the change was decided on the older copy");
+        assert_eq!(std::fs::read(run.root.join(MANIFEST)).unwrap(), damaged, "set_person wrote over it");
+        std::fs::write(run.root.join(MANIFEST), &good).unwrap();
+        run.save().unwrap();
+        assert_eq!(Workspace::open(&run.root).unwrap().manifest.note, "Building");
+        std::fs::remove_file(run.root.join(MANIFEST)).unwrap();
+        run.save().unwrap();
+        assert!(Workspace::open(&run.root).is_ok(), "a missing file is written");
     }
 
     #[test]
@@ -1612,6 +3270,24 @@ mod tests {
         assert!(slug(&"a".repeat(100)).len() <= 40);
         assert_eq!(suggest_name("x", &TargetRef::Website { url: "https://www.example.com/a?b".into() }), "example.com");
         assert_eq!(suggest_name("Make a snake game in Rust please", &TargetRef::None), "Make a snake game in");
+        // Thai keeps its words, tone marks and all, instead of becoming "project".
+        assert_eq!(slug("เว็บร้านกาแฟ ของฉัน"), "เว็บร้านกาแฟ-ของฉัน");
+        assert_eq!(slug("Café Ünïcode"), "café-ünïcode");
+        // 40 characters, the tone marks (not counted) kept with their letters.
+        assert_eq!(slug(&"น้ำ".repeat(30)), "น้ำ".repeat(20));
+        // A request without spaces is cut at 40 characters, not taken whole.
+        let request = "ช่วยสร้างเว็บไซต์ขายกาแฟที่มีระบบสั่งซื้อออนไลน์และชำระเงินผ่านคิวอาร์โค้ดให้หน่อย";
+        let name = suggest_name(request, &TargetRef::None);
+        assert!(request.starts_with(&name) && name.chars().count() < request.chars().count(), "{name}");
+        // A folder name is limited in bytes: forty Thai clusters (three bytes a letter, six with
+        // both marks) are cut between clusters, whole.
+        let long = slug(&"ที่".repeat(40));
+        assert!(long.len() <= SLUG_BYTES && !long.is_empty(), "{}", long.len());
+        assert!(long.chars().count().is_multiple_of(3) && "ที่".repeat(40).starts_with(&long), "cut inside a cluster");
+        assert_eq!(slug("น้ำ"), "น้ำ", "a short name is unchanged");
+        // A decomposed Japanese voiced mark stays with its letter at the 40-character cut.
+        let name = suggest_name(&format!("{}か\u{3099}", "a".repeat(39)), &TargetRef::None);
+        assert!(name.ends_with('\u{3099}'), "{name}");
     }
 
     #[test]
@@ -1682,7 +3358,7 @@ mod tests {
     fn checks_from_older_projects_are_judged_as_they_were() {
         let old = |json: &str| serde_json::from_str::<CheckResult>(json).unwrap();
         let built = old(r#"{"round":1,"similarity":null,"note":"Build succeeded.","at_ms":5}"#);
-        assert!(built.passed && built.check == CheckResult::BUILD && built.artifacts.is_empty());
+        assert!(built.passed && !built.skipped && built.check == CheckResult::BUILD && built.artifacts.is_empty());
         let failed = old(r#"{"round":2,"similarity":null,"note":"Build failed: error[E0308]","at_ms":5}"#);
         assert!(!failed.passed);
         let compared = old(r#"{"round":1,"similarity":71.0,"note":"1440 px: 71% alike","at_ms":5}"#);
@@ -1784,7 +3460,8 @@ mod tests {
         assert_eq!(Workspace::list(dir.path().parent().unwrap()).iter().filter(|w| w.root == dir.path()).count(), 1, "still listed");
 
         // A newer manifest whose shape this build can't read at all is refused, in plain words.
-        std::fs::write(dir.path().join(MANIFEST), r#"{"version": 7, "name": {"parts": []}}"#).unwrap();
+        let unreadable = serde_json::json!({"version": MANIFEST_VERSION + 1, "name": {"parts": []}});
+        std::fs::write(dir.path().join(MANIFEST), serde_json::to_vec(&unreadable).unwrap()).unwrap();
         let err = Workspace::open(dir.path()).unwrap_err();
         assert_eq!(err.code, ErrorCode::NotSupported);
         assert!(err.message.contains("newer Craft Anything") && err.remediation.is_some());
@@ -1893,6 +3570,17 @@ mod tests {
         assert!(clashes(&app, ExistingFiles::Edit).is_empty());
         assert!(Workspace::create_at(&app, "x", "x", TargetRef::None, Some(ExistingFiles::Edit)).is_ok());
         assert!(!checks.join(MANIFEST).exists());
+        let locked = d.path().join("their-lock");
+        std::fs::create_dir_all(locked.join("inbox")).unwrap();
+        let lock = locked.join(crate::feed::FEED_LOCK);
+        std::fs::write(&lock, b"Their existing file").unwrap();
+        for how in [ExistingFiles::Edit, ExistingFiles::StartFrom] {
+            assert_eq!(clashes(&locked, how), ["inbox"]);
+            let error = Workspace::create_at(&locked, "x", "x", TargetRef::None, Some(how)).unwrap_err();
+            assert!(error.message.contains("inbox"));
+            assert_eq!(std::fs::read(&lock).unwrap(), b"Their existing file");
+            assert!(!locked.join(MANIFEST).exists());
+        }
     }
 
     #[test]
@@ -1916,6 +3604,101 @@ mod tests {
     }
 
     #[test]
+    fn main_toolchains_and_early_language_records_survive_the_appended_migration() {
+        for recorded in [false, true] {
+            let mut old: Value = serde_json::from_slice(MANIFEST_V0.as_bytes()).unwrap();
+            old["version"] = 6.into();
+            old["toolchain"] = "Gradle".into();
+            if recorded {
+                old["website_language"] = serde_json::json!({"kind": "requested", "tag": "fr"});
+            }
+            let manifest = read_manifest(&serde_json::to_vec(&old).unwrap()).unwrap();
+            assert_eq!(manifest.version, MANIFEST_VERSION);
+            assert_eq!(manifest.toolchain.as_deref(), Some("Gradle"));
+            assert_eq!(manifest.website_language, recorded.then(|| WebsiteLanguage::Requested { tag: "fr".into() }));
+        }
+    }
+
+    /// #399: a project from before the build spending limit opens with none, as it had none then,
+    /// and keeps its other fields; a limit set later is saved at the new version, so an older
+    /// build (which would drop it) opens the project read-only.
+    #[test]
+    fn a_version_7_project_opens_with_no_build_limit_and_its_fields_intact() {
+        let mut old: Value = serde_json::from_slice(MANIFEST_V0.as_bytes()).unwrap();
+        old["version"] = 7.into();
+        old["asset_budget_usd"] = 12.0.into();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(MANIFEST), serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut ws = Workspace::open(dir.path()).unwrap();
+        let m = &ws.manifest;
+        assert_eq!(m.build_budget(), None, "no limit appears unseen");
+        assert_eq!((m.asset_budget_usd, m.agent_session.as_deref(), m.allowed_actions.as_slice()), (12.0, Some("abc"), &["bash:npm".to_string()][..]));
+        ws.set_person(|m| m.build_budget_usd = Some(3.0)).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(dir.path().join(MANIFEST)).unwrap()).unwrap();
+        assert!(saved["version"].as_u64() > Some(7), "{saved}");
+        assert_eq!(saved["build_budget_usd"], 3.0);
+        // A damaged amount is never read as no limit.
+        ws.manifest.build_budget_usd = Some(-1.0);
+        assert!(ws.manifest.build_budget().is_some_and(|b| b >= 0.0));
+    }
+
+    /// #2429: a project from before its own command limit opens with none, so it goes on using
+    /// the one in Settings, and keeps its other fields; one set later is saved at the new version
+    /// (an older build would drop it) and read back.
+    #[test]
+    fn a_version_8_project_opens_with_no_command_limit_of_its_own_and_its_fields_intact() {
+        let mut old: Value = serde_json::from_slice(MANIFEST_V0.as_bytes()).unwrap();
+        old["version"] = 8.into();
+        old["build_budget_usd"] = 4.0.into();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(MANIFEST), serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut ws = Workspace::open(dir.path()).unwrap();
+        let m = &ws.manifest;
+        assert_eq!(m.command_limit_minutes, None, "the Settings value goes on applying");
+        assert_eq!((m.build_budget(), m.agent_session.as_deref(), m.allowed_actions.as_slice()), (Some(4.0), Some("abc"), &["bash:npm".to_string()][..]));
+        ws.set_person(|m| m.command_limit_minutes = Some(30)).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(dir.path().join(MANIFEST)).unwrap()).unwrap();
+        assert!(saved["version"].as_u64() > Some(8), "{saved}");
+        assert_eq!(Workspace::open(dir.path()).unwrap().manifest.command_limit_minutes, Some(30));
+    }
+
+    /// R5.3: a project from before version 10 opens owing the card that says its limits changed,
+    /// with its other fields intact; telling it is saved and stays told. A project made now owes
+    /// nothing unless its maker says it is new.
+    #[test]
+    fn a_version_9_project_opens_owing_the_changed_limits_card_and_its_fields_intact() {
+        let mut old: Value = serde_json::from_slice(MANIFEST_V0.as_bytes()).unwrap();
+        old["version"] = 9.into();
+        old["command_limit_minutes"] = 30.into();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(MANIFEST), serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut ws = Workspace::open(dir.path()).unwrap();
+        let m = &ws.manifest;
+        assert_eq!(m.limits_to_tell, Some(LimitsToTell::Changed));
+        assert_eq!((m.command_limit_minutes, m.agent_session.as_deref(), m.allowed_actions.as_slice()), (Some(30), Some("abc"), &["bash:npm".to_string()][..]));
+        ws.set_person(|m| m.limits_to_tell = None).unwrap();
+        assert_eq!(Workspace::open(dir.path()).unwrap().manifest.limits_to_tell, None, "told once");
+        let made = Workspace::create(dir.path(), "New", "x", TargetRef::None).unwrap();
+        assert_eq!(Workspace::open(&made.root).unwrap().manifest.limits_to_tell, None);
+    }
+
+    /// A new project's first save keeps what `create_with` filled in and takes the lock, which
+    /// creates the inbox inside the new project.
+    #[test]
+    fn a_new_projects_first_save_keeps_its_fields_under_the_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create_with(d.path(), "New", "x", TargetRef::None, |m| {
+            m.stack = "Godot".into();
+            m.asset_budget_usd = 7.5;
+        })
+        .unwrap();
+        assert_eq!((ws.manifest.stack.as_str(), ws.manifest.asset_budget_usd), ("Godot", 7.5));
+        assert!(ws.root.join(MANIFEST_LOCK).is_file(), "the first save leaves its lock in the inbox");
+        let disk = Workspace::open(&ws.root).unwrap().manifest;
+        assert_eq!((disk.stack.as_str(), disk.asset_budget_usd, disk.version), ("Godot", 7.5, MANIFEST_VERSION));
+    }
+
+    #[test]
     fn a_version_1_manifest_reads_as_a_usual_project_and_new_fields_are_saved_only_when_set() {
         let v1 = br#"{"version":1,"name":"Old","request":"x","target":{"kind":"none"},"created_ms":1,"updated_ms":1}"#;
         let m = read_manifest(v1).unwrap();
@@ -1933,10 +3716,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("index.html"), "<p>hi</p>").unwrap();
         let ws = Workspace::create_at(d.path(), "Site", "x", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
-        for own in ["craft.json", "feed.json", "inbox/a.json", "reference/picture-1.png", "investigation.cany/x"] {
+        for own in ["craft.json", MANIFEST_LOCK, "feed.json", crate::feed::FEED_LOCK, "inbox/a.json", "reference/picture-1.png", "investigation.cany/x"] {
             assert!(ws.is_own_record(&ws.root.join(own)), "{own}");
         }
-        for theirs in ["index.html", "src/main.rs", "checks/round-1/notes.md", "craft.json.bak"] {
+        for theirs in ["index.html", "src/main.rs", "checks/round-1/notes.md", "craft.json.bak", "feed.lock", "craft.lock"] {
             assert!(!ws.is_own_record(&ws.root.join(theirs)), "{theirs}");
         }
         if cfg!(windows) {
@@ -1992,6 +3775,48 @@ mod tests {
         assert_eq!(saved["agent_session_deep"], want == Some(true));
     }
 
+    /// Review of #2099: a version-5 build can't save over a recorded toolchain, and a version-5
+    /// manifest opens here unchanged but for its number.
+    #[test]
+    fn a_recorded_toolchain_is_kept_from_older_builds() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Game", "a game", TargetRef::None).unwrap();
+        ws.manifest.toolchain = Some("Gradle".into());
+        ws.save().unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(ws.root.join("craft.json")).unwrap()).unwrap();
+        assert_eq!((saved["version"].as_u64(), saved["toolchain"].as_str()), (Some(u64::from(MANIFEST_VERSION)), Some("Gradle")));
+        // A version-5 build reads up to 5, so it opens this one read-only (newer_manifests_open_read_only_and_are_never_overwritten).
+        let mut old = saved.clone();
+        old["version"] = 5.into();
+        old.as_object_mut().unwrap().remove("toolchain");
+        let m = read_manifest(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!((m.version, m.toolchain), (MANIFEST_VERSION, None), "brought forward with no toolchain");
+    }
+
+    /// Review of #2099: a build holding a copy read before a newer build brought the file forward
+    /// (both running at once) doesn't save over it, by any of the ways it saves.
+    #[test]
+    fn a_copy_read_before_a_newer_build_saved_doesnt_overwrite_it() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Game", "a game", TargetRef::None).unwrap();
+        let current = std::fs::read(ws.root.join(MANIFEST)).unwrap();
+        let mut newer: Value = serde_json::from_slice(&current).unwrap();
+        newer["version"] = (MANIFEST_VERSION + 1).into();
+        newer["a_field_from_the_future"] = "kept".into();
+        let newer = serde_json::to_string_pretty(&newer).unwrap();
+        std::fs::write(ws.root.join(MANIFEST), &newer).unwrap();
+        assert!(!ws.is_read_only(), "this copy was read before");
+        let err = ws.set_status(Status::Building, "x").unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotSupported);
+        assert!(err.message.contains(&format!("version {}", MANIFEST_VERSION + 1)), "{}", err.message);
+        assert_eq!(ws.save().unwrap_err().code, ErrorCode::NotSupported);
+        assert_eq!(ws.set_person(|m| m.note = "x".into()).unwrap_err().code, ErrorCode::NotSupported);
+        assert_eq!(std::fs::read_to_string(ws.root.join(MANIFEST)).unwrap(), newer, "the file is untouched");
+        // Its own version on disk still saves (a file it can't read is never written over, #2881).
+        std::fs::write(ws.root.join(MANIFEST), &current).unwrap();
+        ws.save().unwrap();
+    }
+
     /// #469: a saved session is only for the agent that saved it.
     #[test]
     fn a_session_is_only_for_the_agent_that_saved_it() {
@@ -2045,6 +3870,8 @@ mod tests {
         ws.manifest.agent_session = Some("old".into());
         ws.save().unwrap();
         std::fs::write(ws.agent_session_path(), "{}\n").unwrap();
+        crate::feed::save(&ws.root, &mut crate::feed::load_for_write(&ws)).unwrap();
+        assert!(ws.root.join(crate::feed::FEED_LOCK).is_file());
 
         ws.rename("  Snake II ").unwrap();
         assert_eq!(Workspace::open(&ws.root).unwrap().manifest.name, "Snake II");
@@ -2062,6 +3889,7 @@ mod tests {
         assert!(!copy.app_dir().join("target").exists(), "compiler output is made again, not copied");
         assert!(copy.manifest.agent_session.is_none(), "a copy has its own conversation");
         assert!(!copy.agent_session_path().exists(), "and doesn't carry the original's");
+        assert!(!copy.root.join(crate::feed::FEED_LOCK).exists(), "a copy does not share the original's feed lock");
 
         ws.delete().unwrap();
         assert!(!d.path().join("snake").exists(), "a project of its own goes with its folder");
@@ -2070,15 +3898,120 @@ mod tests {
         let mine = d.path().join("mine");
         std::fs::create_dir_all(&mine).unwrap();
         std::fs::write(mine.join("index.html"), "<p>hi</p>").unwrap();
-        let ws = Workspace::create_at(&mine, "Site", "x", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
+        // Older in-place projects never reserved this root name. It stays app content
+        // even after saving a conversation creates our lock in the reserved inbox.
+        let personal_lock = b"The app's own lock record";
+        std::fs::write(mine.join("feed.lock"), personal_lock).unwrap();
+        let ws = Workspace::create_at(&mine, "Site", "x", TargetRef::None, Some(ExistingFiles::Edit))
+            .expect("an existing root feed.lock must remain the person's app content");
+        assert!(!ws.is_own_record(&mine.join("feed.lock")), "the older app filename remains unowned");
         std::fs::create_dir_all(ws.inbox_dir()).unwrap();
         std::fs::write(ws.agent_session_path(), "{}\n").unwrap();
+        crate::feed::save(&ws.root, &mut crate::feed::load_for_write(&ws)).unwrap();
+        assert!(mine.join(crate::feed::FEED_LOCK).is_file());
         let copy = ws.duplicate("Site copy").unwrap();
         assert!(copy.app_dir().join("index.html").is_file() && !copy.manifest.app_in_root, "the copy's app is in its app/");
         assert!(!copy.app_dir().join(MANIFEST).exists(), "without the original's records");
+        assert!(!copy.app_dir().join(crate::feed::FEED_LOCK).exists(), "the lock is an owned record, not app content");
+        assert_eq!(std::fs::read(mine.join("feed.lock")).unwrap(), personal_lock);
+        assert_eq!(std::fs::read(copy.app_dir().join("feed.lock")).unwrap(), personal_lock, "a root app lock is copied as app content");
         ws.delete().unwrap();
         assert_eq!(std::fs::read_to_string(mine.join("index.html")).unwrap(), "<p>hi</p>");
+        assert_eq!(std::fs::read(mine.join("feed.lock")).unwrap(), personal_lock, "ordinary deletion preserves the app's root lock");
         assert!(!mine.join(MANIFEST).exists() && !mine.join("inbox").exists() && !mine.join(AGENT_SESSION_FILE).exists());
+        assert!(!mine.join(crate::feed::FEED_LOCK).exists(), "an ordinary delete removes the owned lock record");
+    }
+
+    /// A `craft.lock` a person already had at the project root is their app file, not our lock:
+    /// saving uses the inbox lock, and duplicating and deleting a project leave their file or
+    /// folder (and its permissions) alone.
+    #[test]
+    fn a_legacy_root_craft_lock_is_the_persons_file() {
+        fn file(root: &Path) {
+            std::fs::write(root.join("craft.lock"), b"the person's file").unwrap();
+        }
+        fn directory(root: &Path) {
+            std::fs::create_dir(root.join("craft.lock")).unwrap();
+            std::fs::write(root.join("craft.lock/keep.txt"), b"keep").unwrap();
+        }
+        fn check_file(root: &Path) {
+            assert_eq!(std::fs::read(root.join("craft.lock")).unwrap(), b"the person's file");
+        }
+        fn check_directory(root: &Path) {
+            assert_eq!(std::fs::read(root.join("craft.lock/keep.txt")).unwrap(), b"keep");
+        }
+        let d = tempfile::tempdir().unwrap();
+        type Shape = (&'static str, fn(&Path), fn(&Path));
+        let shapes: [Shape; 2] = [("file", file, check_file), ("folder", directory, check_directory)];
+        for (name, make, check) in shapes {
+            let root = d.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("index.html"), "<p>hi</p>").unwrap();
+            make(&root);
+            let mut ws = Workspace::create_at(&root, name, "x", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
+            #[cfg(unix)]
+            let before = std::fs::metadata(root.join("craft.lock")).unwrap();
+            ws.set_person(|m| m.asset_budget_usd = 42.0).unwrap();
+            ws.save().unwrap();
+            #[cfg(unix)]
+            let after = std::fs::metadata(root.join("craft.lock")).unwrap();
+            check(&root);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(before.permissions().mode() & 0o777, after.permissions().mode() & 0o777, "{name}: permissions unchanged");
+                assert_eq!(
+                    std::fs::metadata(ws.root.join(MANIFEST_LOCK)).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "{name}: the lock is owner-only on Unix"
+                );
+            }
+            assert!(ws.root.join(MANIFEST_LOCK).is_file(), "{name}: the save lock is in the inbox");
+            assert!(!ws.is_own_record(&root.join("craft.lock")), "{name}: the root file is the person's");
+
+            let copy = ws.duplicate(&format!("{name} copy")).unwrap();
+            check(&copy.app_dir());
+            assert!(copy.root.join(MANIFEST_LOCK).is_file(), "{name}: the copy has its own lock");
+            check(&root);
+
+            ws.delete().unwrap();
+            check(&root);
+            assert!(!root.join(MANIFEST).exists() && !root.join("inbox").exists(), "{name}: the records are gone");
+        }
+    }
+
+    #[test]
+    fn duplicating_a_website_keeps_its_latest_language_choice() {
+        for language in [None, Some(WebsiteLanguage::Requested { tag: "de".into() }), Some(WebsiteLanguage::Original)] {
+            let d = tempfile::tempdir().unwrap();
+            let mut ws = Workspace::create(d.path(), "Site", "Rebuild this website in French", TargetRef::None).unwrap();
+            ws.set_person(|m| m.website_language = Some(WebsiteLanguage::Requested { tag: "fr".into() })).unwrap();
+            let mut other = Workspace::open(&ws.root).unwrap();
+            other.set_person(|m| m.website_language = language.clone()).unwrap();
+            ws.save().unwrap();
+            assert_eq!(ws.manifest.website_language, Some(WebsiteLanguage::Requested { tag: "fr".into() }), "the copying handle is still stale");
+            let copy = ws.duplicate("Site copy").unwrap();
+            assert_eq!(copy.manifest.website_language, language);
+            assert_eq!(Workspace::open(&copy.root).unwrap().manifest.website_language, language, "the copy persists the current choice");
+        }
+    }
+
+    #[test]
+    fn a_runs_save_keeps_the_build_stage_the_person_set_meanwhile() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Site", "x", TargetRef::None).unwrap();
+        let mut person = Workspace::open(&ws.root).unwrap();
+        person.set_person(|m| m.build_stage = Some(BuildStage::Compile)).unwrap();
+        ws.save().unwrap();
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.build_stage, Some(BuildStage::Compile));
+    }
+
+    #[test]
+    fn a_build_stage_this_build_does_not_know_reads_as_none() {
+        let doc = br#"{"version":11,"name":"x","request":"x","target":{"kind":"none"},"created_ms":1,"updated_ms":1,"build_stage":"deploy"}"#;
+        assert_eq!(read_manifest(doc).unwrap().build_stage, None);
+        let doc = br#"{"version":11,"name":"x","request":"x","target":{"kind":"none"},"created_ms":1,"updated_ms":1,"build_stage":"code"}"#;
+        assert_eq!(read_manifest(doc).unwrap().build_stage, Some(BuildStage::Code));
     }
 
     #[test]

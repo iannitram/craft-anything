@@ -20,6 +20,8 @@ pub const ROUTES_FILE: &str = "routes.json";
 /// desktop width; [`phone_states_dir`] holds them at the phone width (a menu button often only
 /// shows there).
 pub const STATES_DIR: &str = "states";
+/// These small inventories list the studied pages and controls, not the captured page bodies.
+const MAX_INVENTORY_BYTES: u64 = 1 << 20;
 /// What a new site's builder is told to leave for running it outside Craft Anything.
 pub const HOW_TO_RUN: &str = "Craft Anything serves your built folder itself, so the site needs no dev or start script here. For anyone running it without Craft Anything, write app/README.md saying how: the commands that build it (such as `npm install` and `npm run build`, or none for plain files) and the folder to serve with any static web server (for example `npx serve dist`), since opening index.html straight from the disk may not work.";
 
@@ -34,24 +36,30 @@ pub fn phone_width(widths: &[u32]) -> Option<u32> {
 }
 
 /// The folders of opened states in a capture folder (`states`, then `states-<width>`).
-pub fn state_dirs(capture: &Path) -> Vec<String> {
-    let mut dirs: Vec<String> = std::fs::read_dir(capture)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str().map(String::from))
-        .filter(|n| n == STATES_DIR || n.strip_prefix("states-").is_some_and(|w| w.parse::<u32>().is_ok()))
-        .collect();
+/// A missing capture folder has no states; an unreadable one is an error.
+pub fn state_dirs(capture: &Path) -> Result<Vec<String>, ToolError> {
+    if inventory_absent(capture)? {
+        return Ok(Vec::new());
+    }
+    let entries = std::fs::read_dir(capture).map_err(|e| inventory_error(capture, ToolError::io(capture.display(), e)))?;
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| inventory_error(capture, ToolError::io(capture.display(), e)))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name == STATES_DIR || name.strip_prefix("states-").is_some_and(|w| w.parse::<u32>().is_ok()) {
+            dirs.push(name.to_string());
+        }
+    }
     dirs.sort();
-    dirs
+    Ok(dirs)
 }
 
 /// The opened states the study pictured, as `states/state-<n>.png (label, kind, width)` (none
-/// when there were none).
-pub fn pictured_states(ws: &Workspace) -> Vec<String> {
+/// when there were none). An unreadable inventory is reported, not treated as empty.
+pub fn pictured_states(ws: &Workspace) -> Result<Vec<String>, ToolError> {
     let mut out = Vec::new();
-    for dir in state_dirs(&ws.capture_dir()) {
-        let Some(v) = read_json(&ws.capture_dir().join(&dir).join("states.json")) else { continue };
+    for (dir, v) in state_inventories(ws)? {
         let width = v.get("width").and_then(Value::as_u64).map(|w| format!(", {w} px")).unwrap_or_default();
         out.extend(v.get("states").and_then(Value::as_array).into_iter().flatten().filter_map(|s| {
             let file = s.get("file").and_then(Value::as_str)?;
@@ -59,7 +67,45 @@ pub fn pictured_states(ws: &Workspace) -> Vec<String> {
             Some(format!("{dir}/{file} ({label}, {}{width})", s.get("kind").and_then(Value::as_str).unwrap_or("menu")))
         }));
     }
-    out
+    Ok(out)
+}
+
+/// An absent optional record is different from a dangling link or an unreadable record.
+fn inventory_absent(path: &Path) -> Result<bool, ToolError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(inventory_error(path, ToolError::io(path.display(), e))),
+    }
+}
+
+fn inventory_error(path: &Path, mut error: ToolError) -> ToolError {
+    error.message = format!("Craft Anything can't read the website study at {}: {}", path.display(), error.message);
+    error.with_remediation("Keep the recorded files. Restore the named record from a backup, or study the website again before comparing the build.")
+}
+
+fn read_inventory<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, ToolError> {
+    let bytes = craft_anything_platform::fs::read_file_capped(path, MAX_INVENTORY_BYTES).map_err(|e| inventory_error(path, e))?;
+    serde_json::from_slice(&bytes).map_err(|e| inventory_error(path, ToolError::invalid(e.to_string())))
+}
+
+/// Read every recorded control inventory before a check opens the preview or replaces results.
+fn state_inventories(ws: &Workspace) -> Result<Vec<(String, Value)>, ToolError> {
+    let mut inventories = Vec::new();
+    for dir in state_dirs(&ws.capture_dir())? {
+        let path = ws.capture_dir().join(&dir).join("states.json");
+        // Captures are written before the inventory. An interrupted study can leave
+        // pictures without a completed record, just as an absent route list can.
+        if inventory_absent(&path)? {
+            continue;
+        }
+        let value: Value = read_inventory(&path)?;
+        if !value.get("states").and_then(Value::as_array).is_some_and(|states| states.iter().all(Value::is_object)) {
+            return Err(inventory_error(&path, ToolError::invalid("Expected a states array containing control records.")));
+        }
+        inventories.push((dir, value));
+    }
+    Ok(inventories)
 }
 
 /// Another page of the site: its path, the folder name its capture uses, and its address.
@@ -125,8 +171,10 @@ pub fn pick_deeper_routes(captures: &[Value], start: &str, have: &[Route], max: 
 }
 
 /// The other pages captured for a project (none when only the start page was).
-pub fn routes(ws: &Workspace) -> Vec<Route> {
-    std::fs::read(ws.capture_dir().join(ROUTES_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+/// Only a missing optional list means no other pages; an unreadable list is an error.
+pub fn routes(ws: &Workspace) -> Result<Vec<Route>, ToolError> {
+    let path = ws.capture_dir().join(ROUTES_FILE);
+    if inventory_absent(&path)? { Ok(Vec::new()) } else { read_inventory(&path) }
 }
 
 impl TargetKind for WebsiteKind {
@@ -194,15 +242,21 @@ impl TargetKind for WebsiteKind {
     }
 
     fn brief_sections(&self, cx: &BriefCx) -> Vec<String> {
-        let mut out = Vec::new();
-        let routes = routes(cx.ws);
+        let mut out = super::website_language::brief(cx.ws);
+        let routes = routes(cx.ws).unwrap_or_else(|e| {
+            out.push(e.for_people());
+            Vec::new()
+        });
         if !routes.is_empty() {
             let list = routes.iter().map(|r| format!("{} (capture/routes/{}/)", r.path, r.slug)).collect::<Vec<_>>().join(", ");
             out.push(format!(
                 "The site has more pages, captured the same way: {list}. Rebuild each at the same path, with the same navigation between them; they're compared with the original too."
             ));
         }
-        let states = pictured_states(cx.ws);
+        let states = pictured_states(cx.ws).unwrap_or_else(|e| {
+            out.push(e.for_people());
+            Vec::new()
+        });
         if !states.is_empty() {
             out.push(format!(
                 "Its menus, pop-ups and tabs were opened one at a time and photographed in capture/ (on a computer, and on a phone where its controls differ, such as a menu button): {}. Make them open and look the same way at each width.",
@@ -214,6 +268,14 @@ impl TargetKind for WebsiteKind {
             out.push(HOW_TO_RUN.into());
         }
         out
+    }
+
+    fn follow_up_sections(&self, cx: &BriefCx) -> Vec<String> {
+        super::website_language::brief(cx.ws)
+    }
+
+    fn record_requests(&self, ws: &mut Workspace, requests: &[&str]) -> Result<(), ToolError> {
+        super::website_language::record(ws, requests)
     }
 
     fn checks(&self, ws: &Workspace) -> Vec<Box<dyn Check>> {
@@ -416,8 +478,13 @@ impl StructureLikeness {
 /// What the build gets wrong that the original doesn't, from both captures' `health` and `a11y`:
 /// script and console errors, requests that fail (compared by path, since the build is served
 /// from elsewhere), and controls without a name, pictures without alt text or a missing page
-/// language. Problems the original has too aren't the build's to fix.
+/// language. Problems the original has too aren't the build's to fix (the accessibility floor,
+/// [`super::a11y_floor`], is how the person holds the build to more).
 pub fn health_notes(original: &Value, built: &Value) -> Vec<String> {
+    health_notes_with_language(original, built, true)
+}
+
+fn health_notes_with_language(original: &Value, built: &Value, compare_language: bool) -> Vec<String> {
     let mut out = Vec::new();
     let new_errors = new_errors(original, built);
     if !new_errors.is_empty() {
@@ -436,7 +503,7 @@ pub fn health_notes(original: &Value, built: &Value) -> Vec<String> {
             }
         }
         let lang = |v: &Value| v.pointer("/a11y/lang").and_then(Value::as_str).unwrap_or_default().to_string();
-        if lang(built).is_empty() && !lang(original).is_empty() {
+        if compare_language && lang(built).is_empty() && !lang(original).is_empty() {
             out.push(format!("the page language isn't set (the original's is {})", lang(original)));
         }
     }
@@ -725,10 +792,17 @@ fn picture_likeness(cx: &CheckCx, original: &Path, built: &Path) -> Result<Optio
 /// Open the build's menus, pop-ups and tabs the way the study opened the original's in `dir`
 /// (`states` or `states-<width>`), at the same width, and compare each pair of pictures. None
 /// when the study pictured none there.
-fn states_note(cx: &CheckCx, base: &str, out: &Path, dir: &str, unknowns: &mut Vec<String>, claims: &mut Vec<Claim>) -> Result<Option<String>, ToolError> {
+fn states_note(
+    cx: &CheckCx,
+    base: &str,
+    out: &Path,
+    dir: &str,
+    original: &Value,
+    unknowns: &mut Vec<String>,
+    claims: &mut Vec<Claim>,
+) -> Result<Option<String>, ToolError> {
     let theirs = cx.ws.capture_dir().join(dir);
-    let Some(original) = read_json(&theirs.join("states.json")) else { return Ok(None) };
-    if pair_states(&original, &Value::Null).is_empty() {
+    if pair_states(original, &Value::Null).is_empty() {
         return Ok(None);
     }
     let ours = out.join(dir);
@@ -740,8 +814,10 @@ fn states_note(cx: &CheckCx, base: &str, out: &Path, dir: &str, unknowns: &mut V
         return Ok(Some(format!("menus and pop-ups couldn't be opened: {}", e.message)));
     }
     let built = read_json(&ours.join("states.json")).unwrap_or(Value::Null);
+    let capture = read_json(&cx.ws.capture_dir().join("capture.json"));
+    let translated = super::website_language::translation_requested(cx.ws.manifest.website_language.as_ref(), capture.as_ref());
     let mut parts = Vec::new();
-    for (o, b) in pair_states(&original, &built) {
+    for (o, b) in pair_states(original, &built) {
         let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
         let name = match s(o, "label") {
             l if l.is_empty() => format!("a {}", s(o, "kind")),
@@ -751,7 +827,14 @@ fn states_note(cx: &CheckCx, base: &str, out: &Path, dir: &str, unknowns: &mut V
             Some(b) => picture_likeness(cx, &theirs.join(s(o, "file")), &ours.join(s(b, "file")))?,
             None => None,
         };
-        claims.push(Claim::new(format!("{name} opens in the build at {width} px"), b.is_some(), "no such control opens"));
+        match super::website_language::state_claim(&name, width, b.is_some(), translated) {
+            Ok(claim) => claims.push(claim),
+            Err(unknown) => {
+                unknowns.push(unknown.clone());
+                parts.push(unknown);
+                continue;
+            }
+        }
         parts.push(match (b, likeness) {
             (_, Some((score, ..))) => format!("{name} {score:.0}% alike"),
             (Some(_), None) => {
@@ -787,8 +870,25 @@ impl Check for WebVisualCheck {
     }
 
     fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
+        self.run_with_capture(cx, |cx, url, built, widths| {
+            cx.call("web_site_open", json!({"url": url, "settle_ms": 1200, "signed_in": false}))?;
+            cx.call("web_site_capture", json!({"output_directory": built.display().to_string(), "include_html": false, "widths": widths}))?;
+            Ok(())
+        })
+    }
+}
+
+impl WebVisualCheck {
+    fn run_with_capture(
+        &self,
+        cx: &mut CheckCx,
+        mut capture: impl FnMut(&CheckCx, &str, &Path, &[u32]) -> Result<(), ToolError>,
+    ) -> Result<CheckResult, ToolError> {
         let (ws, round) = (cx.ws, cx.round);
-        let widths = cx.build_settings().widths();
+        let recorded_routes = routes(ws)?;
+        let recorded_states = state_inventories(ws)?;
+        let settings = cx.build_settings();
+        let widths = settings.widths();
         let Some(site) = site_dir(&ws.app_dir()) else {
             return Ok(CheckResult::new(self.id(), round, false, missing_site_note(ws.app_place(), app_is_empty(ws))));
         };
@@ -800,7 +900,7 @@ impl Check for WebVisualCheck {
         std::fs::create_dir_all(ws.checks_dir()).map_err(|e| ToolError::io(ws.checks_dir().display(), e))?;
         // The start page, then every other page studied: the same path on the build.
         let mut pages = vec![("start page".to_string(), String::new(), base.clone())];
-        for r in routes(ws) {
+        for r in recorded_routes {
             let url = format!("{}{}", base.trim_end_matches('/'), r.path);
             pages.push((r.path.clone(), format!("routes/{}", r.slug), url));
         }
@@ -817,8 +917,11 @@ impl Check for WebVisualCheck {
             if let Some(parent) = built.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| ToolError::io(parent.display(), e))?;
             }
-            cx.call("web_site_open", json!({"url": url, "settle_ms": 1200, "signed_in": false}))?;
-            cx.call("web_site_capture", json!({"output_directory": built.display().to_string(), "include_html": false, "widths": widths}))?;
+            capture(cx, url, &built, &widths)?;
+            // The floor judges the build alone, so it holds even where the original can't be compared.
+            let page = if dir.is_empty() { "The start page".to_string() } else { name.clone() };
+            let built_capture = read_json(&built.join("capture.json"));
+            claims.extend(built_capture.as_ref().and_then(|b| super::a11y_floor::floor_claim(&page, b, &settings)));
             let mut per_width = Vec::new();
             for &w in &widths {
                 let (a, b) = (original.join(format!("screenshot-{w}.png")), built.join(format!("screenshot-{w}.png")));
@@ -833,8 +936,15 @@ impl Check for WebVisualCheck {
                     None => {}
                 }
             }
+            // Language is measured by the capture, even when the original has no screenshots
+            // at these widths. Every studied route must still satisfy the requested language.
+            let (o, b) = (read_json(&original.join("capture.json")), built_capture);
+            let content = super::website_language::content_check(&page, ws.manifest.website_language.as_ref(), o.as_ref(), b.as_ref());
+            claims.extend(content.claim);
+            unknowns.extend(content.unknown);
+            let mut text = content.note.map(|n| format!("; {n}")).unwrap_or_default();
             if per_width.is_empty() {
-                notes.push(format!("{name}: couldn't be compared"));
+                notes.push(format!("{name}: couldn't be compared{text}"));
                 continue;
             }
             let score = per_width.iter().map(|p| p.1).sum::<f64>() / per_width.len() as f64;
@@ -847,27 +957,34 @@ impl Check for WebVisualCheck {
                 .join("; ");
             // The page's words, parts and measured design too: a build can look alike and still
             // miss words, or get the padding, colours and fonts wrong at some width.
-            let page = if dir.is_empty() { "The start page".to_string() } else { name.clone() };
-            let text = match (read_json(&original.join("capture.json")), read_json(&built.join("capture.json"))) {
+            text.push_str(&match (o, b) {
                 (Some(o), Some(b)) => {
                     claims.extend(page_claims(&page, &o, &b));
-                    [text_likeness(&o, &b).map(|t| t.note()), structure_likeness(&o, &b).map(|s| s.note())]
+                    [structure_likeness(&o, &b).map(|s| s.note())]
                         .into_iter()
                         .flatten()
                         .chain(design_notes(&o, &b))
-                        .chain(health_notes(&o, &b))
+                        .chain(health_notes_with_language(
+                            &o,
+                            &b,
+                            !super::website_language::translation_requested(ws.manifest.website_language.as_ref(), Some(&o)),
+                        ))
                         .map(|n| format!("; {n}"))
                         .collect::<String>()
                 }
                 _ => String::new(),
-            };
+            });
             notes.push(if pages.len() == 1 { format!("{widths}{text}") } else { format!("{name}: {score:.0}% ({widths}{text})") });
         }
         if scores.is_empty() {
-            return Ok(CheckResult::new(self.id(), round, false, "The build couldn't be compared with the original."));
+            return Ok(CheckResult {
+                unknowns,
+                claims,
+                ..CheckResult::new(self.id(), round, false, format!("The build couldn't be compared with the original. {}", notes.join(" | ")))
+            });
         }
-        for dir in state_dirs(&ws.capture_dir()) {
-            notes.extend(states_note(cx, &base, &out, &dir, &mut unknowns, &mut claims)?);
+        for (dir, original) in recorded_states {
+            notes.extend(states_note(cx, &base, &out, &dir, &original, &mut unknowns, &mut claims)?);
         }
         let failed: Vec<String> = claims.iter().filter(|c| !c.passed).map(|c| format!("{} ({})", c.title, c.detail)).collect();
         if !failed.is_empty() {
@@ -884,8 +1001,82 @@ impl Check for WebVisualCheck {
 }
 
 #[cfg(test)]
+mod inventory_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_routes_language_is_checked_without_reference_screenshots() {
+        use craft_anything_engine::tools::web_common::{Image, encode_png};
+        use craft_anything_engine::workspace::WebsiteLanguage;
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Site", "Rebuild this website in French", TargetRef::None).unwrap();
+        ws.set_person(|m| m.website_language = Some(WebsiteLanguage::Requested { tag: "fr".into() })).unwrap();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(ws.app_dir().join("index.html"), "<html lang='fr'></html>").unwrap();
+        std::fs::create_dir_all(ws.capture_dir().join("routes/about")).unwrap();
+        std::fs::write(ws.capture_dir().join(ROUTES_FILE), r#"[{"path":"/about","slug":"about","url":"https://example.test/about"}]"#).unwrap();
+        for dir in [ws.capture_dir(), ws.capture_dir().join("routes/about")] {
+            std::fs::write(dir.join("capture.json"), r#"{"a11y":{"lang":"en"}}"#).unwrap();
+        }
+        let png = encode_png(&Image { width: 64, height: 36, rgba: vec![255; 64 * 36 * 4] }).unwrap();
+        let worker = crate::rebuild::tests::check_worker(&ws, false);
+        worker.engine.session().settings.build.a11y_floor = true;
+        worker.attach(&ws).unwrap();
+        let mut cx = CheckCx { worker: &worker, ws: &ws, round: 1, until: None };
+        for pictured in [true, false] {
+            for width in worker.engine.session().settings.build.widths() {
+                let screenshot = ws.capture_dir().join(format!("screenshot-{width}.png"));
+                if pictured {
+                    std::fs::write(screenshot, &png).unwrap();
+                } else {
+                    std::fs::remove_file(screenshot).unwrap();
+                }
+            }
+            for lang in [Some("en"), None] {
+                let check = WebVisualCheck
+                    .run_with_capture(&mut cx, |_, url, built, widths| {
+                        std::fs::create_dir_all(built).unwrap();
+                        let measured = if url.ends_with("/about") { lang } else { Some("fr") };
+                        let unnamed = u32::from(url.ends_with("/about"));
+                        std::fs::write(
+                            built.join("capture.json"),
+                            serde_json::to_vec(&json!({"a11y": {"lang": measured, "unnamed_controls": unnamed}})).unwrap(),
+                        )
+                        .unwrap();
+                        for width in widths {
+                            std::fs::write(built.join(format!("screenshot-{width}.png")), &png).unwrap();
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(check.similarity.is_some(), pictured);
+                assert!(
+                    check.claims.iter().any(|claim| claim.title.contains("/about") && claim.title.contains("accessibility floor") && !claim.passed),
+                    "the accessibility floor still judges a route without reference screenshots: {check:?}"
+                );
+                if lang.is_some() {
+                    assert!(
+                        check.claims.iter().any(|claim| claim.title.contains("/about") && claim.title.contains("requested language") && !claim.passed),
+                        "{check:?}"
+                    );
+                } else {
+                    assert!(check.unknowns.iter().any(|unknown| unknown.contains("/about") && unknown.contains("language")), "{check:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_requested_language_does_not_restore_the_original_language_hint() {
+        let original = json!({"a11y": {"lang": "en", "unnamed_controls": 0}});
+        let built = json!({"a11y": {"lang": "", "unnamed_controls": 2}});
+        let notes = health_notes_with_language(&original, &built, false);
+        assert_eq!(notes, ["2 controls without a name (the original has 0)"]);
+        assert!(health_notes(&original, &built).iter().any(|note| note.contains("the original's is en")));
+    }
 
     #[test]
     fn rgba_rejects_non_hex_digits() {

@@ -18,8 +18,11 @@
   pwsh packaging/windows/sign.ps1 dist/craft-anything.exe dist/craft-anything.msi
 #>
 param(
-  [Parameter(Mandatory = $true, ValueFromRemainingArguments = $true)]
-  [string[]] $Files
+  [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
+  [string[]] $Files,
+  [switch] $Required,
+  [switch] $CheckOnly,
+  [switch] $CheckBuildEnvironment
 )
 $ErrorActionPreference = 'Stop'
 
@@ -44,10 +47,28 @@ function Invoke-SignTool([string[]] $Arguments) {
   if ($LASTEXITCODE -ne 0) { throw "signtool $($Arguments[0]) failed with exit code $LASTEXITCODE" }
 }
 
-$Files = $Files | ForEach-Object { (Resolve-Path $_).Path }
-$haveCert = [bool]$env:WINDOWS_CERTIFICATE
 $azureVars = 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_CERT_PROFILE'
+if ($CheckBuildEnvironment) {
+  # Signing material must never reach compilation. Prints nothing when the environment is clean.
+  if ($Required -or $CheckOnly -or $Files) { throw '-CheckBuildEnvironment is separate from signing' }
+  $names = @('WINDOWS_CERTIFICATE', 'WINDOWS_CERTIFICATE_PASSWORD') + $azureVars
+  if ($names | Where-Object { [Environment]::GetEnvironmentVariable($_) }) {
+    throw 'Compilation must not receive signing credentials; use a separate trusted signing step'
+  }
+  return
+}
+$haveCert = [bool]$env:WINDOWS_CERTIFICATE
 $haveAzure = -not ($azureVars | Where-Object { -not [Environment]::GetEnvironmentVariable($_) })
+
+if ($Required -and -not $haveCert -and -not $haveAzure) {
+  throw 'Nightly signing is required: configure WINDOWS_CERTIFICATE or the complete existing Azure signing configuration'
+}
+if ($CheckOnly) {
+  if ($Files) { throw '-CheckOnly does not sign files' }
+  return
+}
+if (-not $Files) { throw 'At least one file is required for signing' }
+$Files = $Files | ForEach-Object { (Resolve-Path $_).Path }
 
 if (-not $haveCert -and -not $haveAzure) {
   Write-Warn "Windows signing secrets not set (WINDOWS_CERTIFICATE or AZURE_*): leaving unsigned: $($Files -join ', ')"

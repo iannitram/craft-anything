@@ -37,6 +37,8 @@ const MAX_SCHEMA_TEXT: usize = 1 << 20;
 /// Schema text one walk keeps whole in all. Past it, schema text is cut at [`MAX_TEXT`] like other
 /// text, so schema rows that share an overflow chain can't multiply the file's size.
 const MAX_SCHEMA_TEXT_TOTAL: usize = 32 << 20;
+/// Most notes from the schema walk shown in an overview; a damaged schema can note every row.
+const MAX_SCHEMA_NOTES: usize = 20;
 
 const MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
@@ -116,7 +118,7 @@ pub struct Overview {
     /// Non-fatal observations about consistency.
     pub integrity_notes: Vec<String>,
     pub schema: Vec<SchemaObject>,
-    /// True when the schema listing hit the object cap.
+    /// True when the schema listing hit the object cap or part of its b-tree couldn't be read.
     pub schema_truncated: bool,
 }
 
@@ -138,7 +140,10 @@ impl Serialize for CellValue {
         match self {
             CellValue::Null => s.serialize_none(),
             CellValue::Int(v) => s.serialize_i64(*v),
-            CellValue::Real(v) => s.serialize_f64(*v),
+            CellValue::Real(v) if v.is_finite() => s.serialize_f64(*v),
+            // JSON has no infinity or NaN literal, and serde_json writes one as `null`, which a
+            // reader can't tell from a SQL NULL. Use SQLite's own text form instead.
+            CellValue::Real(v) => s.serialize_str(nonfinite_real_text(*v)),
             CellValue::Text { text, truncated } => {
                 if *truncated {
                     let mut m = s.serialize_map(Some(2))?;
@@ -265,18 +270,12 @@ struct BtreePage<'a> {
     header: usize,
     kind: u8,
     cells: usize,
-    pointers: usize,
-    pointers_end: usize,
+    btree: craft_sqlite::BtreePageHeader,
 }
 
 impl BtreePage<'_> {
     fn cell_offset(&self, index: usize) -> Option<usize> {
-        if index >= self.cells {
-            return None;
-        }
-        let pointer = self.pointers.checked_add(index.checked_mul(2)?)?;
-        let offset = usize::from(read_u16_be(self.data, pointer)?);
-        (offset >= self.pointers_end && offset < self.data.len()).then_some(offset)
+        craft_sqlite::btree_cell_offset(self.data, &self.btree, index).ok()
     }
 }
 
@@ -297,21 +296,7 @@ fn read_u16_be(data: &[u8], off: usize) -> Option<u16> {
 
 /// A SQLite big-endian varint (up to 9 bytes): (value, bytes consumed).
 fn varint(data: &[u8], off: usize) -> Option<(u64, usize)> {
-    let mut result: u64 = 0;
-    let mut i = 0usize;
-    while i < 9 {
-        let b = *data.get(off.checked_add(i)?)?;
-        if i == 8 {
-            result = (result << 8) | u64::from(b);
-            return Some((result, 9));
-        }
-        result = (result << 7) | u64::from(b & 0x7f);
-        if b & 0x80 == 0 {
-            return Some((result, i + 1));
-        }
-        i += 1;
-    }
-    None
+    craft_sqlite::read_varint(data.get(off..)?).ok()
 }
 
 fn version_string(n: u32) -> String {
@@ -335,17 +320,17 @@ impl<'a> SqliteDb<'a> {
             return Err(FormatError::Truncated("the 100-byte header does not fit".into()));
         }
         let raw_ps = read_u16_be(data, 16).unwrap_or(0);
-        let page_size: u32 = if raw_ps == 1 { 65_536 } else { u32::from(raw_ps) };
-        if page_size < 512 || !page_size.is_power_of_two() {
-            return Err(FormatError::Malformed(format!("page size {page_size} is not a power of two in 512..=65536")));
-        }
+        let page_size = craft_sqlite::page_size_from_raw(raw_ps).map_err(|err| match err {
+            craft_sqlite::Error::InvalidPageSize(size) => FormatError::Malformed(format!("page size {size} is not a power of two in 512..=65536")),
+            _ => FormatError::Malformed("invalid SQLite page size".into()),
+        })?;
         let write_version = *data.get(18).unwrap_or(&0);
         let read_version = *data.get(19).unwrap_or(&0);
         let reserved_space = *data.get(20).unwrap_or(&0);
-        let usable = (page_size as usize).saturating_sub(reserved_space as usize);
-        if usable < 480 {
-            return Err(FormatError::Malformed(format!("usable page size {usable} is too small")));
-        }
+        let usable = craft_sqlite::usable_page_size(page_size, reserved_space).map_err(|err| match err {
+            craft_sqlite::Error::UsablePageSizeTooSmall(usable) => FormatError::Malformed(format!("usable page size {usable} is too small")),
+            _ => FormatError::Malformed("invalid usable page size".into()),
+        })? as usize;
         let text_encoding = match read_u32_be(data, 56).unwrap_or(0) {
             1 => "utf-8",
             2 => "utf-16le",
@@ -408,23 +393,13 @@ impl<'a> SqliteDb<'a> {
         let base = self.page_base(pageno)?;
         let end = base.checked_add(self.usable)?.min(self.data.len());
         let data = self.data.get(base..end)?;
-        let header: usize = if pageno == 1 { 100 } else { 0 };
-        let kind = *data.get(header)?;
-        let header_size = match kind {
-            0x05 | 0x02 => 12,
-            0x0d | 0x0a => 8,
-            _ => return None,
-        };
-        let cells = usize::from(read_u16_be(data, header.checked_add(3)?)?);
-        let pointers = header.checked_add(header_size)?;
-        let pointers_end = pointers.checked_add(cells.checked_mul(2)?)?;
-        data.get(header..pointers_end)?;
-        Some(BtreePage { data, header, kind, cells, pointers, pointers_end })
+        let btree = craft_sqlite::parse_btree_page_header(data, pageno == 1).ok()?;
+        Some(BtreePage { data, header: btree.header_offset, kind: btree.kind, cells: btree.cells, btree })
     }
 
     /// Build the whole-database overview, including the schema.
     pub fn overview(&self) -> Overview {
-        let (schema, schema_truncated) = self.schema();
+        let (schema, schema_truncated, schema_notes) = self.schema();
         let file_size = self.data.len() as u64;
         let page_count_from_size = self.page_count();
         let mut notes = Vec::new();
@@ -443,30 +418,51 @@ impl<'a> SqliteDb<'a> {
         if self.header.freelist_pages > 0 {
             notes.push(format!("{} page(s) are on the freelist (deleted content may linger there; it is not read).", self.header.freelist_pages));
         }
+        let unshown = schema_notes.len().saturating_sub(MAX_SCHEMA_NOTES);
+        notes.extend(schema_notes.into_iter().take(MAX_SCHEMA_NOTES).map(|note| format!("Reading sqlite_schema: {note}")));
+        if unshown > 0 {
+            notes.push(format!("Reading sqlite_schema: {unshown} more note(s) not shown."));
+        }
         Overview { header: self.header.clone(), file_size, page_count_from_size, integrity_notes: notes, schema, schema_truncated }
     }
 
     /// Walk the `sqlite_schema` b-tree (rooted at page 1) and return its objects. Columns are
-    /// parsed from the whole CREATE statement; the text shown is cut at [`MAX_TEXT`] bytes.
-    pub fn schema(&self) -> (Vec<SchemaObject>, bool) {
-        let (mut objects, truncated) = self.whole_schema();
+    /// parsed from the whole CREATE statement; the text shown is cut at [`MAX_TEXT`] bytes. The
+    /// flag is true when the list or an object's metadata may be incomplete (an object or text
+    /// cap was hit, or part of the b-tree or a record couldn't be read). Notes say what was cut.
+    pub fn schema(&self) -> (Vec<SchemaObject>, bool, Vec<String>) {
+        let (mut objects, truncated, notes) = self.whole_schema();
         for object in &mut objects {
             for text in [&mut object.obj_type, &mut object.name, &mut object.tbl_name, &mut object.sql] {
                 cut_at_max_text(text);
             }
         }
-        (objects, truncated)
+        (objects, truncated, notes)
     }
 
     /// The schema objects with their whole text (up to [`MAX_SCHEMA_TEXT`] while
     /// [`MAX_SCHEMA_TEXT_TOTAL`] lasts), for reading rows.
-    fn whole_schema(&self) -> (Vec<SchemaObject>, bool) {
+    fn whole_schema(&self) -> (Vec<SchemaObject>, bool, Vec<String>) {
         let mut out = Vec::new();
         let mut w = RowWalk::new(MAX_SCHEMA_OBJECTS);
         w.text_cap = MAX_SCHEMA_TEXT;
         w.text_budget = MAX_SCHEMA_TEXT_TOTAL;
         self.collect_table_rows(&mut w, 1, 0);
-        let truncated = w.out.len() >= MAX_SCHEMA_OBJECTS;
+        let partial = w
+            .out
+            .iter()
+            .filter(|row| {
+                row.values.len() < 5
+                    || row
+                        .values
+                        .iter()
+                        .any(|value| matches!(value, CellValue::NotRead | CellValue::Text { truncated: true, .. } | CellValue::PartialBlob { .. }))
+            })
+            .count();
+        let truncated = w.incomplete || w.out.len() >= MAX_SCHEMA_OBJECTS || partial > 0;
+        if partial > 0 {
+            w.notes.push(format!("{partial} schema record(s) were read only partially; object metadata or column lists may be incomplete."));
+        }
         for row in w.out {
             // sqlite_schema columns: type, name, tbl_name, rootpage, sql.
             let get_text = |i: usize| match row.values.get(i) {
@@ -484,12 +480,12 @@ impl<'a> SqliteDb<'a> {
             let columns = if obj_type == "table" { parse_create_columns(&sql) } else { Vec::new() };
             out.push(SchemaObject { obj_type, name, tbl_name, rootpage, sql, columns });
         }
-        (out, truncated)
+        (out, truncated, w.notes)
     }
 
     /// Find a schema object (table/index/view/trigger) by name (case-insensitive).
     pub fn find_object(&self, name: &str) -> Option<SchemaObject> {
-        let (schema, _) = self.schema();
+        let (schema, ..) = self.schema();
         schema.into_iter().find(|o| o.name.eq_ignore_ascii_case(name))
     }
 
@@ -541,7 +537,7 @@ impl<'a> SqliteDb<'a> {
         let hit_cap = w.seen >= want && want > 0;
         let skipped = offset.min(w.seen);
         let mut page = w.out;
-        let (schema, _) = self.whole_schema();
+        let (schema, ..) = self.whole_schema();
         if let Some(table) = schema.iter().find(|o| o.obj_type == "table" && o.rootpage == rootpage) {
             let definitions = column_definitions(&table.sql);
             let generated: Vec<bool> = definitions.iter().map(|(_, rest)| is_virtual_column(rest)).collect();
@@ -771,17 +767,8 @@ impl<'a> SqliteDb<'a> {
     /// Assemble a cell payload: the local part plus any overflow-page chain, capped.
     fn assemble_payload(&self, page: &[u8], local_off: usize, payload_len: usize, is_table_leaf: bool, notes: &mut Vec<String>) -> Option<Vec<u8>> {
         let usable = self.usable;
-        // Maximum bytes stored on the page before spilling to overflow.
-        let x = if is_table_leaf { usable.saturating_sub(35) } else { ((usable.saturating_sub(12)) * 64 / 255).saturating_sub(23) };
-        let local = if payload_len <= x {
-            payload_len
-        } else {
-            let m = ((usable.saturating_sub(12)) * 32 / 255).saturating_sub(23);
-            let surplus = payload_len.saturating_sub(m);
-            let denom = usable.saturating_sub(4).max(1);
-            let k = m.saturating_add(surplus % denom);
-            if k <= x { k } else { m }
-        };
+        let kind = if is_table_leaf { craft_sqlite::PayloadKind::TableLeaf } else { craft_sqlite::PayloadKind::Index };
+        let local = craft_sqlite::local_payload_len(u32::try_from(usable).ok()?, payload_len as u64, kind)? as usize;
         let mut out = Vec::new();
         let first = page.get(local_off..local_off.checked_add(local)?)?;
         out.extend_from_slice(first);
@@ -821,44 +808,27 @@ impl<'a> SqliteDb<'a> {
 
 /// Decode a SQLite record (the "payload") into column values, cutting text at `text_cap` bytes.
 fn parse_record(payload: &[u8], text_encoding: &str, text_cap: usize) -> Vec<CellValue> {
+    let Ok((header, body)) = craft_sqlite::split_record(payload) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    let Some((hdr_len, n)) = varint(payload, 0) else { return out };
-    let hdr_len = hdr_len as usize;
-    if hdr_len > payload.len() || hdr_len < n {
-        return out;
-    }
-    // First read the serial types from the header region.
-    let mut types = Vec::new();
-    let mut p = n;
-    while p < hdr_len {
-        let Some((st, used)) = varint(payload, p) else { break };
-        types.push(st);
-        p = match p.checked_add(used) {
-            Some(v) => v,
-            None => break,
-        };
-        if types.len() >= MAX_COLUMNS {
-            break;
-        }
-    }
-    // Then read each value from the body region.
-    let mut body = hdr_len;
-    for st in types {
-        let (val, size) = decode_serial(st, payload, body, text_encoding, text_cap);
+    let mut header_offset = 0;
+    let mut body_offset = 0;
+    while out.len() < MAX_COLUMNS {
+        let Some((serial, used)) = varint(header, header_offset) else { break };
+        let (val, size) = decode_serial(serial, body, body_offset, text_encoding, text_cap);
         out.push(val);
-        body = body.saturating_add(size);
+        header_offset += used;
+        body_offset = body_offset.saturating_add(size);
     }
     out
 }
 
 /// Decode one serial-typed value at `off`; returns the value and its byte size.
 fn decode_serial(serial: u64, data: &[u8], off: usize, text_encoding: &str, text_cap: usize) -> (CellValue, usize) {
-    let size = match serial {
-        1..=4 => serial as usize,
-        5 => 6,
-        6 | 7 => 8,
-        n if n >= 12 => usize::try_from((n - 12) / 2).unwrap_or(usize::MAX),
-        _ => 0,
+    let size = match craft_sqlite::serial_type_len(serial) {
+        Ok(len) => usize::try_from(len).unwrap_or(usize::MAX),
+        Err(_) => 0,
     };
     if off > data.len() || (off == data.len() && size != 0) {
         return (CellValue::NotRead, size);
@@ -904,11 +874,7 @@ fn decode_serial(serial: u64, data: &[u8], off: usize, text_encoding: &str, text
 
 fn int_be(data: &[u8], off: usize, len: usize) -> CellValue {
     let Some(slice) = data.get(off..off.saturating_add(len)) else { return CellValue::Null };
-    let mut v: i64 = if slice.first().is_some_and(|b| b & 0x80 != 0) { -1 } else { 0 };
-    for &b in slice {
-        v = (v << 8) | i64::from(b);
-    }
-    CellValue::Int(v)
+    craft_sqlite::decode_signed_be_int(slice).map(CellValue::Int).unwrap_or(CellValue::Null)
 }
 
 fn text_value(slice: &[u8]) -> CellValue {
@@ -1474,12 +1440,34 @@ fn column_default(rest: &str, affinity: Affinity) -> (CellValue, bool) {
     (CellValue::Null, true)
 }
 
+/// The bytes of a blob literal whose quoted text is `quoted` (`X'00ff'`), or `None` when the
+/// quotes are unmatched or the hex digits are not an even number of pairs.
+fn hex_blob_bytes(quoted: &str) -> Option<Vec<u8>> {
+    if !quoted.starts_with('\'') || !quoted.ends_with('\'') || quoted.len() < 2 {
+        return None;
+    }
+    let hex = quoted.get(1..quoted.len().checked_sub(1)?)?;
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    hex.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let high = char::from(*pair.first()?).to_digit(16)?;
+            let low = char::from(*pair.get(1)?).to_digit(16)?;
+            Some((high * 16 + low) as u8)
+        })
+        .collect()
+}
+
 /// A literal DEFAULT as SQLite reads it into a column of this affinity: `NULL`, booleans, quoted
-/// or bare words, `X'…'`, numbers (with optional digit separators), hex integers and one
-/// parenthesized literal; anything else (an expression, a keyword) stays unknown. A TEXT column
-/// reads a number as text; a NUMERIC or REAL column reads
-/// text that is a number as that number (a REAL column then turns a whole number into a REAL, as
-/// it does for stored values); a BLOB column, or one with no type, keeps the literal's own type.
+/// or bare words, `X'…'` (with an optional sign), numbers (with optional digit separators), hex
+/// integers and a parenthesized literal; anything else (an expression, a keyword) stays unknown.
+/// A TEXT column reads a number as text; a NUMERIC or REAL column reads text that is a number as
+/// that number (a REAL column then turns a whole number into a REAL, as it does for stored
+/// values); a BLOB column, or one with no type, keeps the literal's own type.
 fn literal_default(tokens: &[&str], affinity: Affinity) -> Option<CellValue> {
     literal_value(tokens, affinity, true)
 }
@@ -1512,25 +1500,7 @@ fn literal_value(tokens: &[&str], affinity: Affinity, allow_words: bool) -> Opti
     if token.eq_ignore_ascii_case("X") {
         // `X'…'` is a blob; a bare `x` is just a word, so only a quoted next token starts one.
         if let Some(quoted) = tokens.get(1).filter(|quoted| quoted.starts_with('\'')) {
-            if !quoted.ends_with('\'') || quoted.len() < 2 {
-                return None;
-            }
-            let hex = quoted.get(1..quoted.len().checked_sub(1)?)?;
-            if !hex.len().is_multiple_of(2) {
-                return None;
-            }
-            let bytes: Option<Vec<u8>> = hex
-                .as_bytes()
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| {
-                    let high = char::from(*pair.first()?).to_digit(16)?;
-                    let low = char::from(*pair.get(1)?).to_digit(16)?;
-                    Some((high * 16 + low) as u8)
-                })
-                .collect();
-            let bytes = bytes?;
+            let bytes = hex_blob_bytes(quoted)?;
             return Some(blob_value(&bytes, bytes.len()));
         }
     }
@@ -1542,6 +1512,10 @@ fn literal_value(tokens: &[&str], affinity: Affinity, allow_words: bool) -> Opti
         // SQLite drops a unary plus before a literal, so `+X'41'` is still the blob.
         if token == "+" && value.eq_ignore_ascii_case("X") && tokens.get(2).is_some_and(|quoted| quoted.starts_with('\'')) {
             return literal_value(tokens.get(1..)?, affinity, false);
+        }
+        // Unary minus reads a blob as a number, so `-X'32'` is -2 and `-X'41'` is 0.
+        if token == "-" && value.eq_ignore_ascii_case("X") && tokens.get(2).is_some_and(|quoted| quoted.starts_with('\'')) {
+            return negated_blob_default(&hex_blob_bytes(tokens.get(2)?)?, affinity);
         }
         if let Some(text) = single_quoted(value) {
             if token == "+" {
@@ -1571,14 +1545,11 @@ fn literal_value(tokens: &[&str], affinity: Affinity, allow_words: bool) -> Opti
             })
         }
         // An integer literal that fits in 64 bits is written plainly (`007` reads '7', and
-        // `-9223372036854775808` keeps its sign); any other number is written in SQLite's REAL
-        // text form, since the schema's text is not the REAL it reads.
+        // `-9223372036854775808` keeps its sign); any other number keeps its source spelling
+        // when it fills a pre-ALTER row of a TEXT column.
         Affinity::Text => Some(match clean.parse::<i64>() {
             Ok(n) if integer => integer_default(n, affinity),
-            _ => {
-                let real = clean.parse::<f64>().ok()?;
-                text_value(real_text(real).as_bytes())
-            }
+            _ => text_value(clean.strip_prefix('+').unwrap_or(&clean).as_bytes()),
         }),
         Affinity::Numeric | Affinity::Real => numeric_value(&clean).and_then(finite),
         Affinity::Blob => match clean.parse::<i64>() {
@@ -1618,8 +1589,14 @@ fn text_default(text: &str, affinity: Affinity) -> Option<CellValue> {
     Some(text_value(text.as_bytes()))
 }
 
+/// The magnitude at which SQLite stops trusting a double to hold a 64-bit integer exactly
+/// (`sqlite3RealSameAsInt`): 2^51.
+const EXACT_REAL_INTEGER_LIMIT: f64 = 2_251_799_813_685_248.0;
+
 /// A `-'…'` default: SQLite coerces the quoted text to an INTEGER when it is written as one,
-/// otherwise to a REAL, negates it, and reads it with the column's affinity.
+/// otherwise to a REAL, negates it, and reads it with the column's affinity. The coercion keeps
+/// a REAL with no fractional part as an INTEGER inside ±2^51, so `-'1e3'` is -1000 and not
+/// -1000.0, while `-'1e16'` is beyond that range and stays a REAL.
 fn signed_quoted_default(text: &str, affinity: Affinity) -> Option<CellValue> {
     let text = text.trim_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
     // A separator inside quoted text is not the number the separator would join.
@@ -1632,22 +1609,44 @@ fn signed_quoted_default(text: &str, affinity: Affinity) -> Option<CellValue> {
         return Some(integer_default(neg, affinity));
     }
     let real = text.parse::<f64>().ok().filter(|n| n.is_finite())?;
+    // SQLite trusts a double to hold an integer only strictly below 2^51 in magnitude, and
+    // -2^51 itself; a whole REAL inside that range is negated as an INTEGER.
+    let integral = (real.fract() == 0.0 && (-EXACT_REAL_INTEGER_LIMIT..EXACT_REAL_INTEGER_LIMIT).contains(&real)).then_some(real as i64);
     let neg = -real;
     match affinity {
-        Affinity::Text => Some(text_value(real_text(neg).as_bytes())),
+        Affinity::Text => Some(match integral {
+            Some(n) => text_value(n.checked_neg()?.to_string().as_bytes()),
+            None => text_value(real_text(neg).as_bytes()),
+        }),
         Affinity::Numeric | Affinity::Real => {
-            let negated = if let Some(rest) = text.strip_prefix('-') { rest.to_string() } else { format!("-{}", text.strip_prefix('+').unwrap_or(text)) };
-            numeric_value(&negated).and_then(finite)
+            // Negate the REAL SQLite read (`neg`), not the text: folding the negated spelling
+            // back through the integer parse would wrap a magnitude of 2**63 onto i64::MIN.
+            finite(real_value(neg))
         }
-        Affinity::Blob => finite(CellValue::Real(neg)),
+        Affinity::Blob => match integral {
+            Some(n) => Some(CellValue::Int(n.checked_neg()?)),
+            None => finite(CellValue::Real(neg)),
+        },
+    }
+}
+
+/// A non-finite REAL in SQLite's own text form: `Inf`, `-Inf` or `NaN`. JSON cannot carry
+/// these as numbers (serde_json would write `null`), so they are serialized as this text.
+fn nonfinite_real_text(n: f64) -> &'static str {
+    if n.is_nan() {
+        "NaN"
+    } else if n.is_sign_negative() {
+        "-Inf"
+    } else {
+        "Inf"
     }
 }
 
 /// A REAL as SQLite writes it into a TEXT column (`%!.15g`): 15 significant digits, a decimal
 /// point always present, scientific notation outside 1e-4..1e15, and `Inf`/`-Inf` for infinity.
 fn real_text(n: f64) -> String {
-    if n.is_infinite() {
-        return if n.is_sign_negative() { "-Inf".to_string() } else { "Inf".to_string() };
+    if !n.is_finite() {
+        return nonfinite_real_text(n).to_string();
     }
     let scientific = format!("{n:.14e}");
     let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
@@ -1738,6 +1737,86 @@ fn number_kind(text: &str) -> Option<bool> {
     (numeric && text.parse::<f64>().is_ok()).then(|| !text.contains(['.', 'e', 'E']))
 }
 
+/// A `-X'…'` default: SQLite negates the number at the start of the blob's bytes (`X'3132'` is
+/// 12, so `-X'3132'` is -12) and reads the result with the column's affinity. A blob whose bytes
+/// hold no number at all is 0 (`X'41'` is `A`, so `-X'41'` is 0).
+fn negated_blob_default(bytes: &[u8], affinity: Affinity) -> Option<CellValue> {
+    let text = String::from_utf8_lossy(bytes);
+    let number = numeric_prefix(&text);
+    if number.is_empty() {
+        return Some(integer_default(0, affinity));
+    }
+    // An integer spelling keeps its exact value, which a REAL can't hold past 2^53.
+    if let Ok(n) = number.parse::<i64>()
+        && let Some(negated) = n.checked_neg()
+    {
+        return Some(integer_default(negated, affinity));
+    }
+    // A number with a fraction or exponent, an integer past 64 bits, or the negation of
+    // `-9223372036854775808` (2^63, which SQLite keeps as a REAL).
+    let value = number.parse::<f64>().ok()?;
+    // Before negating, SQLite's numeric scan takes a whole REAL as an INTEGER only inside
+    // [-2^51, 2^51) (`sqlite3RealSameAsInt`): `X'342E30'` (4.0) is -4, `2251799813685248.0` stays a REAL.
+    const EXACT: f64 = 2_251_799_813_685_248.0;
+    if value.fract() == 0.0 && (-EXACT..EXACT).contains(&value) {
+        return Some(integer_default(-(value as i64), affinity));
+    }
+    let negated = -value;
+    match affinity {
+        // A TEXT column keeps SQLite's spelling of an infinity, as other number literals here do.
+        Affinity::Text => Some(text_value(real_text(negated).as_bytes())),
+        // NUMERIC affinity (an INT column's too) still makes a whole REAL an INTEGER when it fits
+        // strictly inside 64 bits: SQLite keeps -2^63 itself as a REAL.
+        Affinity::Numeric if negated.fract() == 0.0 && negated > i64::MIN as f64 && negated < i64::MAX as f64 => Some(CellValue::Int(negated as i64)),
+        _ => finite(CellValue::Real(negated)),
+    }
+}
+
+/// The longest number at the start of `text` as SQLite reads text into a number: leading ASCII
+/// whitespace, an optional sign, digits with one decimal point, and an exponent whose digits
+/// follow. A byte that cannot continue the number ends it, and no digit at all gives an empty
+/// slice, which SQLite reads as zero.
+fn numeric_prefix(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while bytes.get(i).is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')) {
+        i = i.saturating_add(1);
+    }
+    let start = i;
+    if bytes.get(i).is_some_and(|b| matches!(b, b'+' | b'-')) {
+        i = i.saturating_add(1);
+    }
+    let mut digits = 0usize;
+    while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+        i = i.saturating_add(1);
+        digits = digits.saturating_add(1);
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i = i.saturating_add(1);
+        while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            i = i.saturating_add(1);
+            digits = digits.saturating_add(1);
+        }
+    }
+    if digits == 0 {
+        return "";
+    }
+    if bytes.get(i).is_some_and(|b| matches!(b, b'e' | b'E')) {
+        let mut end = i.saturating_add(1);
+        if bytes.get(end).is_some_and(|b| matches!(b, b'+' | b'-')) {
+            end = end.saturating_add(1);
+        }
+        let exponent = end;
+        while bytes.get(end).is_some_and(|b| b.is_ascii_digit()) {
+            end = end.saturating_add(1);
+        }
+        if end > exponent {
+            i = end;
+        }
+    }
+    text.get(start..i).unwrap_or("")
+}
+
 /// What a NUMERIC or REAL column makes of text that is a number, spaces around it allowed: an
 /// INTEGER when its value is whole and fits in 64 bits, else a REAL. `None` when the text isn't
 /// a number, so it stays text.
@@ -1748,8 +1827,14 @@ fn numeric_value(text: &str) -> Option<CellValue> {
         return Some(CellValue::Int(n));
     }
     let real = number.parse::<f64>().ok()?;
+    Some(real_value(real))
+}
+
+/// What a NUMERIC or REAL column makes of a REAL: an INTEGER when its value is whole and fits in
+/// 64 bits, else a REAL.
+fn real_value(real: f64) -> CellValue {
     // SQLite keeps a whole REAL as an integer only strictly inside the 64-bit range.
-    Some(if real.fract() == 0.0 && real > i64::MIN as f64 && real < i64::MAX as f64 { CellValue::Int(real as i64) } else { CellValue::Real(real) })
+    if real.fract() == 0.0 && real > i64::MIN as f64 && real < i64::MAX as f64 { CellValue::Int(real as i64) } else { CellValue::Real(real) }
 }
 
 /// SQLite reads a number too large for a REAL as infinity, which isn't shown; such a default
@@ -1791,30 +1876,45 @@ fn hex_integer(token: &str) -> Option<i64> {
     if negative { n.checked_neg() } else { Some(n) }
 }
 
-/// A single literal wrapped in one pair of parentheses, such as `(5)` or `('text')`. A
-/// parenthesized expression (`(5 + 1)`, `(lower('A'))`) stays unknown, as do nested parentheses.
+/// A single literal wrapped in one or more pairs of parentheses, such as `(5)`, `('text')`,
+/// `(+X'41')` or `((5))`. A parenthesized expression (`(5 + 1)`, `(lower('A'))`) stays unknown.
 fn parenthesized_literal(tokens: &[&str], affinity: Affinity) -> Option<CellValue> {
+    let mut start = 1;
+    let mut end = matching_parenthesis(tokens)?;
+    // SQLite reads any number of redundant parentheses around a constant as that constant, so
+    // unwrap each pair that encloses the whole value: `((5))` and `(((('x'))))` are those
+    // literals, while `((5) + 1)` is still an expression. Each pair removed is two tokens, so
+    // this is one pass over the tokens.
+    while start < end && tokens.get(start) == Some(&"(") && tokens.get(end.checked_sub(1)?) == Some(&")") {
+        start = start.saturating_add(1);
+        end = end.saturating_sub(1);
+    }
+    let inside = tokens.get(start..end)?;
+    match inside {
+        [one] => literal_value(&[*one], affinity, false),
+        [sign, _] if matches!(*sign, "+" | "-") || (*sign).eq_ignore_ascii_case("X") => literal_value(inside, affinity, false),
+        // A signed blob keeps its quoted hex beside the `X`, so it takes two tokens after the sign.
+        [sign, hex, _] if matches!(*sign, "+" | "-") && hex.eq_ignore_ascii_case("X") => literal_value(inside, affinity, false),
+        _ => None,
+    }
+}
+
+/// The index of the `)` that closes the `(` at the start of `tokens`.
+fn matching_parenthesis(tokens: &[&str]) -> Option<usize> {
     let mut depth = 0usize;
-    let mut close = None;
     for (i, token) in tokens.iter().enumerate() {
         match *token {
             "(" => depth = depth.saturating_add(1),
             ")" => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    close = Some(i);
-                    break;
+                    return Some(i);
                 }
             }
             _ => {}
         }
     }
-    let inside = tokens.get(1..close?)?;
-    match inside {
-        [one] => literal_value(&[*one], affinity, false),
-        [sign, _] if matches!(*sign, "+" | "-") || (*sign).eq_ignore_ascii_case("X") => literal_value(inside, affinity, false),
-        _ => None,
-    }
+    None
 }
 
 /// Split on top-level commas (ignoring commas inside parentheses, quotes and comments).
@@ -1947,6 +2047,17 @@ fn starts_column_constraint(token: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_serial_type_cannot_continue_into_the_record_body() {
+        let complete = [3, 1, 9, 9];
+        assert_eq!(parse_record(&complete, "utf-8", MAX_TEXT), [CellValue::Int(9), CellValue::Int(1)]);
+
+        // The first body's integer would complete the unfinished second serial
+        // type as 9 if the parser read past the declared header.
+        let truncated = [3, 1, 0x80, 9];
+        assert_eq!(parse_record(&truncated, "utf-8", MAX_TEXT), [CellValue::Int(9)]);
+    }
 
     /// A TEXT value cut inside a character drops the incomplete character, not a U+FFFD that
     /// wasn't in the database.
@@ -2191,6 +2302,7 @@ mod tests {
             ("x DEFAULT (NULL)", CellValue::Null),
             ("x INT DEFAULT (42)", CellValue::Int(42)),
             ("x INT DEFAULT (5) NOT NULL", CellValue::Int(5)),
+            ("x INT DEFAULT ((5))", CellValue::Int(5)),
             ("x INT DEFAULT (-2)", CellValue::Int(-2)),
             ("x TEXT DEFAULT ('hi')", text_value(b"hi")),
             ("x BLOB DEFAULT (X'00ff')", blob_value(&[0, 255], 2)),
@@ -2201,7 +2313,6 @@ mod tests {
             "x TEXT DEFAULT CURRENT_TIMESTAMP",
             "x DEFAULT (lower('A'))",
             "x DEFAULT (5+1)",
-            "x DEFAULT ((5))",
             "x INT DEFAULT 0x",
             "x INT DEFAULT 0x10000000000000000",
             "x INT DEFAULT 0x_F",
@@ -2214,6 +2325,29 @@ mod tests {
         }
         assert_eq!(blob_value(&[0, 255], 2), CellValue::Blob { len: 2, sha256_prefix: "06eb7d6a69ee19e5".into() });
         assert_eq!(literal_default(&sql_tokens("x''"), Affinity::Blob), Some(blob_value(&[], 0)));
+    }
+
+    #[test]
+    fn added_columns_negated_blob_defaults_coerce_like_sqlite() {
+        for (declaration, value) in [
+            ("x INT DEFAULT -X'41'", CellValue::Int(0)),
+            ("x NUMERIC DEFAULT -X'3227'", CellValue::Int(-2)),
+            ("x REAL DEFAULT -X'32'", CellValue::Real(-2.0)),
+            ("x TEXT DEFAULT -X'41'", text_value(b"0")),
+            ("x TEXT DEFAULT -X'302e3130'", text_value(b"-0.1")),
+            ("x BLOB DEFAULT -X'316533'", CellValue::Int(-1000)),
+            ("x DEFAULT -X''", CellValue::Int(0)),
+            ("x INT DEFAULT -X'2e35'", CellValue::Real(-0.5)),
+            ("x INT DEFAULT -X'2d33'", CellValue::Int(3)),
+            ("x INT DEFAULT -X'314535'", CellValue::Int(-100000)),
+            ("x INT DEFAULT -X'2b33'", CellValue::Int(-3)),
+            ("x INT DEFAULT -X'202031'", CellValue::Int(-1)),
+            ("x INT DEFAULT -X'313233616263'", CellValue::Int(-123)),
+            ("x INT DEFAULT -x'3227'", CellValue::Int(-2)),
+            ("x INT DEFAULT -X'FF'", CellValue::Int(0)),
+        ] {
+            short_record_case(declaration, vec![value], false);
+        }
     }
 
     #[test]
@@ -2249,8 +2383,11 @@ mod tests {
         assert_eq!(varint(&[0x00], 0), Some((0, 1)));
         assert_eq!(varint(&[0x7f], 0), Some((127, 1)));
         assert_eq!(varint(&[0x81, 0x00], 0), Some((128, 2)));
-        assert_eq!(varint(&[0xff; 9], 0).map(|(_, n)| n), Some(9));
+        assert_eq!(varint(&[0xff; 9], 0), Some((u64::MAX, 9)));
+        assert_eq!(varint(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01], 0), Some((1, 9)));
+        assert_eq!(varint(&[0x80; 8], 0), None);
         assert_eq!(varint(&[0x80], 0), None); // never terminates within range
+        assert_eq!(varint(&[], 1), None);
     }
 
     #[test]
@@ -2344,6 +2481,119 @@ mod tests {
         // find_object is case-insensitive.
         assert!(parsed.find_object("ITEMS").is_some());
         assert!(parsed.find_object("nope").is_none());
+    }
+
+    /// The schema's b-tree as an interior root on page 1 whose left child is `child` and whose
+    /// right child, page 3, is the fixture's schema leaf.
+    fn interior_schema_db(child: u32) -> Vec<u8> {
+        const PAGE: usize = craft_anything_testkit::sqlite::PAGE_SIZE;
+        let mut db = craft_anything_testkit::sqlite::simple_db();
+        let top = usize::from(u16::from_be_bytes([db[105], db[106]]));
+        let mut leaf = vec![0u8; PAGE];
+        leaf[..8].copy_from_slice(&db[100..108]);
+        leaf[8..10].copy_from_slice(&db[108..110]);
+        leaf[top..].copy_from_slice(&db[top..PAGE]);
+        db.extend(leaf);
+        db[28..32].copy_from_slice(&3u32.to_be_bytes());
+        let cell = PAGE - 5;
+        db[100] = 0x05;
+        db[103..105].copy_from_slice(&1u16.to_be_bytes());
+        db[105..107].copy_from_slice(&(cell as u16).to_be_bytes());
+        db[108..112].copy_from_slice(&3u32.to_be_bytes());
+        db[112..114].copy_from_slice(&(cell as u16).to_be_bytes());
+        db[cell..cell + 4].copy_from_slice(&child.to_be_bytes());
+        db[cell + 4] = 1;
+        db
+    }
+
+    #[test]
+    fn schema_walk_that_skips_part_of_the_tree_is_incomplete() {
+        let plain = craft_anything_testkit::sqlite::simple_db();
+        let ov = SqliteDb::parse(&plain).unwrap().overview();
+        assert!(!ov.schema_truncated);
+        assert!(ov.integrity_notes.is_empty());
+
+        // A left child that is the right child again (page 3), and one past the end of the file.
+        for (child, note) in [(3, "repeated b-tree child page 3"), (9, "unreadable b-tree page 9")] {
+            let db = interior_schema_db(child);
+            let ov = SqliteDb::parse(&db).unwrap().overview();
+            assert_eq!(ov.schema.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["items"]);
+            assert!(ov.schema_truncated, "child {child}");
+            assert!(ov.integrity_notes.iter().any(|n| n.contains(note)), "{:?}", ov.integrity_notes);
+            assert!(SqliteDb::parse(&db).unwrap().schema().1);
+        }
+
+        // Rows whose cell pointers leave the page: one, then more than the notes shown.
+        for bad in [1, MAX_SCHEMA_NOTES + 5] {
+            let mut db = plain.clone();
+            db[103..105].copy_from_slice(&(bad as u16 + 1).to_be_bytes());
+            for i in 0..bad {
+                db[110 + 2 * i..112 + 2 * i].copy_from_slice(&u16::MAX.to_be_bytes());
+            }
+            let ov = SqliteDb::parse(&db).unwrap().overview();
+            assert_eq!(ov.schema.len(), 1);
+            assert!(ov.schema_truncated);
+            let shown = ov.integrity_notes.iter().filter(|n| n.contains("unreadable row on page 1")).count();
+            assert_eq!(shown, bad.min(MAX_SCHEMA_NOTES), "{:?}", ov.integrity_notes);
+            assert_eq!(ov.integrity_notes.iter().any(|n| n.ends_with("5 more note(s) not shown.")), bad > MAX_SCHEMA_NOTES);
+        }
+    }
+
+    #[test]
+    fn partial_schema_overflow_is_disclosed_without_dropping_the_object() {
+        use craft_anything_testkit::sqlite::{PAGE_SIZE, table_db};
+        let sql = format!("CREATE TABLE t(first TEXT /*{}*/, last TEXT)", "x".repeat(12_000));
+        let intact = table_db(&sql, &[]);
+        let complete = SqliteDb::parse(&intact).unwrap().overview();
+        assert!(!complete.schema_truncated);
+        assert_eq!(complete.schema[0].columns.len(), 2);
+        assert!(complete.schema[0].sql.len() < sql.len(), "display-only shortening is not incomplete parsing");
+
+        for next in [0, 3, u32::MAX] {
+            let mut data = intact.clone();
+            // Page 3 is the first schema overflow page: end early, loop, or leave the file.
+            data[2 * PAGE_SIZE..2 * PAGE_SIZE + 4].copy_from_slice(&next.to_be_bytes());
+            let parsed = SqliteDb::parse(&data).unwrap();
+            let overview = parsed.overview();
+            assert_eq!(overview.schema.len(), 1);
+            assert_eq!(overview.schema[0].name, "t");
+            assert!(overview.schema[0].columns.len() < complete.schema[0].columns.len());
+            assert!(overview.schema_truncated, "overflow next page {next}");
+            assert!(parsed.schema().1);
+            assert!(overview.integrity_notes.iter().any(|note| note.contains("schema record")));
+        }
+    }
+
+    #[test]
+    fn schema_text_caps_are_reported_before_display_shortening() {
+        use craft_anything_testkit::sqlite::table_db;
+        let sql = format!("CREATE TABLE t(first TEXT /*{}*/, last TEXT)", "x".repeat(MAX_SCHEMA_TEXT));
+        let data = table_db(&sql, &[]);
+        let overview = SqliteDb::parse(&data).unwrap().overview();
+        assert_eq!(overview.schema.len(), 1);
+        assert!(overview.schema_truncated);
+        assert!(overview.integrity_notes.iter().any(|note| note.contains("schema record")));
+    }
+
+    #[test]
+    fn exhausted_schema_text_budget_marks_later_objects_partial() {
+        use craft_anything_testkit::sqlite::table_db;
+        let sql = format!("CREATE TABLE t(first TEXT /*{}*/, last TEXT)", "x".repeat(MAX_SCHEMA_TEXT - 100));
+        let mut data = table_db(&sql, &[]);
+        let copies = MAX_SCHEMA_TEXT_TOTAL / sql.len() + 2;
+        let pointer = [data[108], data[109]];
+        assert!(108 + 2 * copies < usize::from(u16::from_be_bytes(pointer)));
+        data[103..105].copy_from_slice(&(copies as u16).to_be_bytes());
+        // Repeated cells sharing one overflow chain exercise the real aggregate text budget.
+        for index in 0..copies {
+            data[108 + 2 * index..110 + 2 * index].copy_from_slice(&pointer);
+        }
+        let overview = SqliteDb::parse(&data).unwrap().overview();
+        assert_eq!(overview.schema.len(), copies);
+        assert_eq!(overview.schema[0].columns.len(), 2);
+        assert!(overview.schema.last().unwrap().columns.len() < 2);
+        assert!(overview.schema_truncated);
+        assert!(overview.integrity_notes.iter().any(|note| note.contains("schema record")));
     }
 
     #[test]
@@ -2531,6 +2781,14 @@ mod tests {
             CellValue::Blob { len, .. } => assert_eq!(len, 3),
             other => panic!("expected blob, got {other:?}"),
         }
+        // 6-byte signed integer, 8-byte signed integer, 8-byte float, and reserved serial types 10/11.
+        assert_eq!(decode_serial(5, &[0xff, 0xff, 0xff, 0xff, 0xff, 0xfe], 0, "utf-8", MAX_TEXT), (CellValue::Int(-2), 6));
+        assert_eq!(decode_serial(6, &(-42_i64).to_be_bytes(), 0, "utf-8", MAX_TEXT), (CellValue::Int(-42), 8));
+        assert_eq!(decode_serial(7, &3.5_f64.to_be_bytes(), 0, "utf-8", MAX_TEXT), (CellValue::Real(3.5), 8));
+        assert_eq!(decode_serial(10, &[], 0, "utf-8", MAX_TEXT), (CellValue::Null, 0));
+        assert_eq!(decode_serial(11, &[], 0, "utf-8", MAX_TEXT), (CellValue::Null, 0));
+        assert_eq!(craft_sqlite::serial_type_len(10), Err(craft_sqlite::Error::ReservedSerialType(10)));
+        assert_eq!(craft_sqlite::serial_type_len(11), Err(craft_sqlite::Error::ReservedSerialType(11)));
     }
 
     fn text(value: &str) -> CellValue {
@@ -2638,6 +2896,32 @@ mod tests {
         );
     }
 
+    /// JSON has no infinity or NaN literal, so serde_json would write a non-finite REAL as
+    /// `null`, the same JSON a SQL NULL gets. A non-finite REAL keeps SQLite's own text form
+    /// instead, while finite REALs stay JSON numbers. SQLite turns NaN into NULL when it stores
+    /// a value, but a hostile record can still hold those eight bytes, so decode that too.
+    #[test]
+    fn nonfinite_real_cells_serialize_as_text_not_null() {
+        use craft_anything_testkit::sqlite::{Val, table_db};
+        let bytes = table_db(
+            "CREATE TABLE t(a REAL)",
+            &[
+                (1, vec![Val::Real(f64::INFINITY)]),
+                (2, vec![Val::Real(f64::NEG_INFINITY)]),
+                (3, vec![Val::Real(f64::NAN)]),
+                (4, vec![Val::Null]),
+                (5, vec![Val::Real(1.5)]),
+            ],
+        );
+        let page = SqliteDb::parse(&bytes).expect("fixture parses").read_rows(2, 0, 10);
+        let values: Vec<serde_json::Value> = page.rows.iter().map(|row| serde_json::to_value(&row.values[0]).expect("serializes")).collect();
+        assert_eq!(
+            values,
+            vec![serde_json::json!("Inf"), serde_json::json!("-Inf"), serde_json::json!("NaN"), serde_json::Value::Null, serde_json::json!(1.5)]
+        );
+        assert_ne!(values[0], values[3], "an infinity is not a SQL NULL");
+    }
+
     /// The same holds for a WITHOUT ROWID key and for the default of a REAL column added later.
     #[test]
     fn real_keys_and_added_real_defaults_read_as_real() {
@@ -2665,20 +2949,20 @@ mod tests {
             ("x VARCHAR(10) DEFAULT -5.0", text("-5.0")),
             ("x TEXT DEFAULT 007", text("7")),
             ("x TEXT DEFAULT - 007", text("-7")),
-            ("x CLOB DEFAULT +1e3", text("1000.0")),
-            ("x TEXT DEFAULT 5.", text("5.0")),
-            ("x TEXT DEFAULT 0.10", text("0.1")),
-            ("x TEXT DEFAULT 1.50", text("1.5")),
-            ("x TEXT DEFAULT 0001.5", text("1.5")),
-            ("x TEXT DEFAULT 1e-7", text("1.0e-07")),
-            ("x TEXT DEFAULT 1e16", text("1.0e+16")),
-            ("x TEXT DEFAULT -0.0", text("0.0")),
-            ("x TEXT DEFAULT 99999999999999999999", text("1.0e+20")),
+            ("x CLOB DEFAULT +1e3", text("1e3")),
+            ("x TEXT DEFAULT 5.", text("5.")),
+            ("x TEXT DEFAULT 0.10", text("0.10")),
+            ("x TEXT DEFAULT 1.50", text("1.50")),
+            ("x TEXT DEFAULT 0001.5", text("0001.5")),
+            ("x TEXT DEFAULT 1e-7", text("1e-7")),
+            ("x TEXT DEFAULT 1e16", text("1e16")),
+            ("x TEXT DEFAULT -0.0", text("-0.0")),
+            ("x TEXT DEFAULT 99999999999999999999", text("99999999999999999999")),
             ("x TEXT DEFAULT -9223372036854775808", text("-9223372036854775808")),
-            ("x TEXT DEFAULT 9223372036854775808", text("9.22337203685478e+18")),
-            ("x TEXT DEFAULT -9223372036854775809", text("-9.22337203685478e+18")),
-            ("x TEXT DEFAULT 1e400", text("Inf")),
-            ("x TEXT DEFAULT -1e400", text("-Inf")),
+            ("x TEXT DEFAULT 9223372036854775808", text("9223372036854775808")),
+            ("x TEXT DEFAULT -9223372036854775809", text("-9223372036854775809")),
+            ("x TEXT DEFAULT 1e400", text("1e400")),
+            ("x TEXT DEFAULT -1e400", text("-1e400")),
             ("x TEXT DEFAULT TRUE", text("1")),
             // INTEGER and NUMERIC: text that is a number becomes one; a whole REAL an INTEGER.
             ("x INTEGER DEFAULT '7'", CellValue::Int(7)),
@@ -2712,6 +2996,32 @@ mod tests {
         short_record_case("x INTEGER DEFAULT '1e400'", vec![CellValue::Null], true);
     }
 
+    /// A row written before `ALTER TABLE … ADD COLUMN b TEXT DEFAULT …` is filled from the
+    /// stored default expression, and SQLite keeps a non-integer numeric literal's own spelling
+    /// there (`1e3`, not its REAL text `1000.0`); a literal too large for an i64 is kept the same
+    /// way, while an integer that fits still reads plainly.
+    #[test]
+    fn added_text_default_keeps_a_numeric_literal_spelling_before_the_alter() {
+        use craft_anything_testkit::sqlite::{Val, table_db};
+        for (literal, spelling) in [
+            ("1e3", "1e3"),
+            (".5", ".5"),
+            ("5.", "5."),
+            ("0.10", "0.10"),
+            ("-0.0", "-0.0"),
+            ("1e-5", "1e-5"),
+            ("0.5e1", "0.5e1"),
+            ("1e400", "1e400"),
+            ("9223372036854775808", "9223372036854775808"),
+            ("007", "7"),
+        ] {
+            let bytes = table_db(&format!("CREATE TABLE t(a TEXT, b TEXT DEFAULT {literal})"), &[(1, vec![Val::Text("old".into())])]);
+            let page = SqliteDb::parse(&bytes).expect("fixture parses").read_rows(2, 0, 10);
+            assert_eq!(page.rows[0].values, vec![text("old"), text(spelling)], "DEFAULT {literal}");
+            assert!(page.notes.is_empty(), "DEFAULT {literal}: {:?}", page.notes);
+        }
+    }
+
     /// Bare and double-quoted words, signed strings and digit separators take the column's
     /// affinity too (SQLite 3.51 readings).
     #[test]
@@ -2731,16 +3041,16 @@ mod tests {
             ("x REAL DEFAULT -'5'", CellValue::Real(-5.0)),
             ("x BLOB DEFAULT -'5'", CellValue::Int(-5)),
             ("x TEXT DEFAULT -'5'", text("-5")),
-            ("x TEXT DEFAULT -'1e3'", text("-1000.0")),
+            ("x TEXT DEFAULT -'1e3'", text("-1000")),
             ("x TEXT DEFAULT -'1.50'", text("-1.5")),
-            ("x TEXT DEFAULT -'1.0'", text("-1.0")),
+            ("x TEXT DEFAULT -'1.0'", text("-1")),
             ("x TEXT DEFAULT -'1000'", text("-1000")),
-            ("x TEXT DEFAULT -' 1e3 '", text("-1000.0")),
+            ("x TEXT DEFAULT -' 1e3 '", text("-1000")),
             ("x TEXT DEFAULT -' -5 '", text("5")),
             ("x INTEGER DEFAULT -'1e3'", CellValue::Int(-1000)),
             ("x INTEGER DEFAULT -'1.50'", CellValue::Real(-1.5)),
             ("x REAL DEFAULT -'1e3'", CellValue::Real(-1000.0)),
-            ("x BLOB DEFAULT -'1e3'", CellValue::Real(-1000.0)),
+            ("x BLOB DEFAULT -'1e3'", CellValue::Int(-1000)),
             ("x TEXT DEFAULT 1_000", text("1000")),
             ("x TEXT DEFAULT 1_000.5", text("1000.5")),
             ("x TEXT DEFAULT 1_000.", text("1000.")),
@@ -2781,6 +3091,30 @@ mod tests {
         }
     }
 
+    /// A signed quoted default whose text is a whole REAL reads as an INTEGER, because SQLite
+    /// keeps an exactly integral value inside ±2^51 as one (SQLite 3.37 and 3.51 readings).
+    #[test]
+    fn signed_quoted_defaults_keep_an_integral_number() {
+        for (declaration, value) in [
+            ("x BLOB DEFAULT -'1e3'", CellValue::Int(-1000)),
+            ("x DEFAULT -'5.'", CellValue::Int(-5)),
+            ("x TEXT DEFAULT -'1e3'", text("-1000")),
+            ("x TEXT DEFAULT -'5.'", text("-5")),
+            ("x TEXT DEFAULT -'1e-400'", text("0")),
+            // 2^51 is the last magnitude SQLite keeps; just past it the value is a REAL.
+            ("x BLOB DEFAULT -'2251799813685247.0'", CellValue::Int(-2_251_799_813_685_247)),
+            ("x BLOB DEFAULT -'-2251799813685248.0'", CellValue::Int(2_251_799_813_685_248)),
+            ("x BLOB DEFAULT -'2251799813685248.0'", CellValue::Real(-2_251_799_813_685_248.0)),
+            ("x BLOB DEFAULT -'-2251799813685249.0'", CellValue::Real(2_251_799_813_685_249.0)),
+            // The column's affinity still has the last word: a NUMERIC column turns a whole REAL
+            // back into an INTEGER, however large.
+            ("x NUMERIC DEFAULT -'1e16'", CellValue::Int(-10_000_000_000_000_000)),
+            ("x INTEGER DEFAULT -'1e16'", CellValue::Int(-10_000_000_000_000_000)),
+        ] {
+            short_record_case(declaration, vec![value], false);
+        }
+    }
+
     /// Hex and parenthesized literals take the column's affinity too (SQLite 3.51 readings).
     #[test]
     fn hex_and_parenthesized_defaults_take_the_column_affinity() {
@@ -2788,9 +3122,9 @@ mod tests {
             ("x TEXT DEFAULT 0x10", text("16")),
             ("x TEXT DEFAULT -0xFFFFFFFFFFFFFFFF", text("1")),
             ("x TEXT DEFAULT (5.0)", text("5.0")),
-            ("x TEXT DEFAULT (1e3)", text("1000.0")),
-            ("x TEXT DEFAULT (5.)", text("5.0")),
-            ("x TEXT DEFAULT (1e400)", text("Inf")),
+            ("x TEXT DEFAULT (1e3)", text("1e3")),
+            ("x TEXT DEFAULT (5.)", text("5.")),
+            ("x TEXT DEFAULT (1e400)", text("1e400")),
             ("x TEXT DEFAULT (- 007)", text("-7")),
             ("x TEXT DEFAULT (TRUE)", text("1")),
             ("x INTEGER DEFAULT ('7')", CellValue::Int(7)),
@@ -2801,6 +3135,29 @@ mod tests {
             ("x BLOB DEFAULT (5.0)", CellValue::Real(5.0)),
         ] {
             short_record_case(declaration, vec![value], false);
+        }
+    }
+
+    /// SQLite reads redundant parentheses around a constant as that constant: `((5))` is 5, and
+    /// every further pair reads the same as one, while a parenthesized expression stays unknown.
+    #[test]
+    fn redundant_parentheses_around_a_default_literal_read_as_the_literal() {
+        for (declaration, value) in [
+            ("x DEFAULT (5)", CellValue::Int(5)),
+            ("x TEXT DEFAULT ('hi')", text("hi")),
+            ("x BLOB DEFAULT (X'00ff')", blob_value(&[0, 255], 2)),
+            ("x REAL DEFAULT (-1.5)", CellValue::Real(-1.5)),
+            ("x DEFAULT (NULL)", CellValue::Null),
+        ] {
+            let (head, single) = declaration.split_once("DEFAULT ").expect("a DEFAULT clause");
+            let literal = single.trim().strip_prefix('(').and_then(|inner| inner.strip_suffix(')')).expect("one pair");
+            for depth in [2usize, 3, 10] {
+                let nested = format!("{head}DEFAULT {}{literal}{}", "(".repeat(depth), ")".repeat(depth));
+                short_record_case(&nested, vec![value.clone()], false);
+            }
+        }
+        for declaration in ["x DEFAULT ((5+1))", "x DEFAULT ((lower('A')))", "x DEFAULT (((5) + 1))", "x INT DEFAULT ((0x10000000000000000))"] {
+            short_record_case(declaration, vec![CellValue::Null], true);
         }
     }
 

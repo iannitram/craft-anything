@@ -81,7 +81,7 @@ fn chinese_startup_language_menu_and_saved_selection() {
         h.run_steps(3);
         assert_eq!(i18n::language(), other, "language choice at {choice_rect:?}");
         assert_eq!(h.state().settings.language, other);
-        let selected = h.state().engine.session().settings.clone();
+        let mut selected = h.state().engine.session().settings.clone();
         assert_eq!(selected.language, other, "the UI must propagate the choice to the engine session");
 
         // Verify the persisted settings representation and the next startup using only a
@@ -129,6 +129,7 @@ fn chinese_startup_language_menu_and_saved_selection() {
     for (code, native, label) in [
         ("de", "Deutsch", "Sprache"),
         ("fr", "Français", "Langue"),
+        ("it", "Italiano", "Lingua"),
         ("ja", "日本語", "言語"),
         ("ka", "ქართული", "ენა"),
         ("ko", "한국어", "언어"),
@@ -229,6 +230,30 @@ fn builder_replacement_notices(dir: &Path) {
         h.state_mut().hub = hub;
         assert_eq!(h.state_mut().builder_backend(Some("Off")).as_deref(), Some("Yeni AI {saved} {used}"));
         assert_eq!(h.state().state.toasts.last(), Some(&(notice("Off", "Yeni AI {saved} {used}"), false)), "{code}");
+
+        // Deliver the same worker response as Just ask, with deliberately unrelated English
+        // wording: the UI must use the structured names, never parse the headless sentence.
+        for (saved, used) in [("Off", "Claude"), ("Önceki {used}", "Yeni {saved} {used}")] {
+            h.state_mut().state.toasts.clear();
+            let result = serde_json::json!({
+                "project": dir,
+                "question": "where?",
+                "answered": {
+                    "answer": "In app.", "from": "the_files", "backend": used,
+                    "builder_replacement": {"saved": saved, "used": used},
+                    "builder_notice": "Headless English wording is independent."
+                }
+            });
+            h.state_mut().jobs.spawn("Question fixture", false, move |_| {
+                Ok(craft_anything_ui_egui::Done::Acted { tool: "rebuild_question_ask", params: serde_json::Value::Null, result: Ok(result) })
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while h.state().state.toasts.is_empty() && std::time::Instant::now() < deadline {
+                h.step();
+                std::thread::yield_now();
+            }
+            assert_eq!(h.state().state.toasts.last(), Some(&(notice(saved, used), false)), "{code}: Just ask");
+        }
     }
     i18n::set_language("en");
 }
