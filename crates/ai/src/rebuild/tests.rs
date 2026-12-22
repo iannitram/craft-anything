@@ -6638,3 +6638,23 @@ fn a_cancelled_notes_step_is_logged_apart_from_a_failed_status_save() {
         assert!(!logged.contains(private), "the log repeats {private}: {logged}");
     }
 }
+
+/// R5.3: a signed-out remote Claude Code stops before its first turn, as locally; a Codex status
+/// can't see another provider's key, so a signed-out Codex leaves the error to its run.
+#[test]
+fn a_remote_signed_out_claude_build_stops_before_it_starts_but_codex_does_not() {
+    use crate::cli_agents::AgentAdapters;
+    let adapters = AgentAdapters::built_in();
+    let status = |signed_in| crate::SignIn { signed_in, ..Default::default() };
+    let claude = adapters.for_agent("claude-code");
+    let options = crate::BackendOptions::default();
+    let error = super::remote_signed_out_error("claude-code", "box", "claude", &options, claude.as_ref(), &status(false)).expect("refused");
+    assert!(error.message.contains("Claude Code isn't signed in on box"), "{}", error.message);
+    assert!(error.remediation.unwrap_or_default().contains("auth login"));
+    assert!(super::remote_signed_out_error("claude-code", "box", "claude", &options, claude.as_ref(), &status(true)).is_none(), "a signed-in one goes on");
+    let codex = adapters.for_agent("codex");
+    assert!(
+        super::remote_signed_out_error("codex", "box", "codex", &options, codex.as_ref(), &status(false)).is_none(),
+        "Codex may use another provider's key"
+    );
+}

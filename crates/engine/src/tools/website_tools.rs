@@ -85,9 +85,8 @@ pub struct SiteBrowser {
     pub endpoint: Endpoint,
     pub product: String,
     pub version: String,
-    pub url: Mutex<String>,
-    /// What went wrong while the last page opened ([`page_health`]); web_site_capture records it.
-    pub health: Mutex<Value>,
+    /// What the site's tab shows, as `web_site_open` left it.
+    shown: Mutex<ShownPage>,
     /// The site key whose saved sign-in this browser started with; `None`: a fresh private profile.
     pub signed_in: Option<String>,
     /// Revision of the saved profile copied at launch; `None` for a fresh profile.
@@ -97,6 +96,21 @@ pub struct SiteBrowser {
     /// `web_site_close` closed that tab already.
     tab_closed: AtomicBool,
     _owner: Mutex<Browser>,
+}
+
+/// What the site's tab shows. Replaced as a whole the moment `web_site_open` sends its tab to an
+/// address, so an open that fails part-way leaves nothing from the page before it; an open that
+/// fails before that leaves it as it was, as the tab is.
+#[derive(Debug, Default)]
+struct ShownPage {
+    /// In the private browser, the tab `web_site_open` loaded the site in. The tools after it read
+    /// that tab: the browser can list a page of its own (its new-tab page) first (#3151).
+    tab: Option<String>,
+    /// The address `web_site_open` was asked for, before any redirect.
+    requested: String,
+    /// What went wrong while it loaded ([`page_health`]), which web_site_capture records; `None`
+    /// until it finished loading.
+    health: Option<Value>,
 }
 
 impl Drop for SiteBrowser {
@@ -182,6 +196,46 @@ pub(crate) fn shown_url(url: &str) -> String {
     web_common::sanitize_url(url).split(['?', '#']).next().unwrap_or_default().to_string()
 }
 
+/// New-tab pages browsers load from the web (host, path start): Edge's and Chrome's.
+const WEB_NEW_TAB_PAGES: [(&str, &str); 2] = [("ntp.msn.com", "/edge/ntp"), ("www.google.com", "/_/chrome/newtab")];
+
+/// Whether `here` is a page of the browser's own rather than a website: only http(s) addresses are
+/// ever opened ([`check_url`]), so any other scheme (`chrome:`, `edge:`, `about:`,
+/// `chrome-search:`, `brave:`, `vivaldi:`…) is the browser's, and so are the new-tab pages it
+/// loads from the web, unless that page is what `opened` (the address the site was opened at)
+/// already was. Nothing is compared with the opened address otherwise, so a site that redirected
+/// elsewhere (to `www.`, a country domain or a sign-in host) is still captured.
+///
+/// The opened address counts only when written plainly (see `plain`): the exemption fails closed,
+/// so an oddly written one is not exempt and the page the tab shows is judged as it is.
+fn browsers_own_page(here: &str, opened: &str) -> bool {
+    // The address's host and the rest after it, lower-cased, and whether that host was written
+    // plainly; `None` for a scheme other than http(s). The host loses the scheme's default port
+    // written exactly and a final dot.
+    let web = |u: &str| {
+        let u = u.trim().to_ascii_lowercase();
+        let (rest, port) = match u.strip_prefix("https://") {
+            Some(r) => (r, ":443"),
+            None => (u.strip_prefix("http://")?, ":80"),
+        };
+        let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+        // A sign-in part is set aside to read the page the browser shows; it makes the address
+        // not plain.
+        let (signed, host) = authority.rsplit_once('@').map_or((false, authority), |(_, h)| (true, h));
+        let host = host.strip_suffix(port).unwrap_or(host);
+        let host = host.strip_suffix('.').unwrap_or(host);
+        // Only letters, digits, dots and hyphens: no backslash, percent sign, other port
+        // spelling, space or control character.
+        let plain = !signed && !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+        Some((host.to_string(), path.to_string(), plain))
+    };
+    let new_tab = |(host, path, _): &(String, String, bool)| WEB_NEW_TAB_PAGES.iter().any(|(h, p)| host == h && path.starts_with(p));
+    match web(here) {
+        None => true,
+        Some(shown) => new_tab(&shown) && !web(opened).is_some_and(|o| o.2 && new_tab(&o)),
+    }
+}
+
 /// Open a page, reusing a live browser only when its requested profile still matches.
 fn web_site_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: OpenParams = parse_params(params)?;
@@ -226,8 +280,7 @@ fn web_site_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
                 endpoint: b.endpoint.clone(),
                 product: b.product.clone(),
                 version: b.version.clone(),
-                url: Mutex::new(String::new()),
-                health: Mutex::new(Value::Null),
+                shown: Mutex::new(ShownPage::default()),
                 signed_in: want.clone(),
                 sign_in_revision: revision,
                 own_tab: None,
@@ -240,17 +293,23 @@ fn web_site_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     };
     drop(reservation);
     ctx.report(None, format!("Loading {url}…"));
-    let mut client = page_client(&site, &dl)?;
-    let r = navigate(&mut client, &url, p.width, p.height, p.settle_ms, &dl).and_then(|health| Ok((health, page_facts(&mut client, &dl)?)));
+    let (mut client, tab) = page_client(&site, true, &dl)?;
+    let r = prepare_page(&mut client, p.width, p.height, &dl)
+        .and_then(|()| {
+            // The tab is about to go to `url`: from here, even if the open fails, the tools after
+            // it read this tab and judge its page by this address, with no health known for it.
+            if let Ok(mut s) = site.shown.lock() {
+                *s = ShownPage { tab: site.own_tab.is_none().then_some(tab), requested: url.clone(), health: None };
+            }
+            load(&mut client, &url, p.settle_ms, &dl)
+        })
+        .and_then(|health| Ok((health, page_facts(&mut client, &dl)?)));
     cleanup(&mut client, &dl);
     let (health, facts) = r?;
+    if let Ok(mut s) = site.shown.lock() {
+        s.health = Some(health.clone());
+    }
     let final_url = facts.get("url").and_then(Value::as_str).unwrap_or(&url).to_string();
-    if let Ok(mut u) = site.url.lock() {
-        u.clone_from(&final_url);
-    }
-    if let Ok(mut h) = site.health.lock() {
-        h.clone_from(&health);
-    }
     // Clean room keeps what a visitor sees: not the page's load errors, failed requests or size in
     // elements. A dialog the page opened is something a visitor sees, so it's said either way.
     let dialogs = health.get("dialogs").cloned().unwrap_or_else(|| json!([]));
@@ -399,8 +458,7 @@ fn own_tab(ep: &Endpoint, dl: &Deadline) -> Result<SiteBrowser, ToolError> {
         _owner: Mutex::new(Browser::attached(ep, &product, &protocol)),
         product,
         version: protocol,
-        url: Mutex::new(String::new()),
-        health: Mutex::new(Value::Null),
+        shown: Mutex::new(ShownPage::default()),
         signed_in: None,
         sign_in_revision: None,
         own_tab: Some(id.to_string()),
@@ -437,12 +495,35 @@ fn open_site(ctx: &mut Ctx<'_>, dl: &Deadline) -> Result<Arc<SiteBrowser>, ToolE
     })
 }
 
-fn page_client(site: &SiteBrowser, dl: &Deadline) -> Result<CdpClient, ToolError> {
+/// A connection to the site's tab ([`site_target`]) and that tab's id.
+fn page_client(site: &SiteBrowser, opening: bool, dl: &Deadline) -> Result<(CdpClient, String), ToolError> {
     let b = site.handle();
     let targets = cdp::json_list(&site.endpoint, dl)?;
-    let target = web_common::pick_target(&targets, site.own_tab.as_deref(), Some("page"))?;
+    let target = site_target(site, &targets, opening)?;
+    let id = target.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
     // Nobody sits at this private browser, so a page's own alert would hold it until the deadline.
-    web_common::connect_target(&b, target, PAGE_MAX_MESSAGE, dl).map(CdpClient::answering_dialogs)
+    web_common::connect_target(&b, target, PAGE_MAX_MESSAGE, dl).map(|c| (CdpClient::answering_dialogs(c), id))
+}
+
+/// The tab the website tools work on: the study tab in the person's browser, else the tab
+/// `web_site_open` loaded the site in. The browser's first listed page is used only before a site
+/// was opened, or by `web_site_open` (`opening`) once that tab has closed: the browser lists the
+/// page that was active last first, which can be its own new-tab page rather than the site (#3151).
+fn site_target<'a>(site: &SiteBrowser, targets: &'a [Value], opening: bool) -> Result<&'a Value, ToolError> {
+    if site.own_tab.is_some() {
+        return web_common::pick_target(targets, site.own_tab.as_deref(), Some("page"));
+    }
+    let Some(id) = site.shown.lock().ok().and_then(|s| s.tab.clone()) else {
+        return web_common::pick_target(targets, None, Some("page"));
+    };
+    match targets.iter().find(|t| t.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+        Some(t) => Ok(t),
+        None if opening => web_common::pick_target(targets, None, Some("page")),
+        None => {
+            Err(ToolError::new(ErrorCode::NotFound, "The tab the website was opened in has closed.")
+                .with_remediation("Open the site again with web_site_open."))
+        }
+    }
 }
 
 /// Size the page and pin light mode, so captures don't depend on this computer's theme.
@@ -454,13 +535,24 @@ fn set_viewport(client: &mut CdpClient, width: u32, height: u32, dl: &Deadline) 
 
 /// Open `url` and wait for it to settle; returns what went wrong while it loaded ([`page_health`]).
 pub(crate) fn navigate(client: &mut CdpClient, url: &str, width: u32, height: u32, settle_ms: u64, dl: &Deadline) -> Result<Value, ToolError> {
+    prepare_page(client, width, height, dl)?;
+    load(client, url, settle_ms, dl)
+}
+
+/// Get the tab ready to load a page: its events on, its size set. The tab still shows what it did.
+fn prepare_page(client: &mut CdpClient, width: u32, height: u32, dl: &Deadline) -> Result<(), ToolError> {
     client.call("Page.enable", json!({}), None, dl)?;
     // Errors and failed requests are read from the browser's own events; a browser that refuses
     // one of these still loads the page.
     for domain in ["Runtime.enable", "Log.enable", "Network.enable"] {
         let _ = client.call(domain, json!({}), None, dl);
     }
-    set_viewport(client, width, height, dl)?;
+    set_viewport(client, width, height, dl)
+}
+
+/// Send a tab made ready by [`prepare_page`] to `url` and wait for it to settle; returns what went
+/// wrong while it loaded ([`page_health`]).
+fn load(client: &mut CdpClient, url: &str, settle_ms: u64, dl: &Deadline) -> Result<Value, ToolError> {
     let r = client.call("Page.navigate", json!({"url": url}), None, dl)?;
     if let Some(err) = r.get("errorText").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         return Err(ToolError::new(ErrorCode::ProgramFailed, format!("the page didn't load: {err}"))
@@ -705,8 +797,16 @@ fn web_page_states_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     }
     let dl = deadline(ctx, p.timeout_secs.max(30))?;
     let site = open_site(ctx, &dl)?;
-    let out = create_absent_dir(&p.output_directory)?;
-    let mut client = page_client(&site, &dl)?;
+    // The tab first: a refusal (its tab has closed) leaves no folder behind, so the same call
+    // works once the site is open again.
+    let (mut client, _) = page_client(&site, false, &dl)?;
+    let out = match create_absent_dir(&p.output_directory) {
+        Ok(out) => out,
+        Err(e) => {
+            cleanup(&mut client, &dl);
+            return Err(e);
+        }
+    };
     let r = (|| -> Result<(String, Vec<Value>, usize), ToolError> {
         client.call("Page.enable", json!({}), None, &dl)?;
         set_viewport(&mut client, p.width, 900, &dl)?;
@@ -1018,7 +1118,7 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     p.include_html &= !visitor;
     let dl = deadline(ctx, p.timeout_secs.max(30))?;
     let site = open_site(ctx, &dl)?;
-    let mut client = page_client(&site, &dl)?;
+    let (mut client, _) = page_client(&site, false, &dl)?;
     // A site that didn't open leaves the browser on its own error page (or a blank one), which
     // would be captured as if it were the site (#158).
     let here = or_logged("read the address", eval(&mut client, "location.href", &dl)).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
@@ -1026,6 +1126,18 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         cleanup(&mut client, &dl);
         return Err(ToolError::new(ErrorCode::NotFound, "The website didn't open, so there's nothing to capture: the browser is showing its own error page.")
             .with_remediation("Open the site again with web_site_open and make sure it loads."));
+    }
+    // Nor is a page of the browser's own, such as its new-tab page (#3151). Compared with the
+    // address asked for, not where it landed: a site that lands on a new-tab page wasn't asked
+    // for one.
+    let opened = site.shown.lock().map(|s| s.requested.clone()).unwrap_or_default();
+    if browsers_own_page(&here, &opened) {
+        cleanup(&mut client, &dl);
+        return Err(ToolError::new(
+            ErrorCode::NotFound,
+            format!("The browser showed a page of its own ({}) instead of the website, so it wasn't captured.", shown_url(&here)),
+        )
+        .with_remediation("Try again: open the site again with web_site_open at its plain address (such as https://example.com/), then capture it."));
     }
     let out = match create_absent_dir(&p.output_directory) {
         Ok(out) => out,
@@ -1044,8 +1156,10 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let html_bytes = html.0;
     if visitor {
         visitor_view(&mut blueprint);
-    } else if let (Value::Object(b), Ok(h)) = (&mut blueprint, site.health.lock()) {
-        b.insert("health".into(), h.clone());
+    } else if let (Value::Object(b), Ok(s)) = (&mut blueprint, site.shown.lock()) {
+        // An open that stopped before the page finished loading left no health for it.
+        let health = s.health.clone().unwrap_or_else(|| json!({"unknown": "The page didn't finish loading when it was opened, so its errors weren't read."}));
+        b.insert("health".into(), health);
     }
     let signed_in = site.signed_in.is_some();
     let own_browser = site.own_tab.is_some();
@@ -1374,7 +1488,9 @@ fn health_section(b: &Value) -> String {
     let list = |p: &str| b.pointer(p).and_then(Value::as_array).cloned().unwrap_or_default();
     let (errors, failed) = (list("/health/errors"), list("/health/failed_requests"));
     let mut md = String::from("## Page health\n\n");
-    if errors.is_empty() && failed.is_empty() {
+    if let Some(why) = b.pointer("/health/unknown").and_then(Value::as_str) {
+        md.push_str(&format!("Not known: {why}\n\n"));
+    } else if errors.is_empty() && failed.is_empty() {
         md.push_str("It loaded without script errors or failed requests.\n\n");
     } else {
         for e in errors.iter().take(10) {
@@ -1487,6 +1603,9 @@ fn web_site_close(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
 
 #[cfg(test)]
 mod own_browser_tests;
+
+#[cfg(test)]
+mod opened_tab_tests;
 
 #[cfg(test)]
 mod tests {

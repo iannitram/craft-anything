@@ -60,6 +60,8 @@ pub fn custom_toolset(id: &str) -> Option<Toolset> {
 #[derive(Debug, Clone)]
 pub struct Registry {
     specs: Vec<ToolSpec>,
+    /// How many of `specs` are built in; the rest came at run time.
+    built_in: usize,
     index: BTreeMap<&'static str, usize>,
     /// Input schemas, built once here: a tool's type generates its schema on each call otherwise,
     /// and every call through the engine passes its params through that schema.
@@ -79,7 +81,7 @@ impl Registry {
             kept.push(s);
         }
         let schemas = kept.iter().map(|s| (s.id, (s.input_schema)())).collect();
-        Registry { specs: kept, index, schemas }
+        Registry { built_in: kept.len(), specs: kept, index, schemas }
     }
 
     pub fn with_all_tools() -> Self {
@@ -146,6 +148,12 @@ impl Registry {
     /// A tool by its id or its CLI name (kebab-case).
     pub fn get(&self, id: &str) -> Option<&ToolSpec> {
         self.index.get(id.replace('-', "_").as_str()).and_then(|i| self.specs.get(*i))
+    }
+
+    /// Whether a plugin brought the tool. Its group doesn't tell: a plugin may have the id of a
+    /// built-in one.
+    pub fn is_plugins(&self, id: &str) -> bool {
+        self.index.get(id).is_some_and(|i| *i >= self.built_in)
     }
 
     pub fn all(&self) -> &[ToolSpec] {

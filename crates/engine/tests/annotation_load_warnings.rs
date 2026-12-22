@@ -1,9 +1,11 @@
 //! A target with no saved annotations opens quietly; one whose saved annotations can't be read
-//! still opens with none, and says why. This is its own test binary because it installs the
-//! process's logger, which the engine's unit tests leave to one test in `website_tools`.
+//! still opens with none, and says why; a readable one loads. This is its own test binary because
+//! it installs the process's logger, which the engine's unit tests leave to one test in
+//! `website_tools`.
 
 use craft_anything_engine::Session;
 use craft_anything_engine::project::{Project, Purpose};
+use craft_anything_engine::session::Annotations;
 use craft_anything_engine::target::Target;
 use craft_anything_platform::sync::Mutex;
 use std::sync::PoisonError;
@@ -50,4 +52,12 @@ fn adding_a_target_warns_about_unreadable_annotations_but_not_missing_ones() {
     let id = session.add_target(corrupt);
     assert!(session.target(&id).unwrap().annotations.comments.is_empty());
     assert_eq!(warnings_about("corrupt-annotations.bin"), 1, "unreadable saved annotations are reported");
+
+    let valid = Target::from_bytes(dir.join("valid-annotations.bin"), "valid-annotations.bin".into(), b"\x7fELF\x02\x01 three".to_vec());
+    let mut stored = Annotations::default();
+    stored.comments.insert(0x1000, "saved earlier".into());
+    project.save_annotations(&valid.sha256, &stored).unwrap();
+    let id = session.add_target(valid);
+    assert_eq!(session.target(&id).unwrap().annotations.comments.get(&0x1000).map(String::as_str), Some("saved earlier"));
+    assert_eq!(warnings_about("valid-annotations.bin"), 0, "readable saved annotations load quietly");
 }

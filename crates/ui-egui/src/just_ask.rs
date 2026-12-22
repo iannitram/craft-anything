@@ -14,12 +14,13 @@ use craft_anything_engine::questions::{self, AskedQuestion};
 use craft_anything_engine::workspace::Workspace;
 use egui::{RichText, Ui};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
 
 /// A question and, once it's come, its answer (or why there isn't one).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Asked {
     pub question: String,
+    /// The job that is answering it. None for one kept from before.
+    pub job: Option<u64>,
     pub answer: Option<Result<Answer, String>>,
     /// How many feed items came before it: where it shows in the conversation.
     pub after: usize,
@@ -29,11 +30,19 @@ pub struct Asked {
     reveal: bool,
 }
 
+impl Asked {
+    /// The answer came, or why there is none: it's brought into view.
+    pub fn settle(&mut self, answer: Result<Answer, String>) {
+        self.answer = Some(answer);
+        self.reveal = true;
+    }
+}
+
 impl From<AskedQuestion> for Asked {
     /// One kept from before, folded away.
     fn from(a: AskedQuestion) -> Self {
         let answer = Answer { text: a.answer, from_session: a.from_session, backend: a.backend, cost_usd: a.cost_usd };
-        Asked { question: a.question, answer: Some(Ok(answer)), after: a.after, collapsed: true, reveal: false }
+        Asked { question: a.question, job: None, answer: Some(Ok(answer)), after: a.after, collapsed: true, reveal: false }
     }
 }
 
@@ -89,16 +98,17 @@ impl CraftApp {
         self.load_asked(&ws);
         let root = ws.root;
         let after = self.state.feed.len();
-        self.asked.entry(root.clone()).or_default().push(Asked { question: question.clone(), answer: None, after, collapsed: false, reveal: true });
         let backend = crate::project::chat_ai_answers(self);
-        self.act("rebuild_question_ask", json!({"project": root, "question": question, "backend": backend}), tr("Ask about the build"));
+        let job = self.act("rebuild_question_ask", json!({"project": root, "question": question, "backend": backend}), tr("Ask about the build"));
+        self.asked.entry(root).or_default().push(Asked { question, job: Some(job), answer: None, after, collapsed: false, reveal: true });
     }
 
-    /// A question's answer came (or it failed).
-    pub(crate) fn question_done(&mut self, result: Result<Value, ToolError>) {
+    /// A question's answer came (or it failed). Others may still be waiting, in this project too:
+    /// `job` says which one it was.
+    pub(crate) fn question_done(&mut self, job: u64, result: Result<Value, ToolError>) {
+        let asked = self.asked.values_mut().flatten().find(|a| a.job == Some(job));
         match result {
             Ok(v) => {
-                let (Some(root), Some(q)) = (v["project"].as_str().map(PathBuf::from), v["question"].as_str()) else { return };
                 let a = &v["answered"];
                 let answer = Answer {
                     text: a["answer"].as_str().unwrap_or_default().to_string(),
@@ -106,9 +116,8 @@ impl CraftApp {
                     backend: a["backend"].as_str().unwrap_or_default().to_string(),
                     cost_usd: a["cost_usd"].as_f64(),
                 };
-                if let Some(slot) = self.waiting_question(&root, Some(q)) {
-                    slot.answer = Some(Ok(answer));
-                    slot.reveal = true;
+                if let Some(asked) = asked {
+                    asked.settle(Ok(answer));
                 }
                 if let (Some(saved), Some(used)) = (a["builder_replacement"]["saved"].as_str(), a["builder_replacement"]["used"].as_str()) {
                     self.toast(crate::builders::replaced_builder_notice(saved, used), false);
@@ -124,24 +133,15 @@ impl CraftApp {
                     self.toast(format!("{prefix} {why}"), true);
                 }
             }
-            // The error doesn't say which question it was for: the oldest one still waiting.
             Err(e) => {
                 let why = e.for_people();
-                let roots: Vec<PathBuf> = self.asked.keys().cloned().collect();
-                if let Some(slot) = roots.iter().find_map(|r| self.asked.get(r).and_then(|l| l.iter().position(|a| a.answer.is_none())).map(|i| (r.clone(), i)))
-                    && let Some(a) = self.asked.get_mut(&slot.0).and_then(|l| l.get_mut(slot.1))
-                {
-                    a.answer = Some(Err(why));
-                    a.reveal = true;
+                if let Some(asked) = asked {
+                    asked.settle(Err(why));
                 } else {
                     self.toast(why, true);
                 }
             }
         }
-    }
-
-    fn waiting_question(&mut self, root: &Path, question: Option<&str>) -> Option<&mut Asked> {
-        self.asked.get_mut(root)?.iter_mut().find(|a| a.answer.is_none() && question.is_none_or(|q| a.question == q))
     }
 }
 
@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn prompts_keep_questions_where_they_were_asked() {
-        let asked = |q: &str, after| Asked { question: q.into(), answer: None, after, collapsed: false, reveal: false };
+        let asked = |q: &str, after| Asked { question: q.into(), job: None, answer: None, after, collapsed: false, reveal: false };
         let user = |t: &str| FeedItem::User(UserItem::Text(t.into()));
         let feed = [user("A notes app"), FeedItem::Paused, user("Make it blue\n(1 picture attached)")];
         let list = [asked("why Rust", 1), asked("where are the files", 3)];
@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn a_prompt_brought_back_with_up_keeps_its_pictures() {
-        let asked = |q: &str, after| Asked { question: q.into(), answer: None, after, collapsed: false, reveal: false };
+        let asked = |q: &str, after| Asked { question: q.into(), job: None, answer: None, after, collapsed: false, reveal: false };
         // The feed stores the shown text with its "(n pictures attached)" line, and the
         // pictures travel with the same UserItem.
         let pics = [std::path::PathBuf::from("attachments/picture-1.png")];
@@ -226,10 +226,41 @@ mod tests {
         assert!(out[1].pictures.is_empty());
     }
 
+    /// Questions can wait side by side, in one project and in several, even with the same words. An
+    /// error belongs to the one that failed, and the answer to another still finds its place.
+    #[test]
+    fn a_failed_question_leaves_the_others_waiting() {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let waiting = |job| Asked { question: "where is it?".into(), job: Some(job), answer: None, after: 0, collapsed: false, reveal: false };
+        app.asked.insert("/tmp/here".into(), vec![waiting(1), waiting(2)]);
+        app.asked.insert("/tmp/other".into(), vec![waiting(3)]);
+        let answers = |app: &CraftApp, root: &str| -> Vec<Option<Result<String, String>>> {
+            app.asked[std::path::Path::new(root)].iter().map(|a| a.answer.clone().map(|r| r.map(|a| a.text))).collect()
+        };
+
+        let e = ToolError::invalid("no AI answered");
+        let failed = Some(Err(e.for_people()));
+        app.acted(2, "rebuild_question_ask", &Value::Null, Err(e));
+        assert_eq!(answers(&app, "/tmp/here"), [None, failed.clone()]);
+        assert_eq!(answers(&app, "/tmp/other"), [None]);
+
+        let answered = json!({
+            "project": "/tmp/here",
+            "question": "where is it?",
+            "answered": {"answer": "In app/src.", "from": "the_files", "backend": "Claude"}
+        });
+        app.acted(1, "rebuild_question_ask", &Value::Null, Ok(answered));
+        assert_eq!(answers(&app, "/tmp/here"), [Some(Ok("In app/src.".into())), failed]);
+
+        // One whose worker failed, so its tool said nothing.
+        app.handle_done(crate::jobs::Finished { job: 3, result: Err("hit a bug".into()) });
+        assert_eq!(answers(&app, "/tmp/other"), [Some(Err("hit a bug".into()))]);
+    }
+
     #[test]
     fn a_question_answered_by_a_replacement_says_so() {
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
-        app.question_done(Ok(serde_json::json!({
+        let answered = serde_json::json!({
             "project": "/tmp/example",
             "question": "where?",
             "answered": {
@@ -239,14 +270,15 @@ mod tests {
                 "builder_notice": "The AI chosen for this project (Off) is turned off or no longer set up. Claude builds instead."
             },
             "not_kept": null
-        })));
+        });
+        app.question_done(1, Ok(answered));
         assert!(app.state.toasts.iter().any(|(t, err)| !*err && t.contains("Off") && t.contains("Claude")), "{:?}", app.state.toasts);
     }
 
     #[test]
     fn a_question_whose_cost_wasnt_saved_says_so() {
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
-        app.question_done(Ok(serde_json::json!({
+        let answered = serde_json::json!({
             "project": "/tmp/example",
             "question": "where?",
             "answered": {
@@ -256,7 +288,8 @@ mod tests {
             },
             "not_kept": null,
             "usage_not_kept": "Another writer is saving this project's usage."
-        })));
+        });
+        app.question_done(1, Ok(answered));
         assert!(app.state.toasts.iter().any(|(t, err)| *err && t.contains("cost") && t.contains("Another writer")), "{:?}", app.state.toasts);
     }
 
@@ -270,5 +303,24 @@ mod tests {
         assert_eq!(question("  ", true), None);
         assert!(question_in("/btw", false).unwrap_err().contains("after /btw"));
         assert!(question_in("/bwt where", true).unwrap_err().contains("/bwt"), "a typo isn't sent, whatever the switch says");
+    }
+
+    /// The next project of the same name gets a deleted one's folder, but not its questions.
+    #[test]
+    fn a_new_project_in_a_deleted_ones_folder_has_no_questions() {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let projects = tempfile::tempdir().unwrap();
+        let create = || Workspace::create(projects.path(), "Notes", "Build an app", craft_anything_engine::workspace::TargetRef::None).unwrap();
+        let old = create();
+        questions::add(&old, AskedQuestion::new("where is it?".into(), "In app/src.".into(), true, "Claude".into(), None, 0)).unwrap();
+        app.load_asked(&old);
+        assert_eq!(app.asked[&old.root].len(), 1);
+
+        std::fs::remove_dir_all(&old.root).unwrap();
+        app.managed("project_delete", Ok(json!({"deleted": old.root})));
+        let new = create();
+        assert_eq!(new.root, old.root);
+        app.load_asked(&new);
+        assert_eq!(app.asked[&new.root], []);
     }
 }

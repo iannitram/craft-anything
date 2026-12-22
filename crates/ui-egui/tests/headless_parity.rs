@@ -217,7 +217,6 @@ const PLUMBING: &[(&str, &str)] = &[
     ("stop_build", "the one stop behind Pause and Send now"),
     ("send_left", "starts a run with the notes a stopped build kept"),
     ("act", "runs a button's tool on a worker (play, preview, open folder)"),
-    ("waiting_question", "finds the question an answer is for"),
     ("acted", "shows a button tool's result (toast, open the preview)"),
     ("engines_found", "a job's result"), ("engine_got", "a job's result"), ("ghidra_got", "a job's result"),
     ("sign_in_saved", "a query; web_site_open with signed_in: true fails when none is saved"), ("ghidra_ready", "a query"), ("ghidra_found", "a query"), ("ghidra_missing", "a query"), ("ghidra_status_cached", "a query; the remembered status verdict the other ghidra queries read"),
@@ -265,33 +264,36 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
 
 /// Names of `&mut self` methods inside `impl CraftApp { … }` blocks.
 fn craft_app_methods() -> Vec<String> {
+    rust_files(&crate_dir().join("src")).iter().flat_map(|f| craft_app_methods_in(&std::fs::read_to_string(f).unwrap())).collect()
+}
+
+/// [`craft_app_methods`] for one file's text: every visibility (`pub`, `pub(crate)`,
+/// `pub(super)`, `pub(in …)` or none) counts, and so does a receiver rustfmt moved to the next line.
+fn craft_app_methods_in(text: &str) -> Vec<String> {
     let mut names = Vec::new();
-    for f in rust_files(&crate_dir().join("src")) {
-        let text = std::fs::read_to_string(&f).unwrap();
-        let mut inside = false;
-        let mut lines = text.lines();
-        while let Some(line) = lines.next() {
-            if line.starts_with("impl CraftApp ") {
-                inside = true;
-            } else if line == "}" {
-                inside = false;
-            } else if inside {
-                let declaration = line.trim_start();
-                let declaration = declaration
-                    .strip_prefix("pub(")
-                    .and_then(|rest| rest.split_once(')'))
-                    .map(|(_, rest)| rest.trim_start())
-                    .or_else(|| declaration.strip_prefix("pub "))
-                    .unwrap_or(declaration);
-                let Some((name, mut sig)) = declaration.strip_prefix("fn ").and_then(|rest| rest.split_once('(')) else { continue };
-                // Rustfmt places a long method's receiver on the next line. Its visibility
-                // and wrapping must not decide whether the action needs an inventory row.
-                if sig.trim().is_empty() {
-                    sig = lines.find(|line| !line.trim().is_empty()).unwrap_or_default();
-                }
-                if sig.trim_start().starts_with("&mut self") {
-                    names.push(name.to_string());
-                }
+    let mut inside = false;
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if line.starts_with("impl CraftApp ") {
+            inside = true;
+        } else if line == "}" {
+            inside = false;
+        } else if inside {
+            let declaration = line.trim_start();
+            let declaration = declaration
+                .strip_prefix("pub(")
+                .and_then(|rest| rest.split_once(')'))
+                .map(|(_, rest)| rest.trim_start())
+                .or_else(|| declaration.strip_prefix("pub "))
+                .unwrap_or(declaration);
+            let Some((name, mut sig)) = declaration.strip_prefix("fn ").and_then(|rest| rest.split_once('(')) else { continue };
+            // Rustfmt places a long method's receiver on the next line. Its visibility
+            // and wrapping must not decide whether the action needs an inventory row.
+            if sig.trim().is_empty() {
+                sig = lines.find(|line| !line.trim().is_empty()).unwrap_or_default();
+            }
+            if sig.trim_start().starts_with("&mut self") {
+                names.push(name.to_string());
             }
         }
     }
@@ -380,6 +382,32 @@ fn every_craft_app_action_has_a_row() {
         .filter(|m| !methods.iter().any(|x| x == m))
         .collect();
     assert!(gone.is_empty(), "rows name CraftApp methods that no longer exist (renamed or removed): {gone:?}");
+}
+
+/// A method made `pub(crate)` or `pub(super)`, or one whose receiver rustfmt wrapped, must not
+/// drop out of [`every_craft_app_action_has_a_row`] (#2771).
+#[test]
+fn the_method_scan_counts_every_visibility() {
+    let source = "\
+impl CraftApp {
+    pub fn plain_pub(&mut self) {}
+    fn private(&mut self) {}
+    pub(crate) fn crate_visible(&mut self, x: u8) {}
+    pub(super) fn parent_visible(&mut self) {}
+    pub(in crate::project) fn path_visible(&mut self) {}
+    pub(crate) fn wrapped(
+        &mut self,
+        a: u8,
+    ) {}
+    pub(crate) fn reads_only(&self) -> u8 { 0 }
+    pub(crate) fn no_receiver() -> u8 { 0 }
+}
+
+impl Other {
+    pub(crate) fn not_craft_app(&mut self) {}
+}
+";
+    assert_eq!(craft_app_methods_in(source), ["plain_pub", "private", "crate_visible", "parent_visible", "path_visible", "wrapped"]);
 }
 
 #[test]
