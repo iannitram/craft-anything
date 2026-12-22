@@ -44,6 +44,13 @@ tokens not reported by this builder
 {used} of {budget} tokens
 {used} tokens
 until {time}
+Open in its own window
+Copy these lines
+Wrap long lines
+Drag to change the height
+{name}: build activity
+{name} is turned off. Turn it on or choose another AI.
+Choose another AI
 Requests per minute
 Set request rate
 Set to 0 for no limit.
@@ -53,3 +60,224 @@ Auto: building tools only below a 64k window, every tool from there.
 Auto: every tool, as this AI is a paid service.
 Change a builder's tools
 That folder's name has characters Craft Anything can't read. Pick another folder.
+Does the site show more once you're signed in?
+Sign in to this site
+A browser window opens: sign in there yourself, then close it. Craft Anything never sees your password. The sign-in is kept on this computer and used when this site is studied.
+Sign in in the browser window that opened, then close it.
+Stop waiting
+Finish signing in to the site first.
+Couldn't sign in to the site.
+The sign-in window was closed. Studies of this site will use what it saved.
+Your sign-in was saved, but the site still asks you to sign in. Sign in again and choose "remember me" if the site offers it.
+Your sign-in was saved, but opening the site again to check it didn't work.
+The sign-in window was open too long, so it was closed. What it had saved is kept.
+Stopped waiting for the sign-in window. What it had saved is kept.
+Stopped the sign-in.
+From your request:
+A sign-in is saved for this site, and studies of it use it.
+The window opens with the saved sign-in; what you leave when you close it replaces it. To use another account, sign out on the site there first.
+Forget the saved sign-in
+Studies of this site start signed out again.
+Forgot the saved sign-in. Studies of this site start signed out again.
+No sign-in was saved, so there was nothing to forget.
+Couldn't forget the sign-in.
+Wait until the new project is made.
+This project's usage record couldn't be read, so what its builds spent isn't known.
+Arguments in square brackets must be a list of quoted words, like ["--port", "8080"]. Or leave out the brackets and separate them with spaces.
+Search project files
+Starts it and reads its tools, without adding it.
+Test a plugin
+It answered, with no tools.
+It answered with {n} tools: {names}.
+The plugin's test failed.
+This run used {tokens}, {cost}.
+This run used {tokens}. Its cost isn't known: not every turn reported its own.
+This run's builder didn't report how many tokens it used.
+Take a sound out of an Unreal game
+Hold to the floor
+{program} (or its path on {host})
+Chat AI
+Use for chat
+Builder for a new run: {name}
+No builder available for a new run.
+Builds aren't counted while this record can't be read.
+Set it aside and count again
+Moves usage.json aside as usage.unreadable.json in the project folder and starts a new record. Builds from now on are counted; earlier ones aren't included.
+Count the usage again
+Set aside as usage.unreadable.json. Builds are counted again from now.
+Couldn't set the usage record aside.
+at least {n}
+Counted again since an unreadable usage record was set aside (usage.unreadable.json): earlier builds aren't included.
+Count a project's usage again
+A newer version of Ghidra is available.
+Needs a newer Java
+Install incomplete
+Unsupported version
+Get Ghidra {version}
+Ghidra's install is incomplete.
+An older Ghidra is installed and still works. Craft Anything can bring Ghidra {version} and the Java runtime it needs (about {mb} MB) in beside it, in its own folder. Nothing else on your computer changes.
+Your reply to ‘{question}’ is saved, but its delivery isn't confirmed: {reply}
+Retry these words while the question is still waiting. If it has ended, keep them for your next message.
+Delivery status couldn't be confirmed: {reason}
+Send the answer
+Read the conversation
+Reading the conversation
+Sending your answer…
+UI scale
+UI scale percentage
+Reset UI scale
+{name} can't be attached: a message takes videos up to 100 MB.
+Attach pictures or videos
+Pictures and videos
+Videos
+Attach pictures or videos (or drop them here; paste pictures)
+The builder gets videos as files, not as pictures of their frames.
+(1 video attached)
+({n} videos attached)
+(1 picture and 1 video attached)
+({n} pictures and 1 video attached)
+(1 picture and {n} videos attached)
+({p} pictures and {v} videos attached)
+Copy this entry
+Longer than shown here: Copy takes all of it.
+Nothing here with these filters.
+Nothing recorded yet
+Show the Raw tab
+What an AI is sent and sends back shows here as it happens: messages, tool calls with their JSON, tool results and summaries. Secrets are hidden. It stays on this computer.
+cut to fit
+failed
+showing the newest {n}
+streaming
+succeeded
+{n} entries, {kb} KB kept
+{n} older ones let go
+Free models have their own daily request limits and can be busy.
+This model can't call tools, so builds ask it in plain text, which works less well.
+Its context window is only {tokens} tokens, so long builds may not fit.
+{n} models found, {free} free
+free
+no tools
+Coding agents
+Many sign in with your own subscription, so no key is needed.
+An API key, billed per use, or a model server such as llama.cpp.
+Nothing can build yet: install a coding agent such as Claude Code, Codex or Gemini CLI and sign in to it once (many sign in with your own subscription, so no API key is needed), or add an API key below.
+Install a coding agent such as Claude Code, Codex or Gemini CLI and sign in to it once, then press Look again. Many sign in with your own subscription, so no API key is needed. Or add any engine that speaks the OpenAI API, such as llama.cpp, or a hosted service with its key.
+Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window). Many sign in with your own subscription, so no API key is needed. Or add an AI with an API key. Craft Anything never sees your account.
+Nothing found yet. We look for coding agents (Claude Code, Codex, Gemini CLI: many need no API key once you sign in), API keys and local model servers (llama.cpp, LM Studio). One on another port or computer can be added on the Custom endpoint tab.
+Subscription sign-in
+Your own server
+The app's own sign-in
+Uses your plan's limits; requests aren't billed to an API key.
+Each request is billed to the key's account.
+Runs on a server you control; no account is billed.
+Uses whatever the app is signed in with: a plan or a key. Check it to find out which.
+Account: {account}
+Saved findings by kind
+No saved findings yet
+What tools find is saved here; nothing runs again to show it.
+Ask about this
+Attached: {what}
+Remove the attachment
+Extracted by
+No separate AI
+The builder takes what it needs itself.
+After the study, this AI takes the game's own files out for the builder. For everything you make, like Extracts in Settings → AI.
+unknown version
+the folder set in Settings → Engines
+the engine store
+a standard install folder
+an unpacked copy
+Ghidra {version}: {path}, from {source}.
+{agent} hasn't reported its plan's usage limits, so they can't be shown.
+Reported by {agent} {ago} ago.
+5-hour limit
+Weekly limit
+Weekly limit (Opus)
+Weekly limit (Sonnet)
+Extra usage
+Limit ({id})
+Used up
+{n}% used
+Near the limit
+Within the limit
+{used}, resets in {when}
+{used} before it reset
+Some searches didn't finish, so something may be missing: {searches}.
+coding agents other than OpenCode
+the server at {address}
+Show AI requests
+{backend} · {n} req/min
+AI without a name
+AI requests
+Requests from this window to API backends. Other apps and other Craft Anything processes aren't included.
+request spacing: at most {n} per minute
+No request is finished yet.
+Model reply
+Summary
+Model list
+Context size lookup
+Connection test
+retry
+{n} s
+unknown
+none
+Held {held} · first data {data} · first text {text} · total {total}
+Success
+Stopped
+HTTP 429: the service refused the request. The cause can be your request rate or high demand.
+{result} (HTTP {status})
+Error
+Tokens: {input} in, {output} out
+Retry time from the service: {n} s
+held {n} s
+429, retry in {n} s
+retry in {n} s
+no reply {n} s
+{backend}: HTTP 429. Craft Anything will send the request again.
+{backend}: Craft Anything will send the request again.
+{backend}: new HTTP 429 refusal of the request sent at {time}
+Resize the list
+Resize the side panel
+Resize the console
+Waiting for your answer: {what}
+Automatic (recommended)
+Takes effect the next time Craft Anything starts. Change this only if the window flickers, stays blank or keeps the processor busy while idle.
+{renderer} couldn't open the window, so it draws as Automatic would until you choose another one and start Craft Anything again.
+Your choice of {renderer} was set aside at this start: Craft Anything couldn't save a note beside its settings, which it needs in case the window doesn't open.
+The window couldn't open with {renderer}, the renderer chosen in Settings, so Craft Anything draws it as Automatic would until you choose another one in Settings › General and start Craft Anything again.
+Your choice of {renderer} in Settings was set aside at this start: Craft Anything couldn't save a note beside its settings, which it needs in case the window doesn't open. The window draws as Automatic would until that note can be saved.
+Set a project's build spending limit
+Build limits
+Craft Anything doesn't run {builder}'s commands or set their time limit, so this limit doesn't reach them. A command that runs long is named in the build's feed.
+From Settings ({time})
+No limit
+Set a project's command time limit
+Stop at a limit
+What API keys were billed isn't known: the usage record can't be read.
+{n} h
+{n} min
+{time}, from Settings
+Billed to API keys so far: {amount}
+If {builder} uses an API key, the spending it reports counts against this limit. It is checked between the builder's turns, so one turn may go over the limit; Claude Code also stops itself at what is left. Builds on a plan don't count.
+{builder} runs on another computer over SSH, where Craft Anything doesn't check whether it uses an API key, so this limit doesn't hold its builds.
+Saving the last change…
+The answer is ready.
+The answer ended with an error.
+{name}: the builder has a question for you.
+{name}: the work is done.
+{name}: the build stopped and needs you.
+{builder} isn't billed to an API key, so its builds don't count against this limit.
+{builder} runs on a server of your own, so its builds aren't billed and don't count against this limit.
+A build {builder} is already running keeps the limit it started with; a change here applies from the next build.
+Show the card
+Craft Anything counts only builds it bills to an API key itself, so {builder}'s builds aren't counted against a spending limit.
+{builder}'s builds count only when it uses an API key. Its spending is then checked between its turns, so one turn may go over the limit.
+This answer's cost isn't in the project's usage:
+Craft Anything {new} is available (you have {now}).
+Get it
+Later
+Check quietly
+When the app opens, check quietly for a newer Craft Anything and say so on Home. The check uses the ArtCraft release catalog or GitHub. These servers can see your public IP address and other connection metadata. No answer is fine.
+Craft Anything doesn't set the time limit of {builder}'s own commands, so this limit reaches only the ones it runs through Craft Anything. A command that runs long is named in the build's feed.
+LM Studio is installed, but its local server isn't running. Start the server in LM Studio, load a model, then press Detect.
+Model servers on this computer, such as llama.cpp, LM Studio or Ollama, are found only while they run. One on another port or computer can be added on the Custom endpoint tab.

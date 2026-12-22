@@ -97,6 +97,15 @@ pub const PROVIDERS: &[Provider] = &[
         default_model: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
         catalog_id: "deepinfra",
     },
+    Provider {
+        name: "Requesty",
+        kind: BackendKind::OpenaiCompatible,
+        base_url: "https://router.requesty.ai/v1",
+        key_env: "REQUESTY_API_KEY",
+        alt_key_env: None,
+        default_model: "anthropic/claude-opus-5-5",
+        catalog_id: "requesty",
+    },
 ];
 
 impl Provider {
@@ -104,6 +113,43 @@ impl Provider {
     pub fn key_names(&self) -> impl Iterator<Item = &'static str> {
         std::iter::once(self.key_env).chain(self.alt_key_env)
     }
+}
+
+/// One entry of the endpoint form's Service dropdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Service {
+    pub name: &'static str,
+    pub kind: BackendKind,
+    /// Where it answers; `None` when the person types the address ("Your own server") or the kind
+    /// has its own built-in one.
+    pub base_url: Option<&'static str>,
+    pub default_model: &'static str,
+    /// The person types the address.
+    pub needs_address: bool,
+    /// The environment variable that conventionally holds its key.
+    pub key_env: Option<&'static str>,
+}
+
+/// What the endpoint form's Service dropdown offers, in order: your own server, the named API
+/// services, then every hosted provider in [`PROVIDERS`].
+pub fn services() -> Vec<Service> {
+    let named = |name, kind, default_model| Service { name, kind, base_url: None, default_model, needs_address: false, key_env: crate::keys::env_var(kind) };
+    let mut out = vec![
+        Service { name: "Your own server", kind: BackendKind::OpenaiCompatible, base_url: None, default_model: "", needs_address: true, key_env: None },
+        named("OpenRouter", BackendKind::Openrouter, crate::openai::OPENROUTER_DEFAULT_MODEL),
+        named("OpenAI", BackendKind::Openai, crate::openai::OPENAI_DEFAULT_MODEL),
+        named("Anthropic native", BackendKind::Anthropic, crate::anthropic::DEFAULT_MODEL),
+        named("Gemini", BackendKind::Gemini, crate::openai::GEMINI_DEFAULT_MODEL),
+    ];
+    out.extend(PROVIDERS.iter().map(|p| Service {
+        name: p.name,
+        kind: p.kind,
+        base_url: Some(p.base_url).filter(|b| !b.is_empty()),
+        default_model: p.default_model,
+        needs_address: false,
+        key_env: Some(p.key_env),
+    }));
+    out
 }
 
 /// Split a base URL into scheme, host and path, lowercasing the host.
@@ -164,6 +210,21 @@ mod tests {
         assert_eq!(names.len(), PROVIDERS.len(), "two providers share a name");
     }
 
+    /// The dropdown's names are unique, it starts with the person's own server, and none is an agent app.
+    #[test]
+    fn services_are_unique_and_none_is_an_agent_app() {
+        let all = services();
+        assert_eq!(all[0].name, "Your own server");
+        assert!(all[0].needs_address && all[0].base_url.is_none());
+        let mut names: Vec<&str> = all.iter().map(|s| s.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), all.len(), "two services share a name");
+        assert!(all.iter().all(|s| s.kind != BackendKind::AgentCli));
+        assert_eq!(all.len(), 5 + PROVIDERS.len());
+        assert!(all.iter().skip(1).all(|s| !s.needs_address && !s.default_model.is_empty()));
+    }
+
     /// Two rows must never share a key or a base: one key would be sent to two services.
     #[test]
     fn keys_and_bases_are_unique() {
@@ -208,5 +269,17 @@ mod tests {
         assert_eq!(of_base("https://api.deepseek.com/v1/"), Some(&PROVIDERS[1]));
         assert_eq!(of_base("http://127.0.0.1:11434/v1"), None);
         assert_eq!(of_base("https://api.example.test/v1"), None);
+    }
+
+    /// Requesty's key goes to its own host only, not to a look-alike or a plain-HTTP address.
+    #[test]
+    fn requesty_key_goes_to_its_own_host_only() {
+        let p = of_base("https://router.requesty.ai/v1").expect("Requesty row");
+        assert_eq!(p.name, "Requesty");
+        assert_eq!(p.key_env, "REQUESTY_API_KEY");
+        assert!(of_base("http://router.requesty.ai/v1").is_none());
+        assert!(of_base("https://router.requesty.ai.example.test/v1").is_none());
+        let found = env_key_with("https://router.requesty.ai/v1", |name| (name == "REQUESTY_API_KEY").then(|| "k".to_string()));
+        assert_eq!(found.as_deref(), Some("k"));
     }
 }

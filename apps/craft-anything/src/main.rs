@@ -8,9 +8,77 @@ use craft_anything_ui_egui::CraftApp;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(test)]
+mod build_channel;
+mod build_flavor;
 #[cfg(any(windows, test))]
 mod renderer;
 mod start_guard;
+
+/// The version this build reports: the prepared nightly identity, or the workspace version.
+fn built_version() -> &'static str {
+    env!("CRAFT_ANYTHING_BUILT_VERSION")
+}
+
+/// The Nightly identity line every nightly script checks: `CraftAnything <version> (nightly-v1)`.
+fn nightly_version_line() -> String {
+    format!("CraftAnything {}", build_flavor::version(build_flavor::BuildFlavor::NightlyV1, built_version()))
+}
+
+/// Whether a refusal may also open a native message box. Never on macOS (rfd's alert needs the
+/// AppKit run loop this start has not reached).
+fn refusal_dialog(flavor: build_flavor::BuildFlavor, desktop_session: bool, macos: bool) -> bool {
+    build_flavor::needs_native_error(flavor, desktop_session) && !macos
+}
+
+fn report_launch_profile_error(error: &str) {
+    eprintln!("Craft Anything launch profile: {error}");
+    let desktop_session = cfg!(windows)
+        || cfg!(target_os = "macos")
+        || (cfg!(target_os = "linux") && ["DISPLAY", "WAYLAND_DISPLAY"].into_iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty())));
+    if refusal_dialog(build_flavor::COMPILED, desktop_session, cfg!(target_os = "macos")) {
+        let _ = rfd::MessageDialog::new()
+            .set_title("Craft Anything Nightly")
+            .set_description(error)
+            .set_level(rfd::MessageLevel::Error)
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
+    }
+}
+
+/// Select the immutable launch profile before logging, updates, or saved state, and answer
+/// version queries before any of that: `None` means the query has been answered.
+fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
+    let argv: Vec<_> = std::env::args_os().skip(1).collect();
+    // Standalone version probes also run in environments without a profile directory.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && argv.len() == 1 && argv.first().is_some_and(|arg| arg == "--version" || arg == "-V") {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "{}", nightly_version_line());
+        return None;
+    }
+    let spec = build_flavor::profile_spec();
+    let launch = craft_nightly::prepare_launch(build_flavor::COMPILED, &spec, argv, &craft_nightly::StartupOptions::new()).unwrap_or_else(|error| {
+        report_launch_profile_error(&error.to_string());
+        std::process::exit(2)
+    });
+    if launch.is_version_query() {
+        use std::io::Write as _;
+        let line = if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 {
+            nightly_version_line()
+        } else {
+            format!("craft-anything {}", env!("CARGO_PKG_VERSION"))
+        };
+        let _ = writeln!(std::io::stdout(), "{line}");
+        return None;
+    }
+    if let Some(root) = launch.profile.root()
+        && craft_anything_engine::settings::set_config_dir_override(root.to_path_buf()).is_err()
+    {
+        report_launch_profile_error("config directory override was already selected");
+        std::process::exit(2);
+    }
+    Some(launch.passthrough_args)
+}
 
 /// Set when this start draws with the software renderer (WARP), as with
 /// `CRAFT_ANYTHING_RENDERER=software`: the renderer chain chose it (see [`renderer`]), or the
@@ -21,40 +89,69 @@ static RETRY_IN_SOFTWARE: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 #[cfg(any(target_os = "linux", test))]
 mod linux_gpu;
 
+/// Find the first positional target, respecting the end-of-options boundary. The Launcher
+/// can supply filenames that look like options after its delimiter.
+fn startup_target(args: &[String]) -> Option<PathBuf> {
+    let mut literal = false;
+    for arg in args {
+        if literal || !arg.starts_with('-') {
+            return Some(PathBuf::from(arg));
+        }
+        if arg == "--" {
+            literal = true;
+        }
+    }
+    None
+}
+
 /// Opens the window on the engine and AI hub (a path on the command line opens as the first
 /// target); if the window can't start, says why and where its log is.
 fn main() -> eframe::Result {
-    if let Some(result) = craft_anything_ui_egui::updates::finish_helper() {
+    // A build or game we start and leave running must not hold the output pipe of whatever
+    // started us (a script, the Launcher) open (#207).
+    #[cfg(windows)]
+    craft_anything_platform::win_handles::keep_std_handles_out_of_children();
+    let Some(launch_args) = prepare_launch() else {
+        return Ok(());
+    };
+    let is_nightly = craft_nightly::current().is_some_and(craft_nightly::Profile::is_nightly);
+    // A nightly build is updated by the Launcher only, so it never finishes a stable update helper.
+    if !is_nightly && let Some(result) = craft_anything_ui_egui::updates::finish_helper() {
         let failed = result.is_err();
         if let Err(error) = result {
             eprintln!("Update failed: {error}");
         }
         std::process::exit(i32::from(failed));
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
+    #[cfg(windows)]
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = launch_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    if !is_nightly && args.iter().take_while(|a| *a != "--").any(|a| a == "--version" || a == "-V") {
         println!("craft-anything {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     // A path on the command line (or from "Open with…") opens as the first target.
-    let open: Option<PathBuf> = args.iter().find(|a| !a.starts_with('-')).map(PathBuf::from);
+    let open: Option<PathBuf> = startup_target(&args);
     // The window app has no console: what goes wrong before (or instead of) a window is kept in
     // desktop.log beside the settings, so a start that shows nothing leaves a trace.
     log_to_file();
-    log::info!("starting {} (pid {})", env!("CARGO_PKG_VERSION"), std::process::id());
+    log::info!("starting {} (pid {})", if is_nightly { nightly_version_line() } else { env!("CARGO_PKG_VERSION").to_owned() }, std::process::id());
     // A driver that crashes natively leaves nothing behind but this mark (#74): the start after it
     // draws another way (on Windows, the next renderer, which is kept once it works).
     let config = craft_anything_engine::settings::config_dir();
-    let last_failed = start_guard::last_start_failed(&config);
-    if last_failed {
-        log::warn!("the last start never opened its window");
+    let last_start = start_guard::last_start(&config);
+    if let Some(record) = &last_start {
+        log::warn!("the last start never opened its window ({})", if record.is_empty() { "no record" } else { record });
     }
-    // Windows: the way to draw this time, the next one when the last start failed (#794).
-    #[cfg(windows)]
-    let renderer = pick_renderer(&config, last_failed);
-    start_guard::begin(&config);
-
+    // Read before the renderer is picked: it may be the person's choice (R5.2).
     let settings = Settings::load();
+    // Windows: the way to draw this time, the next one when the last start failed (#794); its
+    // start mark says what it draws with. Elsewhere the mark only says that a start failed.
+    #[cfg(windows)]
+    let (pick, recorded) = pick_renderer(&config, last_start.as_deref(), settings.renderer);
+    #[cfg(not(windows))]
+    start_guard::begin(&config, "");
+
     let mut session = Session::new(settings);
     let plugins = craft_anything_engine::plugins::install(&mut session);
     let mut layer_tools = craft_anything_ai::tools();
@@ -85,9 +182,11 @@ fn main() -> eframe::Result {
     }
     log::info!("engine and AI ready; opening the window");
 
+    let window_title = if is_nightly { "Craft Anything Nightly" } else { "Craft Anything" };
+    let app_id = if is_nightly { "ai.storyteller.craft-anything.nightly-v1" } else { "ai.storyteller.craft-anything" };
     let viewport = eframe::egui::ViewportBuilder::default()
-        .with_title("Craft Anything")
-        .with_app_id("ai.storyteller.craft-anything")
+        .with_title(window_title)
+        .with_app_id(app_id)
         .with_inner_size([1360.0, 860.0])
         .with_min_inner_size([760.0, 520.0])
         .with_resizable(true)
@@ -102,10 +201,32 @@ fn main() -> eframe::Result {
     // On macOS a window icon replaces the Dock icon, and the bundle's own icon is the one padded to
     // Apple's icon grid (the full tile looked bigger than other apps', #102). An empty icon keeps
     // the bundle's; no icon at all would bring eframe's own.
-    let icon = if cfg!(target_os = "macos") { None } else { eframe::icon_data::from_png_bytes(craft_anything_ui_egui::APP_ICON_PNG).ok() };
+    let icon_bytes: &[u8] = if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 {
+        include_bytes!("../../../assets/app-icon/craft-anything-nightly.png")
+    } else {
+        craft_anything_ui_egui::APP_ICON_PNG
+    };
+    let icon = if cfg!(target_os = "macos") { None } else { eframe::icon_data::from_png_bytes(icon_bytes).ok() };
     let viewport = viewport.with_icon(Arc::new(icon.unwrap_or_default()));
-    #[cfg_attr(not(any(windows, target_os = "linux")), expect(unused_mut, reason = "only Windows and Linux pick their own graphics adapter"))]
-    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    // A portable copy or a chosen config dir keeps its window state beside its settings (#2893).
+    let persistence_path = craft_nightly::current_root()
+        .map(|root| root.join("app.ron"))
+        .or_else(|| craft_anything_engine::settings::chosen_config_dir().map(|dir| dir.join("app.ron")));
+    let mut options = eframe::NativeOptions { viewport, persistence_path, ..Default::default() };
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        // Drop unused indirect-call validation before `WGPU_*` overrides (see `instance_flags`).
+        setup.instance_descriptor.flags = instance_flags(eframe::wgpu::InstanceFlags::from_build_config()).with_env();
+        // egui-wgpu asks every GPU for textures of 8192 px at most, and the window's surface can't
+        // be larger, so on a display wider than that (5120 points at 2x) the app aborted before
+        // its window showed (#1639). Ask for what the GPU supports; never less than before.
+        let base = Arc::clone(&setup.device_descriptor);
+        setup.device_descriptor = Arc::new(move |adapter| {
+            let mut descriptor = base(adapter);
+            let limits = &mut descriptor.required_limits;
+            limits.max_texture_dimension_2d = limits.max_texture_dimension_2d.max(adapter.limits().max_texture_dimension_2d);
+            descriptor
+        });
+    }
     #[cfg(target_os = "linux")]
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         // egui-wgpu's default is the discrete GPU; on a laptop whose integrated GPU drives the
@@ -119,7 +240,7 @@ fn main() -> eframe::Result {
         // Intel drivers crash in it (ig9icd64.dll, #196), so the window never opens. Similarly,
         // starting Vulkan loads Intel's Vulkan driver (igvk64.dll, #394) and crashes before any
         // window. DX12 (with WARP) covers all Windows systems; `WGPU_BACKEND` still asks for others.
-        setup.instance_descriptor.backends = windows_backends(eframe::wgpu::Backends::from_env(), renderer);
+        setup.instance_descriptor.backends = windows_backends(eframe::wgpu::Backends::from_env(), pick.renderer());
         setup.instance_descriptor.backend_options.dx12.shader_compiler = dx12_compiler(eframe::wgpu::Dx12Compiler::from_env());
         setup.native_adapter_selector = Some(Arc::new(pick_adapter));
     }
@@ -132,13 +253,29 @@ fn main() -> eframe::Result {
     // loop isn't retried; the app only reports the failure (below) and exits.
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
-            "Craft Anything",
+            window_title,
             options,
             Box::new(move |cc| {
                 log::info!("window open");
-                CraftApp::setup_context(&cc.egui_ctx);
+                // Construct `CraftApp` first so it applies the saved interface language before
+                // `setup_context` installs the font stack.
                 let mut app = CraftApp::new(engine, hub);
-                app.show_update_outcome_on_start();
+                CraftApp::setup_context(&cc.egui_ctx);
+                app.system_notices = true;
+                #[cfg(windows)]
+                if let renderer::Pick::Chain { set_aside: Some(s), .. } = pick {
+                    use craft_anything_ui_egui::RendererSetAside as Said;
+                    let why = match s.why {
+                        renderer::Why::JustFailed => Said::JustFailed,
+                        renderer::Why::Failed => Said::Failed,
+                        renderer::Why::NotRecorded => Said::NotRecorded,
+                    };
+                    app.renderer_choice_set_aside(s.chosen.choice(), why);
+                }
+                if !is_nightly {
+                    app.show_update_outcome_on_start();
+                    app.check_for_updates_on_start();
+                }
                 // The window is built hidden and its first frame is drawn afterwards, where a graphics
                 // driver may still crash: the mark stays until frames have been shown (#74).
                 app.after_first_frames(move || {
@@ -160,14 +297,18 @@ fn main() -> eframe::Result {
         Err(e) => {
             log::error!("the window couldn't start: {e}");
             // A wgpu error before the window was shown, with another renderer still to try: start
-            // again with it at once rather than ask the person to (#794). The chain ends, so this
-            // can't loop.
+            // again with it at once rather than ask the person to (#794). This can't loop: it is
+            // done only when this start's mark holds what it drew with, so the next start reads
+            // that very renderer as the one that failed and moves on from it; a choice is used only
+            // by a start whose mark holds its record (`renderer::with_record`), a chain start's
+            // record keeps the choice set aside, and the chain ends after OpenGL.
             #[cfg(windows)]
             if !shown.load(std::sync::atomic::Ordering::Relaxed)
-                && let Some(next) = renderer.and_then(|r| renderer::relaunch_with(r, &e.to_string()))
+                && recorded
+                && let Some(next) = pick.relaunch_with(&e.to_string())
                 && {
                     start_guard::release();
-                    relaunch(&args)
+                    relaunch(&raw_args)
                 }
             {
                 log::warn!("starting again with {}", next.title());
@@ -176,7 +317,7 @@ fn main() -> eframe::Result {
             // Without a window the app would just vanish (#166): say why, and where the log is.
             let log = craft_anything_engine::settings::config_dir().join("desktop.log");
             #[cfg(windows)]
-            let retry = next_start_note(renderer, shown.load(std::sync::atomic::Ordering::Relaxed));
+            let retry = next_start_note(pick, recorded, shown.load(std::sync::atomic::Ordering::Relaxed));
             #[cfg(not(windows))]
             let retry = String::new();
             let _ = rfd::MessageDialog::new()
@@ -192,6 +333,15 @@ fn main() -> eframe::Result {
         }
     }
     run
+}
+
+/// The wgpu instance flags before `WGPU_*` environment overrides. Drops
+/// `VALIDATION_INDIRECT_CALL` because egui-wgpu never issues indirect draws or dispatches, while
+/// compiling wgpu's indirect-validation compute pipelines fails on older Intel Metal compilers
+/// and loses the device before the window opens (#2752). Callers apply `.with_env()` afterwards
+/// so `WGPU_VALIDATION_INDIRECT_CALL=1` still opts back in.
+fn instance_flags(base: eframe::wgpu::InstanceFlags) -> eframe::wgpu::InstanceFlags {
+    base.difference(eframe::wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL)
 }
 
 /// The DX12 shader compiler. wgpu's own choice (`Auto`) takes a `dxcompiler.dll` it finds on the
@@ -211,18 +361,27 @@ fn wants_software(setting: Option<&str>) -> bool {
 
 /// What the error dialog says the next start will do. Only a start whose window was never shown
 /// leaves its mark, so only then does the next start move on to another renderer; after the window
-/// was shown the next start draws as this one did, and the dialog says nothing about it.
+/// was shown the next start draws as this one did, and the dialog says nothing about it. Nor does it
+/// when this start's mark doesn't hold what it drew with (`recorded`): the next start can't know
+/// about this one. A renderer chosen in Settings that failed is named, as the next start sets it
+/// aside.
 #[cfg(windows)]
-fn next_start_note(renderer: Option<renderer::Renderer>, shown: bool) -> String {
-    match renderer {
-        Some(r) if !shown => format!(" The next start will draw with {}.", renderer::choose(Some(r), true).title()),
-        _ => String::new(),
+fn next_start_note(pick: renderer::Pick, recorded: bool, shown: bool) -> String {
+    match (pick, pick.after_failure()) {
+        (_, Some(_)) if shown || !recorded => String::new(),
+        (renderer::Pick::Chosen { renderer: chosen, .. }, Some(next)) => format!(
+            " The window couldn't open with {}, the renderer chosen in Settings, so the next start will draw with {}, as Automatic would.",
+            chosen.title(),
+            next.title()
+        ),
+        (_, Some(next)) => format!(" The next start will draw with {}.", next.title()),
+        (_, None) => String::new(),
     }
 }
 
 /// The result of a run that may have panicked. A panic before the window's first frames were shown
-/// becomes an error, which the start-failure dialog then reports: on eframe 0.36 that is how wgpu
-/// reports a surface it can't configure (no usable GPU, or no desktop). It can also be any other bug
+/// becomes an error, which the start-failure dialog then reports (alongside `eframe::Error::Wgpu`,
+/// which `egui-wgpu` returns when a surface cannot be configured). It can also be any other bug
 /// in the app's first moments, so the text says "internal error" and doesn't blame the graphics. A
 /// panic after the window was up is resumed, ending the app as a panic always did.
 fn start_result(run: std::thread::Result<eframe::Result>, shown: bool) -> eframe::Result {
@@ -291,31 +450,58 @@ fn windows_backends(from_env: Option<eframe::wgpu::Backends>, renderer: Option<r
     from_env.or(renderer.map(renderer::Renderer::backends)).unwrap_or(eframe::wgpu::Backends::DX12)
 }
 
-/// Windows: the renderer for this start (see [`renderer`]), remembered before the window is asked
-/// for, so a start that dies makes the next one try the next renderer. `None` when
-/// `WGPU_BACKEND` or `CRAFT_ANYTHING_RENDERER` decides; then a failed start only brings WARP, as
-/// before.
+/// Windows: the renderer for this start (see [`renderer`]): the environment's, then the one chosen
+/// in Settings (`choice`), then the chain's, which is remembered so a renderer that worked is kept.
+/// What the start draws with goes in its start mark ([`start_guard::begin`]): a start that dies
+/// leaves it, and the next one reads from `last_start` what failed, so it moves on from that very
+/// renderer. A choice is used only when the mark holds it. With `WGPU_BACKEND` or
+/// `CRAFT_ANYTHING_RENDERER` set, a failed start only brings WARP, as before. Also says whether the
+/// mark holds this start's record: only then may a failed start relaunch or promise what the next
+/// start does.
 #[cfg(windows)]
-fn pick_renderer(config: &std::path::Path, last_failed: bool) -> Option<renderer::Renderer> {
+fn pick_renderer(config: &std::path::Path, last_start: Option<&str>, choice: craft_anything_engine::settings::RendererChoice) -> (renderer::Pick, bool) {
+    use renderer::{Pick, Used, Why};
     use std::sync::atomic::Ordering;
     let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-    if set("WGPU_BACKEND") || set("CRAFT_ANYTHING_RENDERER") {
-        if last_failed {
-            log::warn!("drawing without the graphics card this time");
-            RETRY_IN_SOFTWARE.store(true, Ordering::Relaxed);
+    let version = built_version();
+    let last = last_start.map(|text| Used::read(text, version));
+    let failed_choice = renderer::failed_choice(config, version);
+    let remembered = renderer::remembered(config, version);
+    let environment = set("WGPU_BACKEND") || set("CRAFT_ANYTHING_RENDERER");
+    let wanted = renderer::decide(environment, renderer::Renderer::chosen(choice), failed_choice, remembered, last);
+    let recorded = start_guard::begin(config, &wanted.used().record(version));
+    let pick = renderer::with_record(wanted, recorded, remembered, last);
+    if let Some(kept) = pick.failed_choice(failed_choice) {
+        renderer::set_failed_choice(config, version, kept);
+    }
+    match pick {
+        Pick::Environment => {
+            if last.is_some() {
+                log::warn!("drawing without the graphics card this time");
+                RETRY_IN_SOFTWARE.store(true, Ordering::Relaxed);
+            }
         }
-        return None;
+        Pick::Chosen { renderer: chosen, .. } => {
+            RETRY_IN_SOFTWARE.store(chosen.software(), Ordering::Relaxed);
+            log::info!("drawing with {} ({}), as chosen in Settings", chosen.title(), chosen.name());
+        }
+        Pick::Chain { renderer: current, set_aside } => {
+            renderer::remember(config, version, current);
+            RETRY_IN_SOFTWARE.store(current.software(), Ordering::Relaxed);
+            if let Some(s) = set_aside {
+                let why = if s.why == Why::NotRecorded { "is set aside, as the start mark couldn't be written" } else { "never opened the window" };
+                log::warn!("drawing with {} ({}): {} ({}), chosen in Settings, {why}", current.title(), current.name(), s.chosen.title(), s.chosen.name());
+            } else if last.is_some() {
+                log::warn!("drawing with {} ({}), after a start that never opened its window", current.title(), current.name());
+            } else if current != renderer::Renderer::Dx12 {
+                log::info!("drawing with {} ({}), which opened the window last time", current.title(), current.name());
+            }
+        }
     }
-    let version = env!("CARGO_PKG_VERSION");
-    let chosen = renderer::choose(renderer::remembered(config, version), last_failed);
-    renderer::remember(config, version, chosen);
-    RETRY_IN_SOFTWARE.store(chosen.software(), Ordering::Relaxed);
-    if last_failed {
-        log::warn!("drawing with {} ({}), after a start that never opened its window", chosen.title(), chosen.name());
-    } else if chosen != renderer::Renderer::Dx12 {
-        log::info!("drawing with {} ({}), which opened the window last time", chosen.title(), chosen.name());
+    if !recorded {
+        log::warn!("the start mark couldn't be written: if this start fails, the next one can't tell");
     }
-    Some(chosen)
+    (pick, recorded)
 }
 
 /// Starts the app again with the same arguments; whether it started.
@@ -435,6 +621,16 @@ mod graphics_tests {
     use super::*;
     use eframe::wgpu::Dx12Compiler;
 
+    #[test]
+    fn startup_target_preserves_option_looking_filenames_after_a_delimiter() {
+        let target = |words: &[&str]| startup_target(&words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>());
+        assert_eq!(target(&["--", "--report.txt"]), Some(PathBuf::from("--report.txt")));
+        assert_eq!(target(&["report.txt", "--", "-V"]), Some(PathBuf::from("report.txt")));
+        assert_eq!(target(&["--", "--"]), Some(PathBuf::from("--")));
+        assert_eq!(target(&["--"]), None);
+        assert_eq!(target(&["--other", "report.txt"]), Some(PathBuf::from("report.txt")));
+    }
+
     /// A panic before the window showed becomes the error the start-failure dialog shows: wgpu's
     /// own message when there is one (`panic!` with a literal or a formatted string).
     #[test]
@@ -472,7 +668,7 @@ mod graphics_tests {
     fn a_panic_after_the_window_showed_is_resumed() {
         let resumed = std::panic::catch_unwind(|| {
             let run: std::thread::Result<eframe::Result> = Err(Box::new("a bug in a frame"));
-            let _ = start_result(run, true);
+            start_result(run, true).expect("a panic after the window showed must not come back as a result");
         });
         let payload = resumed.expect_err("the panic must be resumed");
         assert_eq!(panic_text(payload.as_ref()), "a bug in a frame");
@@ -484,6 +680,20 @@ mod graphics_tests {
     fn dx12_draws_with_the_compiler_windows_ships_unless_asked_otherwise() {
         assert!(matches!(dx12_compiler(None), Dx12Compiler::Fxc));
         assert!(matches!(dx12_compiler(Some(Dx12Compiler::StaticDxc)), Dx12Compiler::StaticDxc));
+    }
+
+    /// #2752: egui-wgpu issues no indirect draws or dispatches, so indirect-call validation is
+    /// dropped from the default instance flags while preserving other flags (like `VALIDATION`
+    /// and `DEBUG`).
+    #[test]
+    fn default_instance_flags_drop_indirect_call_validation_and_keep_other_flags() {
+        use eframe::wgpu::InstanceFlags;
+        let flags = instance_flags(InstanceFlags::from_build_config());
+        assert!(!flags.contains(InstanceFlags::VALIDATION_INDIRECT_CALL));
+        let debug = instance_flags(InstanceFlags::VALIDATION | InstanceFlags::DEBUG | InstanceFlags::VALIDATION_INDIRECT_CALL);
+        assert!(debug.contains(InstanceFlags::VALIDATION));
+        assert!(debug.contains(InstanceFlags::DEBUG));
+        assert!(!debug.contains(InstanceFlags::VALIDATION_INDIRECT_CALL));
     }
 
     #[cfg(windows)]
@@ -515,9 +725,28 @@ mod graphics_tests {
     #[cfg(windows)]
     #[test]
     fn the_dialog_promises_another_renderer_only_before_the_window_was_shown() {
-        use renderer::Renderer;
-        assert_eq!(next_start_note(Some(Renderer::Dx12), false), " The next start will draw with Windows' software renderer.");
-        assert_eq!(next_start_note(Some(Renderer::Dx12), true), "");
-        assert_eq!(next_start_note(None, false), "", "a renderer from the environment is never changed");
+        use renderer::{Renderer, decide};
+        let chain = decide(false, None, None, Some(Renderer::Dx12), None);
+        assert_eq!(next_start_note(chain, true, false), " The next start will draw with Windows' software renderer.");
+        assert_eq!(next_start_note(chain, true, true), "");
+        assert_eq!(next_start_note(renderer::Pick::Environment, true, false), "", "a renderer from the environment is never changed");
+        // R5.2: a chosen renderer that failed is named, with what the next start does instead.
+        let chosen = decide(false, Some(Renderer::Gl), None, None, None);
+        let note = next_start_note(chosen, true, false);
+        assert!(note.contains("OpenGL") && note.contains("Settings") && note.contains("DirectX 12"), "{note}");
+        assert_eq!(next_start_note(chosen, true, true), "");
+        // A start whose mark doesn't hold its record promises nothing: the next start can't know it.
+        assert_eq!(next_start_note(chain, false, false), "");
+    }
+
+    #[test]
+    fn nightly_version_line_and_refusal_dialog_follow_channel_and_platform() {
+        assert_eq!(built_version(), env!("CRAFT_ANYTHING_BUILT_VERSION"));
+        assert!(nightly_version_line().starts_with("CraftAnything "));
+        assert!(nightly_version_line().ends_with(" (nightly-v1)"));
+        assert!(refusal_dialog(build_flavor::BuildFlavor::NightlyV1, true, false));
+        assert!(!refusal_dialog(build_flavor::BuildFlavor::NightlyV1, true, true));
+        assert!(!refusal_dialog(build_flavor::BuildFlavor::NightlyV1, false, false));
+        assert!(!refusal_dialog(build_flavor::BuildFlavor::Stable, true, false));
     }
 }

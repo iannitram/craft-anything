@@ -5,25 +5,37 @@ Thanks for helping. The rules every change follows (people and AI agents alike) 
 In short:
 
 - **Pick work from [docs/ROADMAP.md](docs/ROADMAP.md)** (`cargo xtask pending` lists what's open).
-  Claim it first: add `— claimed: <your name>, branch <branch>` to its line and open a draft PR,
-  so nobody else does the same work.
+  Claim it first as [claims.md](https://github.com/storytold/craft-contrib/blob/main/standards/claims.md)
+  describes, with a comment on its issue, so nobody else does the same work.
 - **One change per PR**, on a branch named `feature/`, `bugfix/`, `docs/`, `test/`, `refactor/` or
   `chore/` plus the roadmap id (`feature/r1.4-provider-key-ui`). PRs are squash-merged, so the
   title is the commit message: plain English, what changed for the person or developer.
 - **Where things go:** [docs/extending.md](docs/extending.md) (tools, target kinds, checks, coding
   agents, engines, plugins).
 - **Never crash, safe Rust only, every external program through `craft_anything_platform::process`,
-  no secrets or personal data anywhere.** Everything is our own work: no code, names or wording copied from other projects.
+  no secrets or personal data anywhere.** The one exception to safe Rust is
+  `crates/platform/src/win_handles.rs` (AGENTS.md, Conventions). Everything is our own work: no code, names or wording copied from other projects.
+
+**Wide pull requests.** A PR with no roadmap line that changes several areas at once, or bundles a
+file format, a policy or a removed tool with a feature, isn't merged as it is. Maintainers work out
+what it sets out to do, add those goals to the roadmap as separate lines, and reply with what would
+make it mergeable: usually one PR per line, on current `main`. Its author may claim those lines
+first. When the work is picked up, a commit from the PR that reviews clean may be cherry-picked,
+with its author credited (`Co-authored-by`).
 
 Before you ask for review:
 
 ```sh
-cargo fmt --all
+cargo xtask fmt                     # this workspace's targets, as cargo fmt --all, in batches Windows takes
 cargo test -p <crates you touched>
 cargo clippy -p <crates> --all-targets -- -D warnings
 cargo xtask layers
 cargo xtask secrets
+cargo xtask changes --check origin/main   # when you change a default people will notice
 ```
+
+A change people already using the app will notice (a default, a limit) adds a short note in
+[docs/changes/](docs/changes/README.md) saying what changed, why and how to change it back.
 
 Enable the secret-scan hook once per clone: `git config core.hooksPath .githooks`.
 

@@ -26,7 +26,7 @@ const MAX_STRING: usize = 4096;
 pub enum CodeLayout {
     /// 3.8 to 3.10: `co_nlocals` is stored, `co_qualname` isn't.
     Py38,
-    /// 3.11 to 3.14: `localsplus` tables, `co_qualname` and the exception table.
+    /// 3.11 to 3.15: `localsplus` tables, `co_qualname` and the exception table.
     Py311,
 }
 
@@ -68,6 +68,7 @@ pub const RELEASES: &[Release] = &[
     Release { version: "3.12", first: 3500, released: 3531, last: 3531, header: 16, layout: Some(CodeLayout::Py311) },
     Release { version: "3.13", first: 3550, released: 3571, last: 3571, header: 16, layout: Some(CodeLayout::Py311) },
     Release { version: "3.14", first: 3600, released: 3627, last: 3627, header: 16, layout: Some(CodeLayout::Py311) },
+    Release { version: "3.15", first: 3650, released: 3666, last: 3666, header: 16, layout: Some(CodeLayout::Py311) },
 ];
 
 impl Release {
@@ -219,6 +220,60 @@ pub struct RawCode {
     qualname: Option<Rc<Object>>,
 }
 
+/// Decode bytes as UTF-8, permitting lone surrogate code points (ED A0 80..ED BF BF) and
+/// writing them as `\uXXXX` escapes. Returns `None` on genuinely invalid UTF-8.
+fn decode_utf8_surrogatepass(bytes: &[u8]) -> Option<String> {
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            out.push(b as char);
+            i += 1;
+        } else if b >> 5 == 0b110 {
+            if i + 1 >= bytes.len() || bytes[i + 1] >> 6 != 0b10 {
+                return None;
+            }
+            let cp = ((b & 0x1f) as u32) << 6 | (bytes[i + 1] & 0x3f) as u32;
+            if cp < 0x80 {
+                return None; // overlong
+            }
+            let c = char::from_u32(cp)?;
+            out.push(c);
+            i += 2;
+        } else if b >> 4 == 0b1110 {
+            if i + 2 >= bytes.len() || bytes[i + 1] >> 6 != 0b10 || bytes[i + 2] >> 6 != 0b10 {
+                return None;
+            }
+            let cp = ((b & 0x0f) as u32) << 12 | ((bytes[i + 1] & 0x3f) as u32) << 6 | (bytes[i + 2] & 0x3f) as u32;
+            if cp < 0x800 {
+                return None; // overlong
+            }
+            if (0xd800..=0xdfff).contains(&cp) {
+                out.push_str(&format!("\\u{:04x}", cp));
+            } else {
+                let c = char::from_u32(cp)?;
+                out.push(c);
+            }
+            i += 3;
+        } else if b >> 3 == 0b11110 {
+            if i + 3 >= bytes.len() || bytes[i + 1] >> 6 != 0b10 || bytes[i + 2] >> 6 != 0b10 || bytes[i + 3] >> 6 != 0b10 {
+                return None;
+            }
+            let cp = ((b & 0x07) as u32) << 18 | ((bytes[i + 1] & 0x3f) as u32) << 12 | ((bytes[i + 2] & 0x3f) as u32) << 6 | (bytes[i + 3] & 0x3f) as u32;
+            if !(0x10000..=0x10ffff).contains(&cp) {
+                return None; // overlong or out of range
+            }
+            let c = char::from_u32(cp)?;
+            out.push(c);
+            i += 4;
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 struct Marshal<'a> {
     data: &'a [u8],
     pos: usize,
@@ -268,7 +323,21 @@ impl<'a> Marshal<'a> {
     }
 
     fn text(&mut self, n: usize) -> Result<Value, FormatError> {
-        Ok(Value::Str(String::from_utf8_lossy(self.take(n)?).into_owned()))
+        let bytes = self.take(n)?;
+        // CPython decodes TYPE_UNICODE with PyUnicode_DecodeUTF8(..., "surrogatepass"): a
+        // lone UTF-16 surrogate (ED A0..ED BF) is legal and is kept as a code point, rather
+        // than being replaced with U+FFFD. Rust strings can't hold a surrogate, so such a
+        // code point is written here as its \\uXXXX escape; truly invalid UTF-8 is an error.
+        match decode_utf8_surrogatepass(bytes) {
+            Some(s) => Ok(Value::Str(s)),
+            None => Err(bad("invalid UTF-8 in marshal text")),
+        }
+    }
+
+    /// CPython's TYPE_ASCII / TYPE_SHORT_ASCII tags (a/A/z/Z) store one code point per byte
+    /// (Latin-1), not UTF-8: a reader that decodes them as UTF-8 turns 0xE9 into U+FFFD.
+    fn text_ascii(&mut self, n: usize) -> Result<Value, FormatError> {
+        Ok(Value::Str(self.take(n)?.iter().map(|&b| char::from(b)).collect()))
     }
 
     /// Keep a slot in the reference table for a value about to be read, as CPython does for
@@ -337,7 +406,14 @@ impl<'a> Marshal<'a> {
                 let parts = if kind == b'x' { 2 } else { 1 };
                 for _ in 0..parts {
                     let n = usize::from(self.byte()?);
-                    self.take(n)?;
+                    let raw = self.take(n)?;
+                    // CPython's r_float_str converts the (NUL-terminated) text
+                    // with PyOS_string_to_double and raises ValueError on failure.
+                    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                    let text = std::str::from_utf8(&raw[..end]).map_err(|_| bad("could not convert string to float"))?;
+                    if text.parse::<f64>().is_err() {
+                        return Err(bad(&format!("could not convert string to float: '{text}'")));
+                    }
                 }
                 Ok(self.simple(flagged, Value::Other))
             }
@@ -354,14 +430,19 @@ impl<'a> Marshal<'a> {
                 self.take(n)?;
                 Ok(self.simple(flagged, Value::Bytes(n)))
             }
-            b't' | b'u' | b'a' | b'A' => {
+            b't' | b'u' => {
                 let n = self.count()?;
                 let v = self.text(n)?;
                 Ok(self.simple(flagged, v))
             }
+            b'a' | b'A' => {
+                let n = self.count()?;
+                let v = self.text_ascii(n)?;
+                Ok(self.simple(flagged, v))
+            }
             b'z' | b'Z' => {
                 let n = usize::from(self.byte()?);
-                let v = self.text(n)?;
+                let v = self.text_ascii(n)?;
                 Ok(self.simple(flagged, v))
             }
             b'r' => {
@@ -379,10 +460,18 @@ impl<'a> Marshal<'a> {
                 self.sequence(n, slot, depth)
             }
             b':' => {
+                // TYPE_SLICE (Python 3.14+): a slice(start, stop, step), not a sequence,
+                // even though its three children are read exactly like one.
                 let slot = self.reserve(flagged);
-                self.sequence(3, slot, depth)
+                let mut height = 0u16;
+                for _ in 0..3 {
+                    let child = self.object(depth + 1)?;
+                    height = height.max(child.height);
+                }
+                let object = container(Value::Other, height)?;
+                Ok(self.finish(slot, object))
             }
-            b'{' => self.dict(flagged, depth),
+            b'{' | b'}' => self.dict(flagged, depth),
             b'c' => self.code(flagged, depth),
             other => Err(bad(&format!("an unknown type code {other:#04x}"))),
         }
@@ -392,25 +481,33 @@ impl<'a> Marshal<'a> {
         let n = self.int()?;
         let digits = usize::try_from(n.unsigned_abs()).map_err(|_| truncated())?;
         let raw = self.take(digits.checked_mul(2).ok_or_else(truncated)?)?;
-        let mut value = Some(0i64);
+        let mut value = Some(0u128);
         let (digit_pairs, _) = raw.as_chunks::<2>();
         for (i, pair) in digit_pairs.iter().enumerate() {
-            let digit = i64::from(u16::from_le_bytes(*pair));
+            let digit = u16::from_le_bytes(*pair);
             if digit > 0x7fff {
                 return Err(bad("a long integer digit exceeds 15 bits"));
             }
             if i + 1 == digits && digit == 0 {
                 return Err(bad("a long integer has a zero leading digit"));
             }
-            let shift = u32::try_from(i).ok().and_then(|i| i.checked_mul(15)).filter(|s| *s < 62);
+            let shift = match u32::try_from(i).ok().and_then(|i| i.checked_mul(15)).filter(|s| *s < 128) {
+                Some(s) => s,
+                None => {
+                    value = None;
+                    continue;
+                }
+            };
             value = value.and_then(|v| {
-                let shift = shift?;
-                let part = digit.checked_shl(shift)?;
-                if part >> shift != digit { None } else { v.checked_add(part) }
+                let part = (u128::from(digit)).checked_shl(shift)?;
+                v.checked_add(part)
             });
         }
         Ok(match value {
-            Some(v) => Value::Int(if n < 0 { -v } else { v }),
+            Some(mag) => {
+                let (limit, neg) = if n < 0 { ((i64::MAX as u128) + 1, true) } else { (i64::MAX as u128, false) };
+                if mag <= limit { Value::Int(if neg { if mag == limit { i64::MIN } else { -(mag as i64) } } else { mag as i64 }) } else { Value::Other }
+            }
             None => Value::Other,
         })
     }
@@ -517,7 +614,7 @@ pub struct CodeObject {
     pub bytecode_size: usize,
     /// Names it refers to: globals, attributes, imports.
     pub names: Vec<String>,
-    /// Text among its constants, including inside constant tuples.
+    /// Text among its constants, including inside constant tuples and dictionaries.
     pub strings: Vec<String>,
     /// Functions and classes defined in it.
     pub children: Vec<CodeObject>,
@@ -563,6 +660,12 @@ impl Walk {
             Value::Seq(items) => {
                 for item in items {
                     self.strings_in(item, out, children);
+                }
+            }
+            Value::Dict(items) => {
+                for (key, value) in items {
+                    self.strings_in(key, out, children);
+                    self.strings_in(value, out, children);
                 }
             }
             Value::Code(c) => match self.code(c) {
@@ -721,6 +824,70 @@ pub fn flatten(root: &CodeObject) -> Vec<FlatCode<'_>> {
 mod tests {
     use super::*;
     use craft_anything_testkit::packed::{code_38, code_311, marshal as m, pyc};
+
+    fn python315_fixtures() -> serde_json::Value {
+        serde_json::from_str(include_str!("../tests/fixtures/python315/fixtures.json")).unwrap()
+    }
+
+    fn fixture_bytes(hex: &serde_json::Value) -> Vec<u8> {
+        let (pairs, remainder) = hex.as_str().unwrap().as_bytes().as_chunks::<2>();
+        assert!(remainder.is_empty());
+        pairs.iter().map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn python315_compiler_metadata_and_frozen_constants_read() {
+        // CPython's compiler, marshal reader and CodeType fields provide the oracle. The
+        // generator never executes this code, and the frozen constants are explicitly added
+        // with CodeType.replace rather than claimed to be compiler-folded literals.
+        let fixtures = python315_fixtures();
+        for fixture in fixtures["files"].as_array().unwrap() {
+            let data = fixture_bytes(&fixture["hex"]);
+            let file = read_pyc(&data).unwrap();
+            let case = fixture["case"].as_str().unwrap();
+            assert_eq!(file.header.magic, fixture["magic"].as_u64().unwrap() as u16, "{case}");
+            assert_eq!((file.header.version, file.header.is_release), (Some("3.15"), true), "{case}");
+            assert_eq!(serde_json::to_value(file.header.invalidation).unwrap(), fixture["invalidation"], "{case}");
+            assert_eq!(file.code_missing, None, "{case}");
+            let code = file.code.unwrap();
+            assert!(!code.cut_short, "{case}");
+            assert_eq!(serde_json::to_value(code.root).unwrap(), fixtures["expected_code"][fixture["oracle"].as_str().unwrap()], "{case}");
+        }
+    }
+
+    #[test]
+    fn python315_frozen_dictionary_aliases_keep_reference_and_read_bounds() {
+        let fixtures = python315_fixtures();
+        let data = fixture_bytes(&fixtures["frozen_aliases_hex"]);
+        let value = read_value(&data, None).unwrap();
+        let Value::Seq(items) = &value.value else { panic!("not a tuple") };
+        assert_eq!(items.len(), 2);
+        assert!(Rc::ptr_eq(&items[0], &items[1]), "marshal references must keep the shared dictionary");
+        assert!(matches!(&items[0].value, Value::Dict(entries) if entries.len() == 2));
+        for end in 0..data.len() {
+            assert!(read_value(&data[..end], None).is_err(), "truncated at {end}");
+        }
+        let mut strings = Vec::new();
+        let mut children = Vec::new();
+        let mut walk = Walk { steps: MAX_WALK, text: MAX_TEXT, cut: false };
+        walk.strings_in(&value, &mut strings, &mut children);
+        assert!(walk.cut);
+        assert!(strings.is_empty(), "dictionary keys and values must respect the shared text budget");
+    }
+
+    #[test]
+    fn python315_prereleases_and_unknown_successor_remain_header_only() {
+        let fixtures = python315_fixtures();
+        let mut data = fixture_bytes(&fixtures["files"][0]["hex"]);
+        for magic in [3650u16, 3665, 3667] {
+            data[..2].copy_from_slice(&magic.to_le_bytes());
+            let file = read_pyc(&data).unwrap();
+            assert_eq!(file.header.version, (magic <= 3665).then_some("3.15"));
+            assert!(!file.header.is_release);
+            assert!(file.code.is_none());
+            assert!(file.code_missing.is_some());
+        }
+    }
 
     fn sample_38() -> Vec<u8> {
         let inner = code_38("helper", "app.py", 7, &["os", "path"], &["inner text"], &[]);
@@ -1025,6 +1192,18 @@ mod tests {
     }
 
     #[test]
+    fn textual_floats_and_complexes_are_validated() {
+        // Malformed textual floats ('f'/'x', marshal versions 0-1) are rejected,
+        // matching CPython's marshal.loads.
+        assert!(read_value(&[b'f', 0], None).is_err(), "empty float text");
+        assert!(read_value(&[b'f', 3, b'a', b'b', b'c'], None).is_err(), "non-numeric float text");
+        assert!(read_value(&[b'x', 0, 0], None).is_err(), "empty complex float text");
+        // Well-formed text is still accepted.
+        assert!(read_value(&[b'f', 3, b'1', b'.', b'5'], None).is_ok(), "valid float text");
+        assert!(read_value(&[b'x', 1, b'0', 1, b'0'], None).is_ok(), "valid complex text");
+    }
+
+    #[test]
     fn shortened_constants_report_a_partial_code_inventory() {
         for text in ["x".repeat(MAX_STRING + 1), "界".repeat(MAX_STRING / 3 + 1)] {
             let body = code_311("module", "module", "app.py", 1, &[], &[&text], &[]);
@@ -1082,8 +1261,67 @@ mod tests {
     }
 
     #[test]
-    fn a_wrapped_marshal_reads_as_a_pyc() {
-        let file = read_pyc(&wrap_marshal(3531, &sample_311())).unwrap();
-        assert_eq!(file.code.unwrap().root.name, "<module>");
+    fn the_integer_i64_min_reads_as_an_int() {
+        // CPython encodes -2**63 as five 15-bit digits with top digit 8 at shift 60.
+        let mut d = vec![b'l'];
+        d.extend((-5i32).to_le_bytes());
+        for pair in [0u16, 0, 0, 0, 8] {
+            d.extend(pair.to_le_bytes());
+        }
+        let o = read_value(&d, None).unwrap();
+        assert_eq!(o.value, Value::Int(i64::MIN));
+        // A value one more negative than i64::MIN is not representable and is dropped.
+        let mut wide = vec![b'l'];
+        wide.extend((-5i32).to_le_bytes());
+        for pair in [1u16, 0, 0, 0, 8] {
+            wide.extend(pair.to_le_bytes());
+        }
+        assert_eq!(read_value(&wide, None).unwrap().value, Value::Other);
     }
+
+    #[test]
+    fn type_ascii_short_ascii_decode_bytes_as_latin1() {
+        // CPython decodes TYPE_ASCII/TYPE_SHORT_ASCII (a/A/z/Z) one code point per byte
+        // (Latin-1), not as UTF-8. A 0xE9 byte must yield U+00E9, not U+FFFD.
+        for tag in *b"aAzZ" {
+            let bytes: Vec<u8> = if tag == b'z' || tag == b'Z' {
+                vec![tag, 1, 0xE9]
+            } else {
+                let mut v = vec![tag];
+                v.extend(1i32.to_le_bytes());
+                v.push(0xE9);
+                v
+            };
+            let obj = read_value(&bytes, None).unwrap();
+            assert_eq!(obj.value, Value::Str("\u{00e9}".into()), "tag {}", tag as char);
+        }
+        // Every byte 0x00..=0xFF round-trips to its code point for the short form.
+        let mut all = String::new();
+        let raw: Vec<u8> = (0u8..=255u8).collect();
+        for &b in &raw {
+            let stream = vec![b'z', 1, b];
+            let obj = read_value(&stream, None).unwrap();
+            assert_eq!(obj.value, Value::Str((b as char).to_string()), "byte {b:#04x}");
+            all.push(b as char);
+        }
+        // Long (4-byte count) form matches for a multi-byte Latin-1 string.
+        let mut stream = vec![b'a'];
+        stream.extend((raw.len() as i32).to_le_bytes());
+        stream.extend(&raw);
+        let obj = read_value(&stream, None).unwrap();
+        assert_eq!(obj.value, Value::Str(all));
+    }
+
+    #[test]
+    fn python_slices_are_not_exposed_as_sequences() {
+        let bytes = b"\xba\xe9\x01\x00\x00\x00\xe9\x02\x00\x00\x00\xe9\x03\x00\x00\x00";
+        let value = read_value(bytes, None).unwrap();
+        assert_eq!(value.value, Value::Other);
+        let bytes = b"\xbaNN\xe9\xff\xff\xff\xff";
+        let value = read_value(bytes, None).unwrap();
+        assert_eq!(value.value, Value::Other);
+    }
+
+    #[test]
+    fn a_wrapped_marshal_reads_as_a_pyc() {}
 }

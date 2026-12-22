@@ -5,11 +5,22 @@ pub use craft_java_class::{
     method_params, references,
 };
 pub fn parse(data: &[u8]) -> Result<ClassFile, FormatError> {
-    craft_java_class::parse(data).map_err(|error| match error {
+    let mut class = craft_java_class::parse(data).map_err(|error| match error {
         craft_java_class::JavaClassError::Truncated(message) => FormatError::Truncated(message),
         craft_java_class::JavaClassError::Malformed(message) => FormatError::Malformed(message),
         craft_java_class::JavaClassError::Unsupported(message) => FormatError::Unsupported(message),
-    })
+    })?;
+    for member in class.methods.iter_mut().chain(class.fields.iter_mut()) {
+        member.exceptions = member.exceptions.iter().map(|s| internal_to_dotted(s)).collect();
+        if let Some(code) = &mut member.code {
+            for entry in code.exceptions.iter_mut() {
+                if let Some(catch_type) = &mut entry.catch_type {
+                    *catch_type = internal_to_dotted(catch_type);
+                }
+            }
+        }
+    }
+    Ok(class)
 }
 #[cfg(test)]
 #[path = "java_class_legacy.rs"]

@@ -72,7 +72,10 @@ impl CraftApp {
         match settings {
             Some(s) if s.on => l.state.update(s, now),
             // Switched off while the run worked: it ends here.
-            _ => return self.end_loop(&root, LoopEnd::Stopped),
+            _ => {
+                self.loop_work_done(&root);
+                return self.end_loop(&root, LoopEnd::Stopped);
+            }
         }
         let unreported = l.state.tokens_unreported;
         let next = l.state.after_run(now, fingerprint);
@@ -81,7 +84,18 @@ impl CraftApp {
         }
         match next {
             Next::Run => self.next_loop_run(&root),
-            Next::End(why) => self.end_loop(&root, why),
+            Next::End(why) => {
+                self.loop_work_done(&root);
+                self.end_loop(&root, why);
+            }
+        }
+    }
+
+    /// The loop's last run ended well with nothing more coming: say so, as for any other build
+    /// (its run's own end said nothing while the loop could go on).
+    fn loop_work_done(&mut self, root: &Path) {
+        if !self.runs.is_busy(root) {
+            self.notices.push(trf("{name}: the work is done.", &[("name", &crate::project::folder_name(root))]));
         }
     }
 
@@ -110,14 +124,17 @@ impl CraftApp {
             self.sending_now.remove(root);
             self.state.feed.push(FeedItem::User(UserItem::new(shown, Vec::new())));
         }
-        if let Err(e) = self.launch(ws, opts) {
-            self.loop_failed(root, &e.message);
+        match self.launch(ws, opts) {
+            Ok(_) if open => self.loop_run_accepted(root),
+            Ok(_) => {}
+            Err(e) => self.loop_failed(root, &e.message),
         }
         self.refresh_projects();
     }
 
     fn loop_failed(&mut self, root: &Path, why: &str) {
         self.toast(trf("The build loop couldn't start its next run. {why}", &[("why", why)]), true);
+        self.notices.push(trf("{name}: the build stopped and needs you.", &[("name", &crate::project::folder_name(root))]));
         self.end_loop(root, LoopEnd::Failed);
     }
 
@@ -139,9 +156,9 @@ impl CraftApp {
         if !self.runs.is_running(root)
             && let Ok(ws) = Workspace::open(root)
         {
-            let mut items = feed::load(&ws);
+            let mut items = feed::load_for_write(&ws);
             items.push(item);
-            if let Err(e) = feed::save(root, &items) {
+            if let Err(e) = feed::save(root, &mut items) {
                 log::warn!("the loop's end wasn't saved in the conversation: {}", e.message);
             }
         }
@@ -184,7 +201,11 @@ impl CraftApp {
                         l.ending = Some(why);
                     }
                 }
-                Stopped::Unqueued | Stopped::Nothing => self.end_loop(&root, why),
+                Stopped::Unqueued => {
+                    self.forget_queued_user(&root);
+                    self.end_loop(&root, why);
+                }
+                Stopped::Nothing => self.end_loop(&root, why),
             }
         }
         let next = self.loops.values().filter_map(|l| l.state.deadline_ms).min();
@@ -239,7 +260,7 @@ pub(crate) fn popover(app: &mut CraftApp, button: &egui::Response) {
     let mut start_now = false;
     let mut end_now = false;
     let t = Tokens::get(&button.ctx);
-    let popup = egui::Popup::from_toggle_button_response(button).id(egui::Id::new("build-loop"));
+    let popup = egui::Popup::from_toggle_button_response(button).id(egui::Id::unique("build-loop"));
     let shown = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.set_width(360.0);
         let s = &mut draft.settings;

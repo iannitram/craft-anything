@@ -16,6 +16,8 @@ pub mod program;
 pub mod pseudo;
 /// eBPF / Solana sBPF decoding and static analysis (clean room, self-contained).
 pub mod sbpf;
+/// WebAssembly function bodies, decoded with their branch targets resolved.
+pub mod wasm;
 
 pub use decode::{ArmConsts, Cond, Flow, Insn, Kind, MemOp, Mode, Op, Shift, canonical_reg, decode};
 pub use image::Image;

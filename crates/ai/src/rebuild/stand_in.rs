@@ -102,18 +102,28 @@ impl StandIns {
     pub fn send(&self, root: &Path, e: RunEvent) -> bool {
         let all = self.started.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(h) = all.iter().rev().find(|h| h.root == root) else { return false };
-        h.feed.lock().unwrap_or_else(PoisonError::into_inner).record(&e);
+        let mut feed = h.feed.lock().unwrap_or_else(PoisonError::into_inner);
         let done = matches!(e, RunEvent::Finished { .. });
-        let _ = h.tx.send(e);
+        feed.record_and_send(e, &h.tx);
+        drop(feed);
         if done {
             h.running.store(false, Ordering::SeqCst);
         }
         true
     }
 
-    /// The project's latest run stops working without telling yet (its `Finished` is still on
-    /// its way, as when a run emits it just before it is marked as not running).
-    pub fn stop_quietly(&self, root: &Path) -> bool {
+    /// The project's latest run says it finished, before it is seen to have stopped, as a real
+    /// run does for a moment.
+    pub fn finishing(&self, root: &Path) -> bool {
+        let all = self.started.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(h) = all.iter().rev().find(|h| h.root == root) else { return false };
+        let done = RunEvent::Finished { ok: true, message: "Done.".into(), paused: false };
+        h.feed.lock().unwrap_or_else(PoisonError::into_inner).record_and_send(done, &h.tx);
+        true
+    }
+
+    /// The project's latest run, seen finishing, is now seen to have stopped.
+    pub fn stopped(&self, root: &Path) -> bool {
         let all = self.started.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(h) = all.iter().rev().find(|h| h.root == root) else { return false };
         h.running.store(false, Ordering::SeqCst);

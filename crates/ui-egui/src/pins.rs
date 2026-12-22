@@ -140,8 +140,14 @@ impl CraftApp {
                 self.refresh_pins();
             }
             ("project_pin_open", Ok(v)) => {
-                if v["already_running"].as_bool() == Some(true) {
-                    self.toast(tr("It's already open. Right-click it to open another copy."), false);
+                // A pinned website opens in the browser, whether or not it was served already.
+                if let Some(url) = v["url"].as_str() {
+                    self.open_url = Some(url.to_string());
+                } else if v["already_running"].as_bool() == Some(true) {
+                    // Its window coming forward is the answer; where it can't, say why nothing opened.
+                    if v["brought_to_front"].as_bool() != Some(true) {
+                        self.toast(tr("It's already open. Right-click it to open another copy."), false);
+                    }
                 } else if !v["closed_at_once"].is_null() {
                     self.toast(quit_at_once(&v), true);
                 } else {
@@ -230,7 +236,13 @@ pub fn section(app: &mut CraftApp, ui: &mut Ui, fold: bool) {
 /// The right-click menu on a pin.
 fn menu(app: &mut CraftApp, ui: &mut Ui, row: &PinRow) {
     if row.running {
-        if widgets::menu_item(ui, false, tr("Open another copy")).on_hover_text(tr("Copies share the files it saves beside itself.")).clicked() {
+        // Another copy of a website would only serve the same files again.
+        if row.pin.site {
+            if widgets::menu_item(ui, false, tr("Open")).clicked() {
+                app.open_pin(row, false);
+                ui.close();
+            }
+        } else if widgets::menu_item(ui, false, tr("Open another copy")).on_hover_text(tr("Copies share the files it saves beside itself.")).clicked() {
             app.open_pin(row, true);
             ui.close();
         }
@@ -273,37 +285,30 @@ fn megabytes(bytes: u64) -> String {
 /// Pin this build: a frozen copy (the default) or a light one, and a name.
 pub fn pin_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     let t = Tokens::get(ui.ctx());
-    ui.set_width(560.0);
     ui.label(theme::heading(tr("Pin this build"), theme::SECTION));
     ui.add_space(theme::space::XS);
     ui.add(egui::Label::new(RichText::new(tr("Keep it in the sidebar to open any time, whatever later builds change.")).color(t.text_dim)).wrap());
     ui.add_space(theme::space::MD);
-    let size = Vec2::new(268.0, 150.0);
     let mode = app.state.pin_draft.mode;
-    ui.horizontal(|ui| {
-        let frozen = widgets::choice_tile(
-            ui,
-            size,
-            "lock",
-            "A frozen copy (recommended)",
-            "Keeps this version exactly as it is now. Later builds can't change or break it, and anything it saves stays with the copy.",
-            mode == PinMode::Frozen,
-        );
-        if frozen.clicked() {
-            app.state.pin_draft.mode = PinMode::Frozen;
-        }
-        let light = widgets::choice_tile(
-            ui,
-            size,
-            "layers",
-            "A light copy",
-            "Saves space: copies the program and code, and shares dependencies and media with the project. A shared file rewritten in place changes here too.",
-            mode == PinMode::Light,
-        );
-        if light.clicked() {
-            app.state.pin_draft.mode = PinMode::Light;
-        }
-    });
+    let tiles = [
+        widgets::Tile {
+            icon: "lock",
+            label: "A frozen copy (recommended)",
+            blurb: "Keeps this version exactly as it is now. Later builds can't change or break it, and anything it saves stays with the copy.",
+            on: mode == PinMode::Frozen,
+        },
+        widgets::Tile {
+            icon: "layers",
+            label: "A light copy",
+            blurb: "Saves space: copies the program and code, and shares dependencies and media with the project. A shared file rewritten in place changes here too.",
+            on: mode == PinMode::Light,
+        },
+    ];
+    match widgets::choice_tiles(ui, &tiles, 2, 72.0) {
+        Some(0) => app.state.pin_draft.mode = PinMode::Frozen,
+        Some(_) => app.state.pin_draft.mode = PinMode::Light,
+        None => {}
+    }
     ui.add_space(theme::space::SM);
     let (note, color) = match &app.state.pin_draft.size {
         None => (tr("Working out how much space a copy takes…"), t.text_faint),
@@ -449,11 +454,33 @@ mod tests {
     }
 
     #[test]
+    fn a_running_pin_brought_to_the_front_needs_no_message() {
+        let mut app = app();
+        app.pin_done("project_pin_open", Ok(json!({"already_running": true, "brought_to_front": true, "pid": 7})));
+        assert!(app.state.toasts.is_empty(), "its window came forward: {:?}", app.state.toasts);
+        app.pin_done("project_pin_open", Ok(json!({"already_running": true, "brought_to_front": false, "pid": 7})));
+        assert!(app.state.toasts.iter().any(|(text, _)| text.contains("already open")), "where it couldn't: {:?}", app.state.toasts);
+    }
+
+    #[test]
     fn an_estimate_does_not_land_after_the_dialog_closed() {
         let mut app = app();
         app.state.modal = None;
         app.state.pin_draft = draft("/projects/b");
         app.pin_done("project_pin_create", Ok(json!({"project": "/projects/b", "estimate": {"bytes": 10, "light_bytes": 5}})));
         assert!(app.state.pin_draft.size.is_none());
+    }
+
+    /// A pinned website opens at its address in the browser, also when it was served already,
+    /// instead of the message for a program that's already open.
+    #[test]
+    fn opening_a_pinned_website_opens_its_address() {
+        let mut app = app();
+        for already_running in [false, true] {
+            app.state.toasts.clear();
+            app.pin_done("project_pin_open", Ok(json!({"pin": 1, "already_running": already_running, "url": "http://127.0.0.1:4100/"})));
+            assert_eq!(app.open_url.take().as_deref(), Some("http://127.0.0.1:4100/"));
+            assert!(app.state.toasts.is_empty(), "{:?}", app.state.toasts);
+        }
     }
 }

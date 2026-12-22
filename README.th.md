@@ -16,7 +16,7 @@
 <h1 align="center">Craft Anything</h1>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="README.zh.md">简体中文</a> · <a href="README.zh-hant.md">繁體中文</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.vi.md">Tiếng Việt</a> · <a href="README.pt.md">Português</a> · <b>ไทย</b> · <a href="README.tr.md">Türkçe</a>
+  <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="README.zh.md">简体中文</a> · <a href="README.zh-hant.md">繁體中文</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.it.md">Italiano</a> · <a href="README.vi.md">Tiếng Việt</a> · <a href="README.pt.md">Português</a> · <b>ไทย</b> · <a href="README.tr.md">Türkçe</a>
 </p>
 
 <p align="center">
@@ -235,7 +235,6 @@ Settings → General ยังแสดงรายการโปรเจก�
 >   การตรวจสอบพฤติกรรมสำหรับแอปและเกม, เครื่องมือเอนจินบางตัวที่ยังทดสอบกับเป้าหมายจำลองเท่านั้น
 > - **เผยแพร่แล้ว:** มีการเผยแพร่ตัวติดตั้งอย่างเป็นทางการสำหรับ Windows, macOS, Linux และ FreeBSD
 >   บน [หน้า Releases](https://github.com/storytold/craft-anything/releases) โดยยังคงสถานะเป็นอัลฟ่า
-> - **ขั้นตอนถัดไป:** บริการระดับ Managed
 >
 > ดูรายละเอียดและวิธีตรวจสอบแต่ละส่วนได้ที่ [docs/STATUS.md](docs/STATUS.md),
 > รายการตรวจสอบเครื่องมือรายตัวที่ [docs/tool-status.md](docs/tool-status.md) และ

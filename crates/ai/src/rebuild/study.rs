@@ -97,7 +97,7 @@ impl Worker {
                 self.step(ws, Step::Study, Status::Inspecting, "Photographing the page and reading its layout…")?;
                 let capture = ws.capture_dir();
                 if capture.exists() {
-                    let _ = std::fs::remove_dir_all(&capture);
+                    crate::fsio::present(std::fs::remove_dir_all(&capture), "Removing the capture folder");
                 }
                 // The widths the check compares at, so every picture has its pair.
                 let widths = self.engine.session().settings.build.widths();
@@ -213,10 +213,12 @@ impl Worker {
     /// Deep mode: how the site works, not only how it looks, into capture/how-it-works.md: what its
     /// JavaScript is made of (with readable sources where its maps allow) and ten seconds of what the
     /// start page does (requests, console, WebSocket messages). A part that fails is said, not fatal.
-    fn how_it_works(&mut self, ws: &mut Workspace, url: &str) -> Result<(), ToolError> {
+    pub(super) fn how_it_works(&mut self, ws: &mut Workspace, url: &str) -> Result<(), ToolError> {
         self.step(ws, Step::Study, Status::Inspecting, "Reading its JavaScript and watching what it does…")?;
         // The routes left the browser on another page; these look at the start page.
-        let _ = self.call("web_site_open", json!({"url": url}));
+        if let Err(e) = self.call("web_site_open", json!({"url": url})) {
+            log_reopen_failure(url, &e);
+        }
         let mut notes = String::from("# How it works\n\nDeep mode: what the site's JavaScript is made of and what its start page did while we watched.\n");
         let looks = [
             ("Its JavaScript", "web_page_js_analyze", json!({"load_source_maps": true})),
@@ -300,7 +302,10 @@ impl Worker {
     /// left out; it never stops the study.
     fn capture_routes(&mut self, ws: &mut Workspace, start: &str, widths: &[u32]) -> Result<(), ToolError> {
         let capture = ws.capture_dir();
-        let read = |dir: &Path| std::fs::read(dir.join("capture.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let read = |dir: &Path| {
+            let path = dir.join("capture.json");
+            crate::fsio::present(std::fs::read(&path), "Reading a capture file").and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        };
         let found = read(&capture).unwrap_or(Value::Null);
         let max = self.engine.session().settings.build.max_pages.min(kinds::website::MAX_ROUTES);
         let picked = kinds::website::pick_routes(&found, start, max);
@@ -347,10 +352,11 @@ impl Worker {
     /// Deep mode with Ghidra installed: run Ghidra's one-time analysis of `program` on its own
     /// thread; the receiver gets its result. The builder's tools share the analysis (waiting for it
     /// rather than starting another), and it carries on if the person pauses, so nothing is lost.
-    /// It stops once `project`'s record is gone: a deleted project needs it no more (#948).
+    /// It stops once `project` is deleted or the person stops it, and isn't started for a project
+    /// it was stopped for until a new request (#948).
     pub(super) fn prepare_ghidra(&self, program: &Path, project: &Path) -> Option<Receiver<Result<(), String>>> {
         // A folder (nothing in it recognised as the program) isn't something Ghidra can open.
-        if !program.is_file() || is_electron_runtime(program) {
+        if !program.is_file() || is_electron_runtime(program) || craft_anything_engine::tools::deep::stopped(project) {
             return None;
         }
         let settings = {
@@ -361,7 +367,7 @@ impl Worker {
             s.settings.clone()
         };
         let program = program.to_path_buf();
-        let record = project.join(craft_anything_engine::workspace::MANIFEST);
+        let project = project.to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
         let (feed, events, wake) = (self.feed.clone(), self.tx.clone(), self.wake.clone());
         std::thread::Builder::new()
@@ -378,10 +384,7 @@ impl Worker {
                             emit_event(&feed, &events, &wake, RunEvent::Step { step: Step::Study, text: m.to_string() });
                         }
                     };
-                    craft_anything_engine::tools::deep::prepare(&settings, &bytes, &sha, &said, &|| {
-                        // Only a record known to be gone: a drive that can't be read for a moment isn't a delete.
-                        matches!(record.try_exists(), Ok(false))
-                    })
+                    craft_anything_engine::tools::deep::prepare(&settings, &bytes, &sha, &project, &said)
                 });
                 if let Err(e) = &result {
                     log::warn!("Ghidra's analysis of {} failed: {e}", program.display());
@@ -444,4 +447,10 @@ pub(super) fn describe(out: &ToolOutput) -> String {
         }
         ToolOutput::Value(v) => format!("```json\n{}\n```\n", serde_json::to_string_pretty(v).unwrap_or_default().chars().take(20_000).collect::<String>()),
     }
+}
+
+/// Say that the site could not be opened again, naming it without any credential in its address.
+pub(super) fn log_reopen_failure(url: &str, e: &ToolError) {
+    // Only the error's code: its text can repeat a local path or a credential.
+    log::warn!("Opening {} again failed: {:?}", crate::detect::shown_address(url), e.code);
 }

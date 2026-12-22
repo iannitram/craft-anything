@@ -1,22 +1,23 @@
 # Releasing Craft Anything
 
-The recipe is shared by every Crafting App: `release/playbook.md` in
-[craftrules](https://github.com/storytold/craftrules) (`../craftrules`), and the runbook for cutting
-one is `release/cut-a-release.md` there. That repo is private; you don't need it to follow this
-page. In short: a release is whatever is on the `release` branch. Pushing to it makes
+A release is whatever is on the `release` branch. Pushing to it makes
 `.github/workflows/release.yml` build, sign and package every platform and attach the files to a
 draft GitHub Release, which a maintainer publishes once every job is green. Signing needs the
 maintainers' certificates (secrets of the `release` environment, which only the `release` branch can read), so a fork's run produces unsigned packages.
 
-`ci.yml` checks every pull request and every push to `main` once the repository is public; while
-it's private its jobs are skipped (they would cost Actions minutes), so run it by hand before a
-release: `gh workflow run ci.yml --ref main`. The other workflows (`freebsd.yml`,
+`ci.yml` checks every pull request and every push to `main` through the shared gate workflow,
+without a repository-visibility condition: private-repository runs can also consume Actions minutes.
+It can also be dispatched manually: `gh workflow run ci.yml --ref main`. The other workflows (`freebsd.yml`,
 `windows-arm64.yml`, `packaging-lint.yml`) run by hand (`gh workflow run <file>`).
 
 ## Cutting a release
 
 1. Bump the version on `main`: `cargo xtask version set X.Y.Z` (the workspace version in the root
    `Cargo.toml` is the single source; `cargo xtask version` prints it).
+   Put the output of `cargo xtask changes` (the "Changes you'll notice" section, from the notes in
+   [docs/changes/](changes/README.md)) at the top of the release notes. After publishing, clear
+   those notes in a PR of its own, made from the published release's commit so notes added to
+   `main` since are kept ([docs/changes/README.md](changes/README.md) says how).
 2. Fast-forward `release` to `main`. The push runs `.github/workflows/release.yml`, which builds every
    platform and creates or updates the draft GitHub Release **Craft Anything vX.Y.Z**.
 3. When every job is green, run the packaged Deep-build check below on macOS and Windows.
@@ -115,3 +116,15 @@ Plus `SHA256SUMS.txt`.
   when `CRAFT_FONTS_DIR` is missing or bad, so set both. Every package ships all their licences
   (`OFL-*.txt`, craft-fonts' as `OFL-<font>.txt`).
 - **The WiX UpgradeCode** `8F69A8B5-4384-479B-B3FF-93C5374BCA51` belongs to Craft Anything for good.
+
+## Flatpak OCI images
+
+The release run builds and signs the Flatpak OCI images but pushes no registry tag
+(`stage-flatpak-oci: true`, storytold/craft-common-actions#536). Publishing the draft starts the
+Release workflow's `flatpak-oci` job, which pushes the staged images to
+`ghcr.io/storytold/craft-anything` (`<version>-<arch>` and, for a stable version, `stable-<arch>`), so
+nothing reaches Flatpak users while the release is a draft. Publish in the GitHub UI or with `gh`
+as yourself: a release published with the workflow's `GITHUB_TOKEN` fires no `release` event. If
+the job fails, rerun it, or run the Release workflow by hand on `release` with `flatpak-oci-tag`
+set to the tag (`v1.2.3`). The staged images expire with the run's artifacts (90 days by default),
+so publish before then, or push to `release` again to rebuild the draft.

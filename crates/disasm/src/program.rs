@@ -259,7 +259,7 @@ fn clean_code_addr(mode: Mode, addr: u64) -> u64 {
 }
 
 struct Scan {
-    insns: BTreeMap<u64, (u8, Flow)>,
+    insns: BTreeMap<u64, (u32, Flow)>,
     leaders: BTreeSet<u64>,
     calls: Vec<CallSite>,
     xrefs: Vec<Xref>,
@@ -1642,6 +1642,12 @@ mod tests {
         assert_eq!(p.functions.get(&0x1080).map(|f| f.insn_count), Some(9));
     }
 
+    fn analyze_uncancelled(img: &Image) {
+        if let Err(e) = Program::analyze(img, &Limits::default(), &NoControl) {
+            assert!(!matches!(e, DisasmError::Cancelled), "analysis reported cancellation without a cancel request");
+        }
+    }
+
     #[test]
     fn cancellation_is_honoured() {
         struct Stop;
@@ -1667,9 +1673,9 @@ mod tests {
             for arch in [Arch::X86, Arch::X86_64, Arch::Arm, Arch::Aarch64, Arch::X86_16] {
                 for seed in 0..4 {
                     let mut img = Image::raw(Arc::from(tk::noise(seed, 64)), arch, base);
-                    let _ = Program::analyze(&img, &Limits::default(), &NoControl);
+                    analyze_uncancelled(&img);
                     img.bin.sections[0].name = ".plt".into();
-                    let _ = Program::analyze(&img, &Limits::default(), &NoControl);
+                    analyze_uncancelled(&img);
                 }
             }
             let _ = tx.send(());
@@ -1684,15 +1690,44 @@ mod tests {
         for sample in [elf, a64, tk::pe64(), tk::macho64()] {
             for m in tk::mutations(&sample) {
                 if let Ok(img) = Image::parse(Arc::from(m)) {
-                    let _ = Program::analyze(&img, &Limits::default(), &NoControl);
+                    analyze_uncancelled(&img);
                 }
             }
         }
         for seed in 0..16 {
             let raw = Image::raw(Arc::from(tk::noise(seed, 4096)), craft_anything_formats::Arch::X86_64, 0x1000);
-            let _ = Program::analyze(&raw, &Limits::default(), &NoControl);
+            analyze_uncancelled(&raw);
             let raw = Image::raw(Arc::from(tk::noise(seed, 4096)), craft_anything_formats::Arch::Aarch64, 0x1000);
-            let _ = Program::analyze(&raw, &Limits::default(), &NoControl);
+            analyze_uncancelled(&raw);
+        }
+        // WebAssembly bodies: truncated, bit-flipped and resized modules, and noise after the
+        // header. No decoded operand or flow may keep the placeholder of an unresolved target.
+        let wasm = crate::wasm::tests::module(&[crate::wasm::tests::BRANCHES, crate::wasm::tests::TABLE]);
+        let mut wasm_samples = tk::mutations(&wasm);
+        wasm_samples.extend(tk::mutations(&tk::formats::wasm_module()));
+        for seed in 0..16 {
+            let mut m = b"\0asm\x01\0\0\0".to_vec();
+            m.extend(tk::noise(seed, 512));
+            wasm_samples.push(m);
+        }
+        // Many large `br_table`s, whole and damaged: the module's target limit bounds them.
+        let tables = crate::wasm::tests::tables_body(8, 3000);
+        let tables = crate::wasm::tests::module(&[&tables, &tables, &tables]);
+        wasm_samples.extend(tk::mutations(&tables));
+        wasm_samples.push(tables);
+        let small = crate::wasm::WasmLimits { max_table_targets: 1, max_insns_per_function: 7, ..Default::default() };
+        let few_targets = crate::wasm::WasmLimits { max_total_targets: 5000, ..Default::default() };
+        for m in &wasm_samples {
+            for limits in [crate::wasm::WasmLimits::default(), small, few_targets] {
+                let Ok(code) = crate::wasm::decode_module(m, &limits, &NoControl) else { continue };
+                assert!(code.total_targets <= limits.max_total_targets, "{} targets kept", code.total_targets);
+                for insn in code.functions.iter().flat_map(|f| &f.insns) {
+                    assert!(insn.operands.len() < 200, "{insn:?}");
+                    assert!(!insn.ops.contains(&Op::Addr(u64::MAX)), "{insn:?}");
+                    assert!(!matches!(insn.flow, Flow::Jump { target: u64::MAX } | Flow::Cond { target: u64::MAX }), "{insn:?}");
+                    let _ = insn.text();
+                }
+            }
         }
     }
 

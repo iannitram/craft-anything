@@ -14,7 +14,7 @@
 <h1 align="center">Craft Anything</h1>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="README.zh.md">简体中文</a> · <b>繁體中文</b> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.vi.md">Tiếng Việt</a> · <a href="README.pt.md">Português</a> · <a href="README.th.md">ไทย</a> · <a href="README.tr.md">Türkçe</a>
+  <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="README.zh.md">简体中文</a> · <b>繁體中文</b> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.it.md">Italiano</a> · <a href="README.vi.md">Tiếng Việt</a> · <a href="README.pt.md">Português</a> · <a href="README.th.md">ไทย</a> · <a href="README.tr.md">Türkçe</a>
 </p>
 
 <p align="center">
@@ -240,7 +240,6 @@ craft-anything-cli rebuild - "Add a contact form" --project-folder "<your folder
 > - **已發布：** 附有 Windows、macOS、Linux 與 FreeBSD 安裝程式的公開版本，
 >   已發布在 [Releases 頁面](https://github.com/storytold/craft-anything/releases)；
 >   這些版本仍屬 alpha。
-> - **接下來：** 託管方案（managed tier）。
 >
 > [docs/STATUS.md](docs/STATUS.md) 有詳細說明以及每個部分的檢查方式，
 > [docs/tool-status.md](docs/tool-status.md) 是逐一列出工具的檢查清單，

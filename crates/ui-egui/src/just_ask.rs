@@ -90,7 +90,8 @@ impl CraftApp {
         let root = ws.root;
         let after = self.state.feed.len();
         self.asked.entry(root.clone()).or_default().push(Asked { question: question.clone(), answer: None, after, collapsed: false, reveal: true });
-        self.act("rebuild_question_ask", json!({"project": root, "question": question}), tr("Ask about the build"));
+        let backend = crate::project::chat_ai_answers(self);
+        self.act("rebuild_question_ask", json!({"project": root, "question": question, "backend": backend}), tr("Ask about the build"));
     }
 
     /// A question's answer came (or it failed).
@@ -109,11 +110,18 @@ impl CraftApp {
                     slot.answer = Some(Ok(answer));
                     slot.reveal = true;
                 }
-                if let Some(notice) = a["builder_notice"].as_str() {
+                if let (Some(saved), Some(used)) = (a["builder_replacement"]["saved"].as_str(), a["builder_replacement"]["used"].as_str()) {
+                    self.toast(crate::builders::replaced_builder_notice(saved, used), false);
+                } else if let Some(notice) = a["builder_notice"].as_str() {
+                    // Compatibility with responses that predate the structured names.
                     self.toast(notice.to_string(), false);
                 }
                 if let Some(why) = v["not_kept"].as_str() {
                     self.toast(format!("{} {why}", tr("This answer won't be there after a restart:")), true);
+                }
+                if let Some(why) = v["usage_not_kept"].as_str() {
+                    let prefix = tr("This answer's cost isn't in the project's usage:");
+                    self.toast(format!("{prefix} {why}"), true);
                 }
             }
             // The error doesn't say which question it was for: the oldest one still waiting.
@@ -233,6 +241,23 @@ mod tests {
             "not_kept": null
         })));
         assert!(app.state.toasts.iter().any(|(t, err)| !*err && t.contains("Off") && t.contains("Claude")), "{:?}", app.state.toasts);
+    }
+
+    #[test]
+    fn a_question_whose_cost_wasnt_saved_says_so() {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.question_done(Ok(serde_json::json!({
+            "project": "/tmp/example",
+            "question": "where?",
+            "answered": {
+                "answer": "In app.",
+                "from": "the_files",
+                "backend": "Claude"
+            },
+            "not_kept": null,
+            "usage_not_kept": "Another writer is saving this project's usage."
+        })));
+        assert!(app.state.toasts.iter().any(|(t, err)| *err && t.contains("cost") && t.contains("Another writer")), "{:?}", app.state.toasts);
     }
 
     #[test]

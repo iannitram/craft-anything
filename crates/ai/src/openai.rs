@@ -4,6 +4,8 @@
 
 use crate::http::{self, SseEvent};
 use crate::model::{Block, ChatModel, Delta, Msg, Speaker, Stop, StopReason, ToolDef, TurnRequest, TurnResult, Usage};
+use crate::requests::{Count, Reported, Said, Tag};
+use craft_anything_engine::ai_requests::RequestType;
 use craft_anything_evidence::{ErrorCode, ToolError};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -38,14 +40,18 @@ pub fn is_opencode_go(base: &str) -> bool {
     https_host_path(base).is_some_and(|(host, path)| host.eq_ignore_ascii_case("opencode.ai") && (path == "inference/go" || path.starts_with("inference/go/")))
 }
 
-/// An https address's host (without user or port) and path; `None` for any other scheme.
+/// An https address's host (without user or port) and path; `None` for any other scheme. The host
+/// ends where an HTTP client's does (`/`, `?`, `#` or `\`), so an `@` after any of them can't
+/// make another host look like it: a key picked by host goes only where the request goes.
 pub(crate) fn https_host_path(base: &str) -> Option<(&str, &str)> {
     let base = base.trim().trim_end_matches('/');
     let (scheme, rest) = base.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("https") {
         return None;
     }
-    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let (host, tail) = (rest.get(..end).unwrap_or(rest), rest.get(end..).unwrap_or(""));
+    let path = tail.strip_prefix('/').unwrap_or("").split(['?', '#']).next().unwrap_or("");
     let host = host.rsplit('@').next().unwrap_or(host).split(':').next().unwrap_or(host);
     Some((host, path))
 }
@@ -56,9 +62,11 @@ pub const LOCAL_SERVERS: &[(&str, &str)] = &[
     ("LM Studio", "http://127.0.0.1:1234/v1"),
     ("llama.cpp server", "http://127.0.0.1:8080/v1"),
     ("vLLM", "http://127.0.0.1:8000/v1"),
+    // Lemonade serves its OpenAI-compatible API under `/api/v1`, not `/v1` (#2462).
+    ("Lemonade", "http://127.0.0.1:13305/api/v1"),
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenAi {
     /// For messages ("OpenAI", "OpenRouter", "Ollama"…).
     pub label: String,
@@ -78,22 +86,129 @@ pub struct OpenAi {
     /// Asked for its context window (see [`crate::window`]): OpenRouter and OpenAI-compatible
     /// services are; OpenAI's and Gemini's own model lists don't say one, so they aren't.
     pub asks_window: bool,
-    /// The longest answer to ask for, once OpenRouter has said the key can't afford more (#1213).
+    /// The longest answer to ask for, once OpenRouter has said the key can't afford more (#1213)
+    /// or the service has said the most it takes (R5.3).
     pub answer_cap: Option<u64>,
+    /// The field a remote service is sent the answer's length bound in, learned from its refusals;
+    /// `None` once it has refused both (R5.3). A server on this computer or its network gets none.
+    pub(crate) bound_field: Option<BoundField>,
+    /// The bound has been lowered once to the most the service said it takes.
+    pub(crate) bound_lowered: bool,
+    /// The service refused the bound's value as too large and stated none it takes: none is sent
+    /// until it says what the key can afford. The field itself still works (R5.3).
+    pub(crate) bound_too_large: bool,
     /// Send the request's effort as the reasoning level: only once the person chose one, since
     /// a model that doesn't reason may refuse the field (#1813).
     pub sends_effort: bool,
     /// A server on this computer or its network, asked for its window in its own ways too; any
     /// other is asked only through its model list.
     pub on_this_network: bool,
+    pub backend: Option<String>,
 }
 
 /// An answer cap smaller than this would cut a builder's file writes short: such a refusal stays one.
 const MIN_AFFORDABLE_ANSWER: u64 = 4096;
 
+/// Where an OpenAI-compatible request says how long its answer may be. Servers differ: most take
+/// `max_tokens`; OpenAI's newer models take only `max_completion_tokens` (R5.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundField {
+    MaxTokens,
+    MaxCompletionTokens,
+}
+
+impl BoundField {
+    fn key(self) -> &'static str {
+        match self {
+            BoundField::MaxTokens => "max_tokens",
+            BoundField::MaxCompletionTokens => "max_completion_tokens",
+        }
+    }
+}
+
+/// OpenRouter answers a key that isn't its own (one from the model's maker, such as Kimi's) with
+/// 401 "Missing Authentication header", so say which key it takes (#1506).
+const OPENROUTER_KEY_HELP: &str = "OpenRouter takes its own key, which starts with sk-or- (make one at openrouter.ai/keys). A key from the model's maker, such as Kimi's own site, doesn't work here. Replace it in Settings → AI.";
+
+#[derive(Default)]
+pub(crate) struct ModelCatalog {
+    pub(crate) ids: Vec<String>,
+    /// What the list says about each id, in the same order.
+    pub(crate) models: Vec<ListedModel>,
+    pub(crate) rapid_mlx: bool,
+}
+
+/// One model a service lists, with what its entry says about price, tool calls and context.
+/// OpenRouter's list says all three; most servers say none, and then nothing is assumed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ListedModel {
+    pub id: String,
+    /// Asking it costs nothing: its prompt and answer prices are both zero, or (with no prices
+    /// listed) its id ends in OpenRouter's `:free`. Free models have their own request limits.
+    #[serde(default)]
+    pub free: bool,
+    /// Whether it takes tool calls, when its entry lists its parameters; `None`: not said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<bool>,
+    /// Its context window in tokens, when listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u64>,
+}
+
+impl ListedModel {
+    /// An id whose entry said nothing more.
+    pub fn plain(id: String) -> Self {
+        Self { id, ..Self::default() }
+    }
+
+    /// Read one list entry: OpenRouter's `pricing` (prices as decimal text), `supported_parameters`
+    /// and `context_length`.
+    fn from_entry(id: &str, m: &Value) -> Self {
+        let price = |k: &str| {
+            let v = m.get("pricing")?.get(k)?;
+            v.as_str().and_then(|s| s.trim().parse::<f64>().ok()).or_else(|| v.as_f64())
+        };
+        let free = match (price("prompt"), price("completion")) {
+            (Some(p), Some(c)) => p == 0.0 && c == 0.0,
+            // A price missing or unreadable says nothing; the id's suffix is OpenRouter's own mark.
+            _ => m.get("pricing").is_none() && id.ends_with(":free"),
+        };
+        let tools = m.get("supported_parameters").and_then(Value::as_array).map(|p| p.iter().any(|v| v.as_str() == Some("tools")));
+        let context_length = m.get("context_length").and_then(Value::as_u64).filter(|n| *n > 0);
+        Self { id: id.to_string(), free, tools, context_length }
+    }
+}
+
+impl std::fmt::Debug for OpenAi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAi")
+            .field("label", &self.label)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("model", &self.model)
+            .field("extra_headers", &self.extra_headers.iter().map(|(name, _)| *name).collect::<Vec<_>>())
+            .field("react", &self.react)
+            .field("auto_react", &self.auto_react)
+            .field("openrouter", &self.openrouter)
+            .field("stream_limit", &self.stream_limit)
+            .field("asks_window", &self.asks_window)
+            .field("answer_cap", &self.answer_cap)
+            .field("sends_effort", &self.sends_effort)
+            .field("on_this_network", &self.on_this_network)
+            .finish()
+    }
+}
+
 impl OpenAi {
     pub fn official(base: Option<&str>, key: String, model: &str) -> Self {
-        Self::compatible("OpenAI", base.unwrap_or(OPENAI_BASE), Some(key), if model.is_empty() { OPENAI_DEFAULT_MODEL } else { model })
+        let mut o = Self::compatible("OpenAI", base.unwrap_or(OPENAI_BASE), Some(key), if model.is_empty() { OPENAI_DEFAULT_MODEL } else { model });
+        // OpenAI's own API takes `max_completion_tokens` on every chat model and refuses `max_tokens`
+        // on its newer ones, so starting there saves each run a refused request. Another address
+        // behind this kind starts as any compatible service does.
+        if base.is_none() {
+            o.bound_field = Some(BoundField::MaxCompletionTokens);
+        }
+        o
     }
 
     pub fn openrouter(base: Option<&str>, key: String, model: &str) -> Self {
@@ -109,6 +224,12 @@ impl OpenAi {
         Self::compatible("Gemini", base.unwrap_or(GEMINI_BASE), Some(key), if model.is_empty() { GEMINI_DEFAULT_MODEL } else { model })
     }
 
+    /// Count its requests for the backend `name`.
+    pub fn named(mut self, name: &str) -> Self {
+        self.backend = Some(name.to_string());
+        self
+    }
+
     pub fn compatible(label: &str, base: &str, key: Option<String>, model: &str) -> Self {
         OpenAi {
             label: label.to_string(),
@@ -121,14 +242,24 @@ impl OpenAi {
             openrouter: false,
             stream_limit: None,
             answer_cap: None,
+            bound_field: Some(BoundField::MaxTokens),
+            bound_lowered: false,
+            bound_too_large: false,
             sends_effort: false,
             asks_window: false,
             on_this_network: false,
+            backend: None,
         }
     }
 
     fn url(&self, path: &str) -> String {
         format!("{}/{path}", self.base_url)
+    }
+
+    /// A rejected key gets OpenRouter's own fix; any other error is left as it is.
+    fn explain_key(&self, e: ToolError) -> ToolError {
+        let status = e.details.as_ref().and_then(|d| d.get("status")).and_then(Value::as_u64);
+        if self.openrouter && status == Some(401) { e.with_remediation(OPENROUTER_KEY_HELP) } else { e }
     }
 
     pub fn headers(&self) -> Vec<(&'static str, String)> {
@@ -139,7 +270,23 @@ impl OpenAi {
         h
     }
 
+    /// The answer bound a request is sent, and its field: the request's own `max_tokens` (what its
+    /// spending hold priced), or less once the service has said it takes or affords less. A server
+    /// on this computer or its network gets none: nothing is held for it, and a bound could cut a
+    /// long local answer short.
+    pub(crate) fn bound(&self, req: &TurnRequest<'_>) -> Option<(BoundField, u64)> {
+        if self.on_this_network || self.bound_too_large {
+            return None;
+        }
+        let asked = u64::from(req.max_tokens);
+        Some((self.bound_field?, self.answer_cap.map_or(asked, |cap| cap.min(asked))))
+    }
+
     pub fn body(&self, req: &TurnRequest<'_>) -> Value {
+        self.body_with(req, self.bound(req))
+    }
+
+    fn body_with(&self, req: &TurnRequest<'_>, bound: Option<(BoundField, u64)>) -> Value {
         let mut system = req.system.to_string();
         if self.react && !req.tools.is_empty() {
             system.push_str(&react_instructions(req.tools));
@@ -177,8 +324,8 @@ impl OpenAi {
             "stream_options": {"include_usage": true},
             "messages": messages,
         });
-        if let (Some(cap), Some(o)) = (self.answer_cap, body.as_object_mut()) {
-            o.insert("max_tokens".into(), json!(cap));
+        if let (Some((field, n)), Some(o)) = (bound, body.as_object_mut()) {
+            o.insert(field.key().into(), json!(n));
         }
         if let (true, Some(o)) = (self.sends_effort, body.as_object_mut()) {
             // OpenRouter's own field, which it maps to each provider's.
@@ -215,9 +362,17 @@ impl OpenAi {
     /// end in `/v1`, or the server answers neither: `/models` may list every model a server has
     /// downloaded or can download, and asking for another loads or downloads it (#1434).
     pub fn loaded_models(&self, timeout: std::time::Duration) -> Vec<String> {
+        self.loaded_models_as(RequestType::ModelList, timeout)
+    }
+
+    pub(crate) fn loaded_models_as(&self, request_type: RequestType, timeout: std::time::Duration) -> Vec<String> {
+        let tag = Tag::of(request_type);
         let Some(root) = self.base_url.strip_suffix("/v1") else { return Vec::new() };
         let agent = http::quick_agent(timeout);
-        let get = |path: &str| http::get_json(&agent, &self.label, &format!("{root}{path}"), &self.headers()).ok();
+        let get = |path: &str| {
+            let deadline = std::time::Instant::now() + timeout;
+            http::get_json(&agent, &self.label, &format!("{root}{path}"), &self.headers(), deadline, Count::of(&self.backend, "", &tag)).ok()
+        };
         let ids = |entries: Vec<&Value>, keys: &[&str]| {
             let mut out: Vec<String> = Vec::new();
             for m in entries {
@@ -258,36 +413,65 @@ impl OpenAi {
     /// its answer (`wait`): a server still starting or loading a model is reached at once but may
     /// take a while to answer, and an address nothing listens at shouldn't hold the person as long.
     pub fn list_models_within(&self, connect: std::time::Duration, wait: std::time::Duration) -> Result<Vec<String>, ToolError> {
+        self.model_catalog(connect, wait).map(|catalog| catalog.ids)
+    }
+
+    /// [`OpenAi::list_models`] with what each entry says about price, tool calls and context.
+    pub fn list_model_details(&self, timeout: std::time::Duration) -> Result<Vec<ListedModel>, ToolError> {
+        self.model_catalog(timeout, timeout).map(|catalog| catalog.models)
+    }
+
+    pub(crate) fn model_catalog(&self, connect: std::time::Duration, wait: std::time::Duration) -> Result<ModelCatalog, ToolError> {
+        self.catalog_as(RequestType::ModelList, connect, wait)
+    }
+
+    pub(crate) fn list_models_as(&self, request_type: RequestType, timeout: std::time::Duration) -> Result<Vec<String>, ToolError> {
+        self.catalog_as(request_type, timeout, timeout).map(|catalog| catalog.ids)
+    }
+
+    pub(crate) fn catalog_as(&self, request_type: RequestType, connect: std::time::Duration, wait: std::time::Duration) -> Result<ModelCatalog, ToolError> {
+        let tag = Tag::of(request_type);
+        let count = Count::of(&self.backend, "", &tag);
         let agent = http::agent(connect, wait, wait);
-        let v = http::get_json(&agent, &self.label, &self.url("models"), &self.headers())?;
+        let deadline = std::time::Instant::now() + wait;
+        let v = http::get_json(&agent, &self.label, &self.url("models"), &self.headers(), deadline, count).map_err(|e| self.explain_key(e))?;
         let arr = v.get("data").or_else(|| v.get("models")).and_then(Value::as_array).cloned().unwrap_or_default();
         // A catalogue may list a model only for another API (Responses, Messages): such an entry
         // would fail on a chat-completions client, so skip it when the entry says which APIs it
-        // serves. Empty and repeated ids are dropped too.
-        let mut out: Vec<String> = Vec::new();
+        // serves (a null "api" says nothing). A catalogue that names the API as text ("chat") lists chat models. Empty and
+        // repeated ids are dropped too, and so are ids with control characters.
+        let mut catalog = ModelCatalog::default();
         for m in arr {
-            if m.get("api").is_some_and(|a| a.get("chat-completions").is_none()) {
+            if m.get("api")
+                .filter(|a| !a.is_null())
+                .is_some_and(|a| if let Some(api) = a.as_str() { api != "chat" } else { a.get("chat-completions").is_none() })
+            {
                 continue;
             }
-            let Some(id) = m.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else { continue };
-            if !out.iter().any(|seen| seen == id) {
-                out.push(id.to_string());
+            let Some(id) = m.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && !s.chars().any(char::is_control)) else { continue };
+            catalog.rapid_mlx |= m.get("owned_by").and_then(Value::as_str) == Some("rapid-mlx");
+            if !catalog.ids.iter().any(|seen| seen == id) {
+                catalog.ids.push(id.to_string());
+                catalog.models.push(ListedModel::from_entry(id, &m));
             }
         }
-        Ok(out)
+        Ok(catalog)
     }
 
-    fn stream_once(&self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
+    fn stream_once(
+        &self,
+        req: &TurnRequest<'_>,
+        bound: Option<(BoundField, u64)>,
+        on_delta: &mut dyn FnMut(Delta),
+        stop: &Stop,
+    ) -> Result<TurnResult, ToolError> {
+        // Every compatibility retry enters here too, after the previous request may have stopped.
+        stop.check().map_err(|e| e.with_details(json!({ http::UNSENT_KEY: true })))?;
         let agent = http::stream_agent(self.stream_limit);
-        let reader = http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &self.body(req))?;
-        let mut st = ChatStream::default();
-        http::parse_sse(reader, |ev| {
-            stop.check()?;
-            st.apply(&ev, on_delta)?;
-            Ok(!st.done)
-        })?;
-        stop.check()?;
-        let mut r = st.finish(&self.model)?;
+        let count = Count::of(&self.backend, &self.model, &req.tag).map(|c| Count { stop: Some(stop), ..c });
+        let (body, call) = http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &self.body_with(req, bound), count)
+            .map_err(|e| self.explain_key(e))?;
+        let mut r = http::read_reply(body, call, ChatStream::default(), &self.model, on_delta, stop)?;
         if self.react || self.auto_react {
             react_postprocess(&mut r, req.tools, self.react);
         }
@@ -306,22 +490,183 @@ fn rejects_tools(e: &ToolError) -> bool {
     (status == 400 || status == 422 || status == 500 || status == 404) && (m.contains("tool") || m.contains("function"))
 }
 
+/// What a refusal says about the answer bound it was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundRefusal {
+    /// The value is larger than the service takes.
+    TooLarge,
+    /// The field sent isn't one the service takes, or it names `max_completion_tokens` instead.
+    Field,
+}
+
+/// Read a 400/422 refusal of a request sent `field`: `None` when it names neither bound field, so
+/// it isn't about the bound.
+fn bound_refusal(e: &ToolError, field: BoundField) -> Option<BoundRefusal> {
+    // Only an HTTP status counts: an error inside a stream may come after text and usage already
+    // arrived, and asking again would lose that answer's count.
+    let status = e.details.as_ref().and_then(|d| d.get(http::HTTP_STATUS_KEY)).and_then(Value::as_u64);
+    if !matches!(status, Some(400 | 422)) {
+        return None;
+    }
+    let m = e.message.to_ascii_lowercase();
+    let names_max = m.contains("max_tokens");
+    let names_completion = m.contains("max_completion_tokens");
+    if !names_max && !names_completion {
+        return None;
+    }
+    let any = |words: &[&str]| words.iter().any(|w| m.contains(w));
+    let unsupported =
+        any(&["unsupported", "not supported", "unrecogni", "unknown", "deprecated", "not allowed", "not permitted", "extra inputs", "unexpected", "no longer"]);
+    let too_large = any(&["too large", "too big", "too high", "exceed", "at most", "less than or equal", "maximum", "valid range", "greater than"]);
+    match field {
+        _ if too_large && !unsupported => Some(BoundRefusal::TooLarge),
+        BoundField::MaxTokens if names_completion || unsupported => Some(BoundRefusal::Field),
+        BoundField::MaxCompletionTokens if names_completion && unsupported => Some(BoundRefusal::Field),
+        _ => None,
+    }
+}
+
+/// The largest number a refusal states that is below `sent`: the most the service says it takes.
+/// A number inside a word or a model's name ("gpt-4o-2024-08-06", "32k") isn't one; a thousands
+/// comma ("16,384") is read through.
+fn stated_maximum(message: &str, sent: u64) -> Option<u64> {
+    let chars: Vec<char> = message.chars().collect();
+    let at = |i: usize| chars.get(i).copied();
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '/'));
+    let mut best: Option<u64> = None;
+    let mut i = 0;
+    while let Some(c) = at(i) {
+        if !c.is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let before = i.checked_sub(1).and_then(at);
+        let joined_before = word(before) || (matches!(before, Some('-' | '.')) && word(i.checked_sub(2).and_then(at)));
+        // "[1,512]" lists two numbers: a comma there separates them. A parenthesis doesn't count:
+        // "(16,384)" read as 384 would be taken and cut every answer short, while a misread range
+        // is only refused again, and the bound dropped.
+        let listed = chars.get(..i).and_then(|c| c.iter().rev().find(|c| !c.is_whitespace())) == Some(&'[');
+        let mut digits = String::new();
+        while let Some(d) = at(i) {
+            if d.is_ascii_digit() {
+                digits.push(d);
+                i += 1;
+            } else if d == ',' && !listed && (1..=3).all(|k| at(i + k).is_some_and(|c| c.is_ascii_digit())) && !at(i + 4).is_some_and(|c| c.is_ascii_digit()) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let joined_after = word(at(i)) || (matches!(at(i), Some('-' | '.')) && word(at(i + 1)));
+        if joined_before || joined_after {
+            continue;
+        }
+        if let Ok(n) = digits.parse::<u64>()
+            && n > 0
+            && n < sent
+        {
+            best = best.max(Some(n));
+        }
+    }
+    best
+}
+
+impl OpenAi {
+    /// Change what the next request is sent after `e` refused this one, which was sent `bound`;
+    /// false when nothing would make asking again different. Every change here happens at most
+    /// once per client (`unbounded` and `afforded` once per turn), so a turn asks again only a
+    /// few times however the service answers.
+    fn recover(&mut self, e: &ToolError, req: &TurnRequest<'_>, bound: Option<(BoundField, u64)>, unbounded: &mut bool, afforded: &mut bool) -> bool {
+        let said = |key: &str| e.details.as_ref().and_then(|d| d.get(key)).and_then(Value::as_bool) == Some(true);
+        if let Some((field, sent)) = bound {
+            // Too long for the model's context with the bound counted in: whatever room is left is
+            // less than the bound, so this request is asked again without one and stays inside
+            // what its hold priced.
+            if said("context_overflow") && !*unbounded {
+                log::info!("{} has less room left than the answer bound; asking without one", self.label);
+                *unbounded = true;
+                return true;
+            }
+            match bound_refusal(e, field) {
+                Some(BoundRefusal::TooLarge) => {
+                    // The service's own words, after "<label> answered <status>: ", so the status isn't read.
+                    let words = e.message.split_once(" answered ").and_then(|(_, rest)| rest.split_once(": ")).map_or(e.message.as_str(), |(_, words)| words);
+                    match stated_maximum(words, sent).filter(|_| !self.bound_lowered) {
+                        Some(most) => {
+                            log::info!("{} takes an answer of at most {most} tokens; asking for that", self.label);
+                            self.answer_cap = Some(most);
+                            self.bound_lowered = true;
+                        }
+                        // Its own limit is lower than ours, so an answer can't run past ours.
+                        None => {
+                            log::warn!("{} refused the answer bound and didn't say one it takes; asking without one", self.label);
+                            self.bound_too_large = true;
+                        }
+                    }
+                    return true;
+                }
+                Some(BoundRefusal::Field) if field == BoundField::MaxTokens => {
+                    log::info!("{} doesn't take max_tokens; sending max_completion_tokens", self.label);
+                    self.bound_field = Some(BoundField::MaxCompletionTokens);
+                    return true;
+                }
+                Some(BoundRefusal::Field) => {
+                    log::warn!("{} takes no output bound; its answers aren't held to what their spending hold priced", self.label);
+                    self.bound_field = None;
+                    return true;
+                }
+                None => {}
+            }
+        }
+        if !self.react && self.auto_react && !req.tools.is_empty() && (rejects_tools(e) || self.no_provider_for_tools(e)) {
+            log::info!("{} rejected tool calling; switching to the text protocol", self.label);
+            self.react = true;
+            return true;
+        }
+        // OpenRouter holds the answer bound's worth of output against the key's credit (the model's
+        // whole output limit when none is sent); it says what it can afford, so ask once more for an
+        // answer that long (#1213), never longer than the request's own bound, which its spending
+        // hold priced (R5.3). A request that asks for less than the usual minimum (a connection
+        // check) needs only that.
+        let asked = u64::from(req.max_tokens);
+        let affords = affordable(e).map(|n| n.min(asked));
+        if self.openrouter && !*afforded && affords.is_some_and(|n| n >= MIN_AFFORDABLE_ANSWER.min(asked) && self.answer_cap.is_none_or(|c| n < c)) {
+            self.answer_cap = affords;
+            *afforded = true;
+            // The cap is what is asked for next, even after a context overflow or a value the
+            // service called too large dropped the bound.
+            *unbounded = false;
+            self.bound_too_large = false;
+            log::info!("{} can afford an answer of {:?} tokens; asking for that", self.label, self.answer_cap);
+            return true;
+        }
+        false
+    }
+}
+
 impl ChatModel for OpenAi {
     fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
-        match self.stream_once(req, on_delta, stop) {
-            Err(e) if !self.react && self.auto_react && !req.tools.is_empty() && (rejects_tools(&e) || self.no_provider_for_tools(&e)) => {
-                log::info!("{} rejected tool calling; switching to the text protocol", self.label);
-                self.react = true;
-                self.stream_once(req, on_delta, stop)
+        let (mut unbounded, mut afforded) = (false, false);
+        let mut prior_unknown = false;
+        let mut attempt = req.clone();
+        loop {
+            let bound = if unbounded { None } else { self.bound(req) };
+            let mut e = match self.stream_once(&attempt, bound, on_delta, stop) {
+                Err(e) => e,
+                done => return done,
+            };
+            // An unsent retry cannot erase the possible cost of an earlier attempt.
+            if prior_unknown
+                && e.code == ErrorCode::Cancelled
+                && let Some(Value::Object(details)) = e.details.as_mut()
+            {
+                details.remove(http::UNSENT_KEY);
             }
-            // With no max_tokens, OpenRouter holds the model's whole output limit against the key's
-            // credit; it says what it can afford, so ask once more for an answer that long (#1213).
-            Err(e) if self.openrouter && affordable(&e).is_some_and(|n| n >= MIN_AFFORDABLE_ANSWER && self.answer_cap.is_none_or(|c| n < c)) => {
-                self.answer_cap = affordable(&e);
-                log::info!("{} can afford an answer of {:?} tokens; asking for that", self.label, self.answer_cap);
-                self.stream_once(req, on_delta, stop)
+            prior_unknown |= !http::never_answered(&e);
+            if !self.recover(&e, req, bound, &mut unbounded, &mut afforded) {
+                return Err(e);
             }
-            other => other,
+            attempt = TurnRequest { tag: req.tag.again(), ..req.clone() };
         }
     }
 
@@ -329,12 +674,14 @@ impl ChatModel for OpenAi {
         self.model.clone()
     }
 
-    fn context_window(&self) -> Option<crate::window::Window> {
+    fn context_window(&self, tag: &Tag) -> Option<crate::window::Window> {
         if !self.asks_window {
             return None;
         }
         let server = crate::window::Server { base: &self.base_url, model: &self.model };
-        crate::window::read_from_server(&server, &self.headers(), self.on_this_network)
+        let tag = tag.new_request(RequestType::ContextSize);
+        let count = Count::of(&self.backend, &self.model, &tag);
+        crate::window::read_from_server(&server, &self.headers(), self.on_this_network, count)
     }
 }
 
@@ -353,6 +700,9 @@ pub fn messages_json(m: &Msg, react: bool) -> Vec<Value> {
         Speaker::User => {
             let mut out = Vec::new();
             let mut text = String::new();
+            // With a picture the message's content becomes a list of parts, in order; without
+            // one it stays a plain string, as every server takes.
+            let mut parts: Vec<Value> = Vec::new();
             for b in &m.blocks {
                 match b {
                     Block::Text { text: t } => text.push_str(t),
@@ -364,11 +714,25 @@ pub fn messages_json(m: &Msg, react: bool) -> Vec<Value> {
                             out.push(json!({"role": "tool", "tool_call_id": tool_use_id, "content": content}));
                         }
                     }
+                    Block::Image { data, name, .. } if data.is_empty() => text.push_str(&Block::image_note(name)),
+                    Block::Image { media_type, data, .. } => {
+                        if !text.is_empty() {
+                            parts.push(json!({"type": "text", "text": std::mem::take(&mut text)}));
+                        }
+                        parts.push(json!({"type": "image_url", "image_url": {"url": format!("data:{media_type};base64,{data}")}}));
+                    }
                     _ => {}
                 }
             }
-            if !text.is_empty() {
-                out.push(json!({"role": "user", "content": text}));
+            if parts.is_empty() {
+                if !text.is_empty() {
+                    out.push(json!({"role": "user", "content": text}));
+                }
+            } else {
+                if !text.is_empty() {
+                    parts.push(json!({"type": "text", "text": text}));
+                }
+                out.push(json!({"role": "user", "content": parts}));
             }
             out
         }
@@ -441,9 +805,30 @@ pub struct ChatStream {
     text: String,
     calls: BTreeMap<u64, CallAcc>,
     pub usage: Usage,
+    said: Said,
+    /// The last prompt total the service sent, cached tokens included.
+    prompt_tokens: Option<u64>,
     pub finish: Option<String>,
     pub model: String,
     pub done: bool,
+}
+
+impl http::Reply for ChatStream {
+    fn apply(&mut self, ev: &SseEvent, on_delta: &mut dyn FnMut(Delta)) -> Result<(), ToolError> {
+        self.apply(ev, on_delta)
+    }
+
+    fn done(&self) -> bool {
+        self.done
+    }
+
+    fn reported(&self) -> Reported {
+        Reported { input: self.prompt_tokens, ..Reported::from_usage(self.usage, self.said) }
+    }
+
+    fn finish(self, fallback_model: &str) -> Result<TurnResult, ToolError> {
+        self.finish(fallback_model)
+    }
 }
 
 impl ChatStream {
@@ -462,24 +847,23 @@ impl ChatStream {
             let msg = err.get("message").and_then(Value::as_str).unwrap_or("unknown error");
             let provider = err.get("code").and_then(Value::as_str).or_else(|| err.get("type").and_then(Value::as_str));
             let status = err.get("code").and_then(Value::as_u64);
-            return Err(
-                ToolError::new(ErrorCode::ProgramFailed, format!("Stream error: {msg}")).with_details(json!({"provider_error": provider, "status": status}))
-            );
+            return Err(ToolError::new(ErrorCode::ProgramFailed, format!("Stream error: {msg}"))
+                .with_details(json!({"provider_error": provider, "status": status, "request_too_large": http::request_too_large(msg)})));
         }
         if let Some(m) = v.get("model").and_then(Value::as_str) {
             self.model = m.to_string();
         }
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+            self.said.output |= u.get("completion_tokens").and_then(Value::as_u64).is_some();
             self.usage.output_tokens = u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(self.usage.output_tokens);
-            let cached = u.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64);
-            if let Some(c) = cached {
+            // A later usage object can leave out either count, and then the earlier one stands.
+            self.prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64).or(self.prompt_tokens);
+            if let Some(c) = u.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64) {
                 self.usage.cache_read_tokens = c;
             }
             // prompt_tokens includes the cached ones; input_tokens is the rest, as Anthropic reports
             // it, so the context budget and the cost count cached tokens once (#252).
-            if let Some(p) = u.get("prompt_tokens").and_then(Value::as_u64) {
-                self.usage.input_tokens = p.saturating_sub(cached.unwrap_or(0));
-            }
+            self.usage.input_tokens = self.prompt_tokens.unwrap_or(0).saturating_sub(self.usage.cache_read_tokens);
         }
         let Some(choice) = v.get("choices").and_then(Value::as_array).and_then(|a| a.first()) else { return Ok(()) };
         let d = choice.get("delta").cloned().unwrap_or(Value::Null);
@@ -1289,6 +1673,30 @@ mod tests {
     }
 
     #[test]
+    fn a_count_that_a_later_usage_object_leaves_out_is_not_added_twice() {
+        let cache = json!({"cached_tokens": 40});
+        // The later object leaves out the cached count, then the prompt total.
+        for objects in [
+            [json!({"prompt_tokens": 100, "prompt_tokens_details": cache}), json!({"prompt_tokens": 110})],
+            [json!({"prompt_tokens": 110}), json!({"prompt_tokens_details": cache})],
+        ] {
+            let mut st = ChatStream::default();
+            for usage in &objects {
+                st.apply(&SseEvent { event: None, data: json!({"choices": [], "usage": usage}).to_string() }, &mut |_| {}).unwrap();
+            }
+            assert_eq!(http::Reply::reported(&st).input, Some(110), "{objects:?}");
+            assert_eq!((st.usage.input_tokens, st.usage.cache_read_tokens), (70, 40), "{objects:?}");
+        }
+        // With no prompt total at all, a change of the cached count makes no input tokens.
+        let mut st = ChatStream::default();
+        for cached in [40, 10] {
+            let usage = json!({"choices": [], "usage": {"prompt_tokens_details": {"cached_tokens": cached}}});
+            st.apply(&SseEvent { event: None, data: usage.to_string() }, &mut |_| {}).unwrap();
+        }
+        assert_eq!((st.usage.input_tokens, http::Reply::reported(&st).input), (0, None));
+    }
+
+    #[test]
     fn native_tool_calls_preserve_terminal_stop_reasons() {
         for (finish, expected) in [
             (Some("length"), StopReason::MaxTokens),
@@ -1326,6 +1734,18 @@ mod tests {
         assert!(fix.contains("Try again in a minute."));
     }
 
+    #[test]
+    fn an_error_inside_a_stream_is_not_marked_as_an_http_status() {
+        let data = json!({"error": {"code": 429, "message": "slow down"}}).to_string();
+        let mut chat = ChatStream::default();
+        let err = chat.apply(&SseEvent { event: None, data }, &mut |_| {}).unwrap_err();
+        let details = err.details.as_ref().unwrap();
+        assert!(details.get(crate::http::HTTP_STATUS_KEY).is_none(), "{details}");
+        assert_eq!(crate::http::HTTP_STATUS_KEY, "http_status", "the wire name is part of the record");
+        assert_eq!(details.get("status").and_then(Value::as_u64), Some(429));
+        assert!(!crate::agent::answered_429(&err), "{err:?}");
+    }
+
     /// #369: OpenRouter routes to an upstream provider per request, and one without tool calling
     /// answered "400: Provider returned error". With tools in the request, only providers that
     /// support every parameter are used; nothing else changes.
@@ -1350,6 +1770,18 @@ mod tests {
         assert!(calls[1].get("extra_content").is_none(), "only on the call it came with");
     }
 
+    /// R5.3: the most a refusal states is a standalone number below what was sent; digits inside a
+    /// model's name or a size like "32k" aren't one, and a thousands comma is read through.
+    #[test]
+    fn a_stated_maximum_is_a_standalone_number_below_what_was_sent() {
+        assert_eq!(stated_maximum("the valid range of max_tokens is [1, 8192]", 64_000), Some(8192));
+        assert_eq!(stated_maximum("the valid range of max_tokens is [1,512]", 64_000), Some(512), "a range's comma separates");
+        assert_eq!(stated_maximum("the valid range of max_tokens is [ 1,512 ]", 64_000), Some(512), "with a space after the bracket too");
+        assert_eq!(stated_maximum("max_tokens: 64000 > 16,384, the most gpt-4o-2024-08-06 takes", 64_000), Some(16_384));
+        assert_eq!(stated_maximum("max_tokens is too large for llama3.1:8b or a 32k model", 64_000), None);
+        assert_eq!(stated_maximum("max_tokens must be at most 128000.", 64_000), None, "not below what was sent");
+    }
+
     #[test]
     fn gemini_uses_the_google_endpoint_with_a_bearer_key() {
         let g = OpenAi::gemini(None, "k".into(), "");
@@ -1364,8 +1796,8 @@ mod tests {
         use crate::model::{Effort, ToolDef, TurnRequest};
         let tools = [ToolDef { name: "look".into(), description: "d".into(), schema: json!({"type": "object"}) }];
         let messages = [Msg::user_text("hi")];
-        let with_tools = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100 };
-        let without = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100 };
+        let with_tools = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100, tag: Default::default() };
+        let without = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() };
         let router = OpenAi::openrouter(None, "k".into(), "moonshotai/kimi-k3");
         assert_eq!(router.body(&with_tools)["provider"], json!({"require_parameters": true}));
         assert!(router.body(&without).get("provider").is_none(), "nothing to require without tools");
@@ -1375,6 +1807,17 @@ mod tests {
         let other = OpenAi::compatible("Ollama", "http://127.0.0.1:11434/v1", None, "llama3");
         assert!(other.body(&with_tools).get("provider").is_none(), "only OpenRouter knows `provider`");
         assert_eq!(router.body(&with_tools)["tool_choice"], "auto");
+    }
+
+    #[test]
+    fn a_key_openrouter_rejects_gets_told_which_key_it_takes() {
+        // What OpenRouter answers a key that isn't its own (checked against the live service).
+        let rejected = || http::status_error("OpenRouter", 401, r#"{"error":{"message":"Missing Authentication header","code":401}}"#);
+        let help = |e: ToolError| e.remediation.unwrap_or_default();
+        let router = OpenAi::openrouter(None, "k".into(), "");
+        assert!(help(router.explain_key(rejected())).contains("sk-or-"));
+        assert!(!help(OpenAi::official(None, "k".into(), "").explain_key(rejected())).contains("sk-or-"));
+        assert!(!help(router.explain_key(http::status_error("OpenRouter", 429, "{}"))).contains("sk-or-"));
     }
 
     #[test]
@@ -1395,7 +1838,7 @@ mod tests {
         };
         let msgs = vec![Msg::user_text("q"), assistant, results];
         let tools = vec![ToolDef { name: "t".into(), description: "d".into(), schema: json!({"type":"object"}) }];
-        let b = local.body(&TurnRequest { system: "S", messages: &msgs, tools: &tools, effort: Effort::Low, max_tokens: 100 });
+        let b = local.body(&TurnRequest { system: "S", messages: &msgs, tools: &tools, effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m[0]["role"], "system");
         assert_eq!(m[2]["tool_calls"][0]["function"]["arguments"], "{\"a\":1}");
@@ -1405,7 +1848,7 @@ mod tests {
         assert_eq!(b["tool_choice"], "auto");
         let mut react = local.clone();
         react.react = true;
-        let b = react.body(&TurnRequest { system: "S", messages: &msgs, tools: &tools, effort: Effort::Low, max_tokens: 100 });
+        let b = react.body(&TurnRequest { system: "S", messages: &msgs, tools: &tools, effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         assert!(b.get("tools").is_none());
         assert!(b["messages"][0]["content"].as_str().unwrap().contains("Action Input:"));
         // A call made natively before the switch is sent as the protocol's lines, never as an empty
@@ -1476,7 +1919,7 @@ mod tests {
         let mut o = OpenAi::compatible("Kimi", "http://127.0.0.1:9", Some("sk-test".into()), "kimi");
         o.react = true;
         let msgs = [user("first"), blank, user("second")];
-        let b = o.body(&TurnRequest { system: "s", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100 });
+        let b = o.body(&TurnRequest { system: "s", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         assert_eq!(b["messages"].as_array().map(Vec::len), Some(2), "system, then the joined user turn");
         let wire = b["messages"].as_array().unwrap();
         assert!(wire.iter().all(|m| m["role"] != "assistant"), "{wire:?}");
@@ -1513,7 +1956,7 @@ mod tests {
     fn dropped_empty_assistant_merges_adjacent_user_text_messages() {
         let client = OpenAi::compatible("test", "http://127.0.0.1", None, "test-model");
         let msgs = vec![Msg::user_text("First instruction"), Msg { role: Speaker::Assistant, blocks: vec![] }, Msg::user_text("Second instruction")];
-        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100 });
+        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m.len(), 2, "system + 1 merged user message expected, got: {m:?}");
         assert_eq!(m[0]["role"], "system");
@@ -1529,7 +1972,7 @@ mod tests {
             Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: "Acknowledged".into() }] },
             Msg::user_text("Second instruction"),
         ];
-        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100 });
+        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m.len(), 4, "system + user + assistant + user expected: {m:?}");
         assert_eq!(m[1]["content"], "First instruction");
@@ -1541,7 +1984,7 @@ mod tests {
     fn adjacent_user_messages_without_dropped_assistant_stay_separate() {
         let client = OpenAi::compatible("test", "http://127.0.0.1", None, "test-model");
         let msgs = vec![Msg::user_text("First instruction"), Msg::user_text("Second instruction")];
-        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100 });
+        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m.len(), 3, "system + 2 separate user messages expected: {m:?}");
         assert_eq!(m[1]["content"], "First instruction");

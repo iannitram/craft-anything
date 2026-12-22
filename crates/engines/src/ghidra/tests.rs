@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 enum Mode {
     /// Answer requests normally (token must equal `expected`).
     Serve,
+    /// Hold the first decompile reply until the test releases it.
+    PauseDecompile,
     /// Accept the connection and then stay silent forever.
     Silent,
     /// Answer the first request with a reply line far longer than a test client accepts.
@@ -26,6 +28,13 @@ struct Fake {
     addr: SocketAddr,
     saw_eof: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
+    request_started: std::sync::mpsc::Receiver<()>,
+    release_reply: std::sync::mpsc::Sender<()>,
+}
+
+struct RequestPause {
+    started: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 impl Fake {
@@ -34,6 +43,8 @@ impl Fake {
         let addr = listener.local_addr().expect("addr");
         let saw_eof = Arc::new(AtomicBool::new(false));
         let eof2 = saw_eof.clone();
+        let (started, request_started) = std::sync::mpsc::channel();
+        let (release_reply, release) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
             if let Ok((stream, _)) = listener.accept() {
                 match mode {
@@ -53,7 +64,8 @@ impl Fake {
                             }
                         }
                     }
-                    Mode::Serve => serve(stream, expected_token, &eof2),
+                    Mode::Serve => serve(stream, expected_token, &eof2, None),
+                    Mode::PauseDecompile => serve(stream, expected_token, &eof2, Some(RequestPause { started, release })),
                     Mode::Huge | Mode::Split => {
                         let mut writer = stream.try_clone().expect("clone");
                         let mut reader = BufReader::new(stream);
@@ -84,7 +96,7 @@ impl Fake {
                 }
             }
         });
-        Fake { addr, saw_eof, handle: Some(handle) }
+        Fake { addr, saw_eof, handle: Some(handle), request_started, release_reply }
     }
 
     fn join(mut self) {
@@ -94,7 +106,7 @@ impl Fake {
     }
 }
 
-fn serve(stream: TcpStream, expected: &str, saw_eof: &Arc<AtomicBool>) {
+fn serve(stream: TcpStream, expected: &str, saw_eof: &Arc<AtomicBool>, mut pause: Option<RequestPause>) {
     let mut writer = stream.try_clone().expect("clone");
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -125,9 +137,17 @@ fn serve(stream: TcpStream, expected: &str, saw_eof: &Arc<AtomicBool>) {
             let _ = writer.write_all(resp.as_bytes());
             break; // close on a bad token
         }
+        if req.method == "native_function_pseudocode"
+            && let Some(pause) = pause.take()
+        {
+            let _ = pause.started.send(());
+            // A failed assertion must not strand the fake bridge or wait for the real
+            // fifteen-minute request deadline. The test normally releases this first.
+            let _ = pause.release.recv_timeout(Duration::from_secs(10));
+        }
         let result = match req.method.as_str() {
-            "ping" => "{\"name\":\"fake\",\"provider\":{\"id\":\"ghidra\",\"version\":\"12.1.4\"},\"analysed\":true,\"analysis_cut_short\":false,\"target\":{\"name\":\"t\",\"image_base\":\"0x100000\"}}"
-                .to_string(),
+        "ping" => "{\"name\":\"fake\",\"provider\":{\"id\":\"ghidra\",\"version\":\"12.2\"},\"analysed\":true,\"analysis_cut_short\":false,\"target\":{\"name\":\"t\",\"image_base\":\"0x100000\"}}"
+            .to_string(),
             "native_functions_list" => "{\"functions\":[{\"name\":\"main\",\"address\":\"0x401000\"}]}".to_string(),
             // As the real bridge: a known function, code its analysis never made a function (made
             // on demand), and an address outside executable memory (refused with the reason).
@@ -158,6 +178,22 @@ fn no_cancel() -> impl Fn() -> bool {
     || false
 }
 
+fn fake_session(fake: &Fake, runtime_root: &std::path::Path) -> Session {
+    std::fs::create_dir(runtime_root).unwrap();
+    // Keep Session's real ownership/drop path without installing or launching Ghidra.
+    // Listing this test binary's tests creates an owned process that has already exited.
+    let mut process = Process::new(std::env::current_exe().unwrap()).arg("--list").timeout(Duration::from_secs(5)).spawn().unwrap();
+    assert!(process.wait_timeout(Duration::from_secs(5)).expect("test process exits").is_ok());
+    Session {
+        client: Mutex::new(Client::connect(fake.addr, "tok", Instant::now() + Duration::from_secs(5)).unwrap()),
+        _process: Mutex::new(process),
+        runtime_root: runtime_root.to_path_buf(),
+        version: None,
+        language_id: None,
+        image_base: None,
+    }
+}
+
 #[test]
 fn framing_ping_and_methods() {
     let fake = Fake::start(Mode::Serve, "secret-token");
@@ -165,6 +201,9 @@ fn framing_ping_and_methods() {
     let mut client = Client::connect(fake.addr, "secret-token", deadline).expect("connect");
     let info = client.ping(&no_cancel(), deadline).expect("ping");
     assert_eq!(info["provider"]["id"], "ghidra");
+    // The version is whatever the handshake said, kept as it is: it is never guessed at from
+    // folder names on our side.
+    assert_eq!(info["provider"]["version"], "12.2");
     assert_eq!(image_base_of(&info), Some(0x10_0000), "the handshake says where Ghidra loaded the program");
     assert_eq!(image_base_of(&serde_json::json!({"target": {"name": "t"}})), None, "an older bridge doesn't say");
 
@@ -243,6 +282,81 @@ fn cancel_stops_a_request_quickly() {
     assert!(t.elapsed() < Duration::from_secs(3));
     drop(client);
     fake.join();
+}
+
+#[test]
+fn session_cancellation_interrupts_a_pending_decompile() {
+    let fake = Fake::start(Mode::PauseDecompile, "tok");
+    let tmp = tempfile::tempdir().unwrap();
+    let session = fake_session(&fake, &tmp.path().join("runtime"));
+    let cancel = AtomicBool::new(false);
+    let (finished, done) = std::sync::mpsc::channel();
+    let (entered, cancelled_before_reply, result) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let result = session.decompile(0x401000, &|| cancel.load(Ordering::SeqCst), &|_| {});
+            let _ = finished.send(());
+            result
+        });
+        let entered = fake.request_started.recv_timeout(Duration::from_secs(5));
+        cancel.store(true, Ordering::SeqCst);
+        let cancelled_before_reply = done.recv_timeout(Duration::from_secs(5));
+        // Both the fixed and negative variants must release the fake server and join the
+        // caller before making assertions. No failed control waits for REQUEST_TIME.
+        let _ = fake.release_reply.send(());
+        let result = worker.join().expect("decompile worker");
+        (entered, cancelled_before_reply, result)
+    });
+    // A late response to the cancelled request must not become the next request's result.
+    let next = session.decompile(0x401200, &no_cancel(), &|_| {});
+    drop(session);
+    fake.join();
+
+    assert!(entered.is_ok(), "the bridge did not receive the decompile");
+    assert!(cancelled_before_reply.is_ok(), "cancellation waited for the bridge's reply");
+    assert!(matches!(result, Err(GhidraError::Cancelled)), "{result:?}");
+    let next = next.unwrap().unwrap();
+    assert_eq!(next.entry, 0x401200);
+    assert!(next.created && next.pseudocode.as_deref().unwrap_or_default().contains("FUN_00401200"), "{next:?}");
+}
+
+#[test]
+fn session_cancellation_interrupts_waiting_for_the_client() {
+    let fake = Fake::start(Mode::Serve, "tok");
+    let tmp = tempfile::tempdir().unwrap();
+    let session = fake_session(&fake, &tmp.path().join("runtime"));
+    let cancel = AtomicBool::new(false);
+    let first_check = AtomicBool::new(true);
+    let (started, checking) = std::sync::mpsc::channel();
+    let (finished, done) = std::sync::mpsc::channel();
+    let held = session.lock();
+    let (entered, cancelled_before_unlock, result) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let check = || {
+                if first_check.swap(false, Ordering::SeqCst) {
+                    let _ = started.send(());
+                    return false;
+                }
+                cancel.load(Ordering::SeqCst)
+            };
+            let result = session.decompile(0x401000, &check, &|_| {});
+            let _ = finished.send(());
+            result
+        });
+        let entered = checking.recv_timeout(Duration::from_secs(5));
+        cancel.store(true, Ordering::SeqCst);
+        let cancelled_before_unlock = done.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        let result = worker.join().expect("decompile worker");
+        (entered, cancelled_before_unlock, result)
+    });
+    let next = session.decompile(0x401000, &no_cancel(), &|_| {});
+    drop(session);
+    fake.join();
+
+    assert!(entered.is_ok(), "the queued decompile did not check cancellation");
+    assert!(cancelled_before_unlock.is_ok(), "cancellation waited for the client lock");
+    assert!(matches!(result, Err(GhidraError::Cancelled)), "{result:?}");
+    assert!(next.unwrap().is_some(), "the other caller's client is still usable");
 }
 
 #[test]
@@ -345,8 +459,13 @@ fn ghidra_memory_follows_the_setting_within_its_bounds() {
         memory_gb,
     };
     assert_eq!(ghidra_heap(&cfg(Some(12))), "12G");
-    assert_eq!(ghidra_heap(&cfg(Some(2))), "4G");
+    // What the person set is used below the automatic floor too (#2425).
+    assert_eq!(ghidra_heap(&cfg(Some(1))), "1G");
+    assert_eq!(ghidra_heap(&cfg(Some(2))), "2G");
+    assert_eq!(ghidra_heap(&cfg(Some(3))), "3G");
+    assert_eq!(ghidra_heap(&cfg(Some(0))), "1G", "Java can't start Ghidra with no heap");
     assert_eq!(ghidra_heap(&cfg(Some(200))), "31G");
+    assert_eq!(ghidra_heap(&cfg(None)), format!("{}G", auto_heap_gb(machine_memory_gb())));
     assert_eq!(suggested_heap_gb(10 << 20), 4);
     assert_eq!(suggested_heap_gb(192 << 20), 8);
     assert_eq!(suggested_heap_gb(900 << 20), 16);
@@ -667,9 +786,11 @@ fn live_ghidra_makes_and_decompiles_code_reached_only_through_a_pointer_table() 
     let Some(store) = std::env::var_os("CRAFT_ANYTHING_TEST_GHIDRA").map(PathBuf::from) else { return };
     // Ghidra rejects project paths with a folder that starts with a dot, as tempdir()'s do.
     let temp = tempfile::Builder::new().prefix("ghidra-live").tempdir().unwrap();
+    let launcher = get::headless(None, &store).expect("Ghidra in the engine store");
+    let java = get::java_home(Some(&launcher), None, &store);
     let cfg = Config {
-        analyze_headless: get::headless(None, &store).expect("Ghidra in the engine store"),
-        java_home: get::java_home(None, &store),
+        analyze_headless: launcher,
+        java_home: java,
         startup_timeout: Duration::from_secs(600),
         store_dir: temp.path().to_path_buf(),
         language_id: None,
@@ -681,16 +802,16 @@ fn live_ghidra_makes_and_decompiles_code_reached_only_through_a_pointer_table() 
 
     let known: Vec<u64> = session.list_functions().unwrap().iter().map(|f| f.entry).collect();
     assert!(!known.contains(&triple) && !known.contains(&negate), "the analysis already made these, so this tests nothing: {known:x?}");
-    let made = session.decompile(triple, &|_| {}).unwrap().expect("an answer");
+    let made = session.decompile(triple, &no_cancel(), &|_| {}).unwrap().expect("an answer");
     assert!(made.created && made.pseudocode.as_deref().unwrap_or_default().contains("* 3"), "{made:?}");
-    let again = session.decompile(negate, &|_| {}).unwrap().expect("an answer");
+    let again = session.decompile(negate, &no_cancel(), &|_| {}).unwrap().expect("an answer");
     assert!(again.created && again.pseudocode.as_deref().unwrap_or_default().contains("-param_1"), "{again:?}");
-    match session.decompile(table, &|_| {}).unwrap_err() {
+    match session.decompile(table, &no_cancel(), &|_| {}).unwrap_err() {
         GhidraError::Bridge { code, message } => assert!(code == "not_found" && message.contains("executable memory"), "{code}: {message}"),
         other => panic!("expected not_found, got {other:?}"),
     }
     // Made once, then found again, still marked as made on demand.
-    assert!(session.decompile(triple, &|_| {}).unwrap().expect("an answer").created);
+    assert!(session.decompile(triple, &no_cancel(), &|_| {}).unwrap().expect("an answer").created);
 }
 
 #[test]
@@ -716,9 +837,11 @@ fn addresses_move_between_our_image_base_and_the_engines() {
 fn live_ghidra_reports_where_it_loaded_a_position_independent_elf() {
     let Some(store) = std::env::var_os("CRAFT_ANYTHING_TEST_GHIDRA").map(PathBuf::from) else { return };
     let temp = tempfile::Builder::new().prefix("ghidra-live").tempdir().unwrap();
+    let launcher = get::headless(None, &store).expect("Ghidra in the engine store");
+    let java = get::java_home(Some(&launcher), None, &store);
     let cfg = Config {
-        analyze_headless: get::headless(None, &store).expect("Ghidra in the engine store"),
-        java_home: get::java_home(None, &store),
+        analyze_headless: launcher,
+        java_home: java,
         startup_timeout: Duration::from_secs(600),
         store_dir: temp.path().to_path_buf(),
         language_id: None,
@@ -730,7 +853,7 @@ fn live_ghidra_reports_where_it_loaded_a_position_independent_elf() {
     let base = session.image_base().expect("the handshake says where the program is");
     assert_ne!(base, 0, "Ghidra moves a program whose lowest segment is at 0");
     let rebase = Rebase::new(0, Some(base));
-    let made = session.decompile(rebase.to_engine(triple), &|_| {}).unwrap().expect("an answer");
+    let made = session.decompile(rebase.to_engine(triple), &no_cancel(), &|_| {}).unwrap().expect("an answer");
     assert_eq!(rebase.from_engine(made.entry), triple);
     assert!(made.pseudocode.as_deref().unwrap_or_default().contains("* 3"), "{made:?}");
 }
@@ -741,9 +864,11 @@ fn live_ghidra_reports_where_it_loaded_a_position_independent_elf() {
 fn live_ghidra_bounds_a_jump_table_with_no_bounds_check() {
     let Some(store) = std::env::var_os("CRAFT_ANYTHING_TEST_GHIDRA").map(PathBuf::from) else { return };
     let temp = tempfile::Builder::new().prefix("ghidra-live").tempdir().unwrap();
+    let launcher = get::headless(None, &store).expect("Ghidra in the engine store");
+    let java = get::java_home(Some(&launcher), None, &store);
     let cfg = Config {
-        analyze_headless: get::headless(None, &store).expect("Ghidra in the engine store"),
-        java_home: get::java_home(None, &store),
+        analyze_headless: launcher,
+        java_home: java,
         startup_timeout: Duration::from_secs(600),
         store_dir: temp.path().to_path_buf(),
         language_id: None,
@@ -752,9 +877,9 @@ fn live_ghidra_bounds_a_jump_table_with_no_bounds_check() {
     };
     let (elf, first, third) = unguarded_jump_tables_elf();
     let session = Session::start(&cfg, &elf, &craft_anything_evidence::sha256_hex(&elf), &"ab".repeat(32), &|| false, &|_, _| {}).expect("Ghidra starts");
-    let c = session.decompile(first, &|_| {}).unwrap().expect("an answer").pseudocode.unwrap_or_default();
+    let c = session.decompile(first, &no_cancel(), &|_| {}).unwrap().expect("an answer").pseudocode.unwrap_or_default();
     assert!(c.contains("manually overridden") && c.contains("0x21") && !c.contains("0x2c") && !c.contains("case 3"), "{c}");
-    let guarded = session.decompile(third, &|_| {}).unwrap().expect("an answer").pseudocode.unwrap_or_default();
+    let guarded = session.decompile(third, &no_cancel(), &|_| {}).unwrap().expect("an answer").pseudocode.unwrap_or_default();
     assert!(!guarded.contains("manually overridden") && guarded.contains("0x4d"), "a guarded table is Ghidra's own: {guarded}");
 }
 
@@ -804,4 +929,82 @@ fn an_empty_platform_folder_is_not_a_decompiler_and_an_unknown_layout_is_left_to
 
     let unknown = tempfile::tempdir().unwrap();
     assert!(has_decompiler_for(unknown.path(), "mac_"), "never refused on a guess");
+}
+
+/// A stand-in `support/analyzeHeadless` in its own install folder that appends the heap it was
+/// given and its arguments to `record`, one line each per start, then fails as Ghidra would.
+#[cfg(unix)]
+fn recording_launcher(dir: &Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let support = dir.join("install").join("support");
+    std::fs::create_dir_all(&support).unwrap();
+    let record = dir.join("record.txt");
+    let launcher = support.join("analyzeHeadless");
+    let script = format!(
+        "#!/bin/sh\nprintf 'heap=%s\\n' \"${{GHIDRA_HEADLESS_MAXMEM-unset}}\" >> '{r}'\nprintf 'args=%s\\n' \"$*\" >> '{r}'\nexit 1\n",
+        r = record.display()
+    );
+    std::fs::write(&launcher, script).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (launcher, record)
+}
+
+/// The heap each start of the stand-in was given, with the arguments it was started with.
+#[cfg(unix)]
+fn recorded_starts(record: &Path) -> Vec<(String, String)> {
+    let text = std::fs::read_to_string(record).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    lines
+        .chunks(2)
+        .map(|pair| {
+            let heap = pair.first().and_then(|l| l.strip_prefix("heap=")).unwrap_or_default().to_string();
+            let args = pair.get(1).and_then(|l| l.strip_prefix("args=")).unwrap_or_default().to_string();
+            (heap, args)
+        })
+        .collect()
+}
+
+/// #2425: the memory set for Ghidra reaches both of its starts, the one-time analysis and the
+/// bridge that opens the saved analysis, also below the automatic amount's floor of 4 GB, and the
+/// automatic amount is used when nothing is set.
+#[cfg(unix)]
+#[test]
+fn every_ghidra_start_is_given_the_memory_that_was_set() {
+    let auto = format!("{}G", auto_heap_gb(machine_memory_gb()));
+    for (memory_gb, want) in [(Some(1), "1G".to_string()), (Some(3), "3G".to_string()), (Some(12), "12G".to_string()), (None, auto)] {
+        // A plain prefix: Ghidra's store must not sit under a dot folder, which tempdir()'s names are.
+        let d = tempfile::Builder::new().prefix("ghidra-heap").tempdir().unwrap();
+        let (launcher, record) = recording_launcher(d.path());
+        let cfg = Config {
+            analyze_headless: launcher,
+            java_home: None,
+            startup_timeout: Duration::from_secs(30),
+            store_dir: d.path().join("store"),
+            language_id: None,
+            compiler_spec: None,
+            memory_gb,
+        };
+        let _link = LinkGuard(cfg.store_dir.clone());
+        let (bytes, digest) = (b"not really a program", "cd".repeat(32));
+        let sha = craft_anything_evidence::sha256_hex(bytes);
+
+        // The analysis: nothing is saved yet, so the target is imported and analysed.
+        let err = analyse(&cfg, bytes, &sha, &digest, &|| false, &|_, _| {}).unwrap_err();
+        assert!(matches!(err, GhidraError::Launch(_)), "{memory_gb:?}: {err:?}");
+        let starts = recorded_starts(&record);
+        assert_eq!(starts.len(), 1, "{memory_gb:?}: {starts:?}");
+        assert!(starts[0].1.contains("-import"), "the analysis start: {starts:?}");
+        assert_eq!(starts[0].0, want, "{memory_gb:?}: the analysis");
+
+        // The bridge: the analysis is saved, so the program is opened and our script runs on it.
+        let project = project_cache_dir(&ghidra_root(&cfg.store_dir).unwrap(), &sha, &digest);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(ANALYSED_MARKER), "target").unwrap();
+        let Err(err) = Session::start(&cfg, bytes, &sha, &digest, &|| false, &|_, _| {}) else { panic!("the stand-in opens no bridge") };
+        assert!(!matches!(err, GhidraError::Cancelled), "{memory_gb:?}: {err:?}");
+        let starts = recorded_starts(&record);
+        assert_eq!(starts.len(), 2, "{memory_gb:?}: {starts:?}");
+        assert!(starts[1].1.contains("-process") && starts[1].1.contains(BRIDGE_SCRIPT_NAME), "the bridge start: {starts:?}");
+        assert_eq!(starts[1].0, want, "{memory_gb:?}: the bridge");
+    }
 }

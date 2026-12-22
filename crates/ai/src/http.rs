@@ -1,9 +1,12 @@
 //! HTTP plumbing: one ureq agent (rustls), JSON POST with streamed responses, and an SSE parser.
 
+use crate::model::{Delta, Stop, TurnResult};
+use crate::requests::{Call, Count, Reported};
 use craft_anything_evidence::{ErrorCode, ToolError};
+use craft_anything_platform::retry;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Generic, non-identifying User-Agent.
 pub const USER_AGENT: &str = "CraftAnything-dev";
@@ -14,6 +17,7 @@ pub fn agent(connect: Duration, first_byte: Duration, body: Duration) -> ureq::A
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .user_agent(USER_AGENT)
+        .tls_config(craft_anything_engines::tls_config())
         .timeout_connect(Some(connect))
         .timeout_recv_response(Some(first_byte))
         .timeout_recv_body(Some(body))
@@ -39,6 +43,12 @@ pub fn was_reached(e: &ToolError) -> bool {
     e.details.as_ref().and_then(|d| d.get("reached")).and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// Whether a failure was a call cut short by a signal on this computer, not the server or the
+/// connection. Its own remediation says so, so a caller must not replace it with address advice.
+pub fn interrupted(e: &ToolError) -> bool {
+    e.details.as_ref().and_then(|d| d.get("interrupted")).and_then(Value::as_bool).unwrap_or(false)
+}
+
 /// The agent for quick calls (model lists, probes).
 pub fn quick_agent(total: Duration) -> ureq::Agent {
     agent(total, total, total)
@@ -48,16 +58,26 @@ pub fn quick_agent(total: Duration) -> ureq::Agent {
 /// told apart: the internet has nothing to do with it, and one that took the request but didn't
 /// start answering was reached, so "Couldn't reach" misled (a large model still loading, #1239).
 fn net_error(what: &str, url: &str, e: ureq::Error) -> ToolError {
+    // A signal that reaches this thread (a child process ending elsewhere, for one) cuts the call
+    // short: that says nothing about the AI or the connection, and a sent request may be billed.
+    if matches!(&e, ureq::Error::Io(io) if retry::interrupted(io)) {
+        return ToolError::new(ErrorCode::ProgramFailed, format!("{what} was interrupted before it answered: {e}"))
+            .with_remediation("A signal on this computer cut the call short, not the AI: the request may have reached it, so check before sending it again.")
+            .with_details(serde_json::json!({"interrupted": true}));
+    }
     let local = is_this_computer(url);
     const LONGER: &str = "To wait longer, set timeout_secs (in seconds) for this AI under [[ai.backends]] in config.toml; the wait is five minutes unless set.";
-    if matches!(e, ureq::Error::Timeout(ureq::Timeout::RecvResponse)) {
+    if matches!(e, ureq::Error::Timeout(ureq::Timeout::RecvResponse | ureq::Timeout::Global | ureq::Timeout::PerCall)) {
         let why = if local {
             "A large model may still be loading, or reading a long prompt: a smaller context length in the server's settings makes both faster."
         } else {
             "A server busy with another tool's work may need longer."
         };
-        // `reached`: the server took the request, so its address is right (#1429).
-        return ToolError::new(ErrorCode::TimedOut, format!("{what} took the request but didn't start answering in time."))
+        // `reached`: the server took the request, so its address is right (#1429). The phase
+        // timeouts fire before the global cap when opening the connection is the problem.
+        let answer =
+            if matches!(e, ureq::Error::Timeout(ureq::Timeout::RecvResponse)) { "didn't start answering in time" } else { "didn't finish answering in time" };
+        return ToolError::new(ErrorCode::TimedOut, format!("{what} took the request but {answer}."))
             .with_remediation(format!("{why} {LONGER}"))
             .with_details(serde_json::json!({ "reached": true }));
     }
@@ -67,11 +87,41 @@ fn net_error(what: &str, url: &str, e: ureq::Error) -> ToolError {
     } else {
         "Check your internet connection or that the server is running, then try again."
     };
-    ToolError::new(code, format!("Couldn't reach {what}: {e}")).with_remediation(remediation)
+    // No connection was made, so the request never reached the service (R5.3: nothing was billed).
+    let unsent = matches!(
+        e,
+        ureq::Error::HostNotFound
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::BadUri(_)
+            | ureq::Error::ConnectProxyFailed(_)
+            | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect)
+    );
+    let error = ToolError::new(code, format!("Couldn't reach {what}: {e}")).with_remediation(remediation);
+    if unsent { error.with_details(serde_json::json!({ UNSENT_KEY: true })) } else { error }
+}
+
+/// The detail on an error from a request that never reached the service: no connection was made.
+pub(crate) const UNSENT_KEY: &str = "unsent";
+
+/// Whether the service turned `e`'s request away before answering it, or it never reached the
+/// service: an HTTP error status in place of an answer, or no connection made. Such a request ran
+/// nothing and is billed nothing. Any other failure (an answer cut off, a wait that ran out after
+/// the request was sent, a stop) leaves what it cost unknown, and so do a 408 or 504: a gateway
+/// that gave up waiting may have left the model working behind it.
+pub(crate) fn never_answered(e: &ToolError) -> bool {
+    let detail = |k: &str| e.details.as_ref().and_then(|d| d.get(k));
+    let refused = detail(HTTP_STATUS_KEY).and_then(Value::as_u64).is_some_and(|s| !(200..300).contains(&s) && s != 408 && s != 504);
+    refused || detail(UNSENT_KEY).and_then(Value::as_bool) == Some(true)
 }
 
 /// Whether `url` points at this computer: `localhost`, a `127.x.x.x` address or `::1`.
-fn is_this_computer(url: &str) -> bool {
+pub(crate) fn is_this_computer(url: &str) -> bool {
+    let host = host_of(url);
+    host == "localhost" || host.ends_with(".localhost") || host == "::1" || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The host part of `url`, lower-cased, without port, user or brackets.
+pub(crate) fn host_of(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
@@ -80,8 +130,30 @@ fn is_this_computer(url: &str) -> bool {
         Some(v6) => v6.split(']').next().unwrap_or_default(),
         None => host_port.rsplit_once(':').map_or(host_port, |(h, _)| h),
     };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    host == "localhost" || host.ends_with(".localhost") || host == "::1" || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// The detail that holds the HTTP status of a response, and only of one: a stream error keeps its code in
+/// `status`, which is not an HTTP status.
+pub(crate) const HTTP_STATUS_KEY: &str = "http_status";
+
+/// `text` as a log line may hold it: every address in it is shown without its `user:password@`,
+/// query and fragment, and what looks like a credential is hidden. An error often repeats the
+/// address that was asked.
+pub(crate) fn loggable(text: &str) -> String {
+    let shown: Vec<String> = text
+        .split_inclusive(char::is_whitespace)
+        .map(|word| match word.find("://") {
+            Some(at) => {
+                let start = word[..at].rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))).map_or(0, |i| i + 1);
+                let body = &word[start..];
+                let end = body.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`')).unwrap_or(body.len());
+                format!("{}{}{}", &word[..start], crate::detect::shown_address(&body[..end]), &body[end..])
+            }
+            None => word.to_string(),
+        })
+        .collect();
+    crate::raw::scrub(&shown.concat())
 }
 
 /// Turn a non-2xx response into a plain error. Keys are never echoed.
@@ -95,12 +167,18 @@ pub fn status_error(what: &str, status: u16, body: &str) -> ToolError {
     // request is among them, a Qwen 3.8 model refuses what's left with this, and no retry fits (#1245).
     let lower = full.as_deref().unwrap_or(body).to_ascii_lowercase();
     let dropped_request = overflow.is_none() && lower.contains("no user query found in messages");
+    let too_large = status == 413 || request_too_large(&lower);
+    let key_rejected = matches!(status, 401 | 403) || (status == 400 && invalid_key(parsed.as_ref(), &lower));
     let detail: String = full.unwrap_or_else(|| body.chars().take(300).collect()).chars().take(1000).collect();
     let (code, remediation) = match status {
         _ if dropped_request => (ErrorCode::BadSettings, ""),
-        401 | 403 => (ErrorCode::NoPermission, "The API key was rejected. Check it in Settings → AI."),
+        _ if key_rejected => (ErrorCode::NoPermission, "The API key was rejected. Check it in Settings → AI."),
         404 => (ErrorCode::BadSettings, "The model or address wasn't found. Check the model name and base URL."),
         408 | 504 => (ErrorCode::TimedOut, "The service took too long. Try again."),
+        413 | 429 if too_large => (
+            ErrorCode::OverLimit,
+            "The request is larger than this service accepts, so waiting doesn't help. Use a plan with a higher limit or another model, or set a lower context_tokens for this AI in Settings → AI.",
+        ),
         429 => (ErrorCode::OverLimit, "You've hit a rate or spending limit. Wait a moment or check your plan."),
         500..=599 => (ErrorCode::EngineMissing, "The service is having trouble. Try again soon, or use another backend."),
         _ => (ErrorCode::BadInput, "The request was rejected; see the message."),
@@ -120,12 +198,30 @@ pub fn status_error(what: &str, status: u16, body: &str) -> ToolError {
     };
     ToolError::new(code, format!("{what} answered {status}: {detail}")).with_remediation(remediation).with_details(serde_json::json!({
         "status": status,
+        (HTTP_STATUS_KEY): status,
         "provider_error": provider,
         "context_window": overflow.map(|o| o.0),
         "prompt_tokens": overflow.and_then(|o| o.1),
         "context_overflow": overflow.is_some() || dropped_request,
+        "request_too_large": too_large,
         "affordable_tokens": if status == 402 { affordable_tokens(&lower) } else { None },
     }))
+}
+
+/// Whether a 400's body says the API key itself is invalid. Google's Gemini API answers a bad key
+/// with 400, `"reason": "API_KEY_INVALID"` in `error.details` and the message "API key not valid.
+/// Please pass a valid API key.", where other services answer 401 (#872). That shape is taken from
+/// Google's documented error format; it has not been checked live here.
+fn invalid_key(parsed: Option<&Value>, lower_message: &str) -> bool {
+    let details = parsed.and_then(|v| v.pointer("/error/details")).and_then(Value::as_array);
+    let reason = details.is_some_and(|d| d.iter().any(|item| item.get("reason").and_then(Value::as_str) == Some("API_KEY_INVALID")));
+    reason || lower_message.contains("api key not valid")
+}
+
+/// Whether a service says one request is larger than its per-minute token limit. OpenAI answers that
+/// with the status and code of a rate limit, and Groq with its code, but it never fits (#2379).
+pub(crate) fn request_too_large(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("request too large")
 }
 
 /// The answer length OpenRouter says a key can still pay for: "You requested up to 131072 tokens,
@@ -203,15 +299,39 @@ fn response_detail(value: &Value) -> Option<String> {
 }
 
 /// POST JSON and return a reader over the (streamed) body; errors on non-2xx.
-pub fn post_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)], body: &Value) -> Result<Box<dyn Read + Send>, ToolError> {
+pub fn post_json(
+    agent: &ureq::Agent,
+    what: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: &Value,
+    count: Option<Count<'_>>,
+) -> Result<(Box<dyn Read + Send>, Call), ToolError> {
+    let mut call = Call::start(count);
+    let sent = send_json(agent, what, url, headers, body, &mut call);
+    match sent {
+        Ok(reader) => Ok((reader, call)),
+        Err(e) => {
+            let failed = Err(e);
+            call.finish(&failed);
+            failed
+        }
+    }
+}
+
+fn send_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)], body: &Value, call: &mut Call) -> Result<Box<dyn Read + Send>, ToolError> {
     let mut req = agent.post(url).header("content-type", "application/json");
     for (k, v) in headers {
         req = req.header(*k, v.as_str());
     }
     let resp = req.send(body.to_string()).map_err(|e| net_error(what, url, e))?;
     let status = resp.status().as_u16();
+    call.answered(status);
     if !(200..300).contains(&status) {
-        let retry_after = resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
+        let retry_after = retry_after_header(&resp);
+        if let Some(seconds) = retry_after {
+            call.retry_after(seconds);
+        }
         let text = resp.into_body().read_to_string().unwrap_or_default();
         let mut error = status_error(what, status, &text);
         if let (Some(seconds), Some(Value::Object(details))) = (retry_after, error.details.as_mut()) {
@@ -222,19 +342,127 @@ pub fn post_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, S
     Ok(Box::new(resp.into_body().into_reader()))
 }
 
-/// GET JSON.
-pub fn get_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)]) -> Result<Value, ToolError> {
-    let mut req = agent.get(url);
+fn retry_after_header<T>(resp: &ureq::http::Response<T>) -> Option<u64> {
+    resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+/// One streamed reply, as the parser of an API collects it.
+pub(crate) trait Reply {
+    fn apply(&mut self, ev: &SseEvent, on_delta: &mut dyn FnMut(Delta)) -> Result<(), ToolError>;
+    fn done(&self) -> bool;
+    fn reported(&self) -> Reported;
+    fn finish(self, fallback_model: &str) -> Result<TurnResult, ToolError>;
+}
+
+/// Read a reply to its end, with its times and tokens in the record of the request.
+pub(crate) fn read_reply<R: Reply>(
+    body: Box<dyn Read + Send>,
+    mut call: Call,
+    mut reply: R,
+    model: &str,
+    on_delta: &mut dyn FnMut(Delta),
+    stop: &Stop,
+) -> Result<TurnResult, ToolError> {
+    let streamed = parse_sse(body, |ev| {
+        stop.check()?;
+        call.first_data();
+        reply.apply(&ev, &mut |delta| {
+            if matches!(&delta, Delta::Text(text) if !text.trim().is_empty()) {
+                call.first_text();
+            }
+            on_delta(delta);
+        })?;
+        Ok(!reply.done())
+    })
+    .and_then(|()| stop.check());
+    call.tokens(reply.reported());
+    let finished = streamed.and_then(|()| reply.finish(model));
+    call.finish(&finished);
+    finished
+}
+
+/// How many times a GET cut short by a signal is tried in all.
+const GET_TRIES: u32 = 3;
+
+/// GET JSON. A GET is safe to repeat, unlike a POST that may already be billed, so a call cut
+/// short by a signal on this computer is simply made again within `deadline`.
+pub fn get_json(
+    agent: &ureq::Agent,
+    what: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    deadline: Instant,
+    count: Option<Count<'_>>,
+) -> Result<Value, ToolError> {
+    get_counted(deadline, count, |left, call| get_json_once(agent, what, url, headers, left, call)).map_err(get_error)
+}
+
+fn get_counted(deadline: Instant, count: Option<Count<'_>>, mut once: impl FnMut(Duration, &mut Call) -> Result<Value, ToolError>) -> Result<Value, ToolError> {
+    let mut tries = 0u32;
+    get_json_within(deadline, |left| {
+        let mut call = Call::start(count);
+        if tries > 0 {
+            call.retried();
+        }
+        tries = tries.saturating_add(1);
+        let got = once(left, &mut call);
+        call.finish(&got);
+        got
+    })
+}
+
+/// The retry loop `get_json` uses, with the call separate so a test can cut it short.
+fn get_json_within(deadline: Instant, call: impl FnMut(Duration) -> Result<Value, ToolError>) -> Result<Value, ToolError> {
+    retry::when_interrupted(GET_TRIES, deadline, call, interrupted)
+}
+
+/// One GET attempt, with every phase bounded by the time left so a retry stays inside the caller's
+/// deadline. The phase timeouts keep their own kind (a reached-but-slow server still says so); the
+/// global timeout is a hair later so it only caps the whole attempt.
+fn get_json_once(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)], left: Duration, call: &mut Call) -> Result<Value, ToolError> {
+    let mut req = agent
+        .get(url)
+        .config()
+        .timeout_resolve(Some(left))
+        .timeout_connect(Some(attempt_connect(agent, left)))
+        .timeout_recv_response(Some(left))
+        .timeout_recv_body(Some(left))
+        // One connect's worth of slack lets the phase timeout be reported (a reached-but-slow
+        // server still says so); the global cap only stops a phase from running past the budget.
+        .timeout_global(Some(left.saturating_mul(2).saturating_add(Duration::from_millis(1))))
+        .build();
     for (k, v) in headers {
         req = req.header(*k, v.as_str());
     }
     let resp = req.call().map_err(|e| net_error(what, url, e))?;
     let status = resp.status().as_u16();
+    call.answered(status);
+    if (200..300).contains(&status) {
+        call.first_data();
+    } else if let Some(seconds) = retry_after_header(&resp) {
+        call.retry_after(seconds);
+    }
     let text = resp.into_body().read_to_string().map_err(|e| net_error(what, url, e))?;
     if !(200..300).contains(&status) {
         return Err(status_error(what, status, &text));
     }
     serde_json::from_str(&text).map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("{what} sent JSON we couldn't read: {e}")))
+}
+
+/// The connection budget for one GET: no more than the time left, and no more than the agent's
+/// own connect limit when it has one. A shorter configured connect timeout must not be widened to
+/// the whole answer wait.
+fn attempt_connect(agent: &ureq::Agent, left: Duration) -> Duration {
+    agent.config().timeouts().connect.map_or(left, |connect| connect.min(left))
+}
+
+/// A GET that stayed interrupted after its tries: repeating a read is safe, so it doesn't get the
+/// POST warning about a request that may already be billed.
+fn get_error(mut e: ToolError) -> ToolError {
+    if interrupted(&e) {
+        e.remediation = Some("A signal on this computer kept cutting the request short. Try again: reading is safe to repeat.".into());
+    }
+    e
 }
 
 /// One server-sent event.
@@ -250,6 +478,8 @@ const MAX_SSE_LINE: usize = 8 * 1024 * 1024;
 const MAX_SSE_EVENT_DATA: usize = 8 * 1024 * 1024;
 
 /// A stream that stopped mid-answer. One that ran out of time says how to give it more (#1096).
+/// `BufRead::read_until` already retries an interrupted read, so a failure here is a broken
+/// stream or a short answer, not a signal on this computer.
 fn stream_broke_off(e: std::io::Error) -> ToolError {
     let e = ureq::Error::from(e);
     let err = ToolError::new(ErrorCode::EngineMissing, format!("The stream broke off: {e}"));
@@ -337,6 +567,76 @@ mod tests {
         assert!(timed_out.remediation.as_deref().is_some_and(|r| r.contains("timeout_secs")), "{timed_out:?}");
         let cut = parse_sse(Fails(|| ureq::Error::ConnectionFailed), |_| Ok(true)).unwrap_err();
         assert!(cut.remediation.is_none(), "{cut:?}");
+    }
+
+    /// An interrupted send isn't the AI being unreachable: a signal on this computer cut the call
+    /// short, and a request that may already have been billed must not read as a transient server
+    /// problem.
+    #[test]
+    fn an_interrupted_call_is_not_an_unreachable_ai() {
+        let e = ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::Interrupted));
+        let err = net_error("Ollama", "http://127.0.0.1:11434/v1/chat/completions", e);
+        assert_eq!((err.code, err.retryable), (ErrorCode::ProgramFailed, false), "{err:?}");
+        assert!(err.message.contains("interrupted"), "{err:?}");
+        assert!(!err.message.contains("Couldn't reach"), "{err:?}");
+        assert!(interrupted(&err), "{err:?}");
+        assert!(err.remediation.as_deref().is_some_and(|r| r.contains("may have reached")), "{err:?}");
+    }
+
+    /// A GET is safe to repeat, so a signal that cuts one short is tried again rather than
+    /// reported as an interrupted or unreachable call. After the tries, the interrupted error is
+    /// kept; another failure is the server's answer and is returned at once.
+    #[test]
+    fn an_interrupted_get_is_asked_again() {
+        let cut = || net_error("Ollama", "http://127.0.0.1:11434/v1/models", ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::Interrupted)));
+        let mut calls = 0;
+        let got = get_json_within(Instant::now() + Duration::from_secs(30), |_| {
+            calls += 1;
+            if calls < 3 { Err(cut()) } else { Ok(serde_json::json!({"data": []})) }
+        });
+        assert_eq!(calls, 3);
+        assert_eq!(got.unwrap()["data"], serde_json::json!([]));
+
+        let mut calls = 0;
+        let failed = get_json_within(Instant::now() + Duration::from_secs(30), |_| {
+            calls += 1;
+            Err(cut())
+        });
+        assert_eq!(calls, GET_TRIES);
+        let failed = get_error(failed.unwrap_err());
+        assert!(interrupted(&failed), "{failed:?}");
+        assert!(failed.remediation.as_deref().is_some_and(|r| r.contains("reading is safe")), "{failed:?}");
+        assert!(!failed.remediation.as_deref().unwrap_or_default().contains("billed"), "{failed:?}");
+
+        let mut calls = 0;
+        let failed = get_json_within(Instant::now() + Duration::from_secs(30), |_| {
+            calls += 1;
+            Err(net_error("Ollama", "http://127.0.0.1:11434/v1/models", ureq::Error::ConnectionFailed))
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(failed.unwrap_err().code, ErrorCode::EngineMissing);
+    }
+
+    /// A shorter configured connect timeout is kept, not widened to the whole answer wait.
+    #[test]
+    fn a_short_configured_connect_timeout_is_kept() {
+        let short = agent(Duration::from_secs(1), Duration::from_secs(5), Duration::from_secs(5));
+        assert_eq!(attempt_connect(&short, Duration::from_secs(3)), Duration::from_secs(1));
+        assert_eq!(attempt_connect(&short, Duration::from_millis(500)), Duration::from_millis(500));
+        let unset = ureq::Agent::config_builder().build().new_agent();
+        assert_eq!(attempt_connect(&unset, Duration::from_secs(2)), Duration::from_secs(2));
+    }
+
+    /// A global cap that fires after the connection was opened is still a reached server, not an
+    /// unreachable one; the per-phase timeouts fire first when opening the connection is the
+    /// problem.
+    #[test]
+    fn a_global_timeout_after_reaching_the_server_says_it_was_reached() {
+        let err = net_error("Ollama", "https://ollama.example.com/v1", ureq::Error::Timeout(ureq::Timeout::Global));
+        assert_eq!(err.code, ErrorCode::TimedOut, "{err:?}");
+        assert!(was_reached(&err), "{err:?}");
+        assert!(err.message.contains("took the request") && err.message.contains("finish answering"), "{err:?}");
+        assert!(err.remediation.as_deref().is_some_and(|r| r.contains("timeout_secs")), "{err:?}");
     }
 
     /// #1239: an answer that never started (a server busy with another tool's work) says which
@@ -621,6 +921,47 @@ mod tests {
         assert_eq!(status_error("x", 429, "slow down").code, ErrorCode::OverLimit);
     }
 
+    /// #872: Gemini answers a bad key with 400, not 401. Its body (from Google's documented error
+    /// format, not seen live here) says so, and the person is told to check the key, as for a 401.
+    /// Another 400 still says the request was rejected.
+    #[test]
+    fn a_400_that_says_the_key_is_invalid_is_a_rejected_key() {
+        let gemini = r#"[{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID","domain":"googleapis.com","metadata":{"service":"generativelanguage.googleapis.com"}}]}}]"#;
+        let by_reason = r#"{"error":{"code":400,"message":"Bad key","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#;
+        let key_rejected = status_error("Anthropic", 401, "{}");
+        for body in [gemini, by_reason] {
+            let e = status_error("Gemini", 400, body);
+            assert_eq!(e.code, ErrorCode::NoPermission, "{body}");
+            assert_eq!(e.remediation, key_rejected.remediation);
+            assert_eq!(crate::failure::TurnFailure::from_api(&e).kind, crate::failure::FailureKind::Authentication);
+        }
+        let other =
+            status_error("Gemini", 400, r#"[{"error":{"code":400,"message":"Function call is missing a thought_signature","status":"INVALID_ARGUMENT"}}]"#);
+        assert_eq!(other.code, ErrorCode::BadInput);
+        assert_ne!(other.remediation, key_rejected.remediation);
+        assert_eq!(crate::failure::TurnFailure::from_api(&other).kind, crate::failure::FailureKind::Configuration);
+    }
+
+    #[test]
+    fn each_try_of_an_interrupted_read_is_counted_as_its_own_request() {
+        let _alone = crate::tests::requests::one_at_a_time();
+        let tag = crate::requests::Tag::default();
+        let count = Count { backend: "Requests-interrupted", model: "", tag: &tag, stop: None };
+        let mut tries = 0;
+        let read = get_counted(Instant::now() + Duration::from_secs(5), Some(count), |_, _| {
+            tries += 1;
+            if tries == 1 {
+                let cut = ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                Err(net_error("Stand-in", "http://127.0.0.1:1/v1/models", cut))
+            } else {
+                Ok(serde_json::json!({}))
+            }
+        });
+        assert!(read.is_ok(), "{read:?}");
+        let made: Vec<bool> = crate::requests::live(Instant::now()).finished.iter().filter(|r| r.backend == "Requests-interrupted").map(|r| r.retry).collect();
+        assert_eq!(made, [true, false], "newest first");
+    }
+
     #[test]
     fn a_post_keeps_a_structured_retry_after_header() {
         use std::io::Write;
@@ -647,12 +988,165 @@ mod tests {
             let body = r#"{"error":{"type":"rate_limit_error","message":"服务限流"}}"#;
             write!(stream, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
-        let result = post_json(&quick_agent(Duration::from_secs(5)), "Stand-in", &url, &[], &serde_json::json!({}));
+        let result = post_json(&quick_agent(Duration::from_secs(5)), "Stand-in", &url, &[], &serde_json::json!({}), None);
         let error = match result {
             Err(error) => error,
             Ok(_) => panic!("a rate limit is not a response stream"),
         };
         assert_eq!(crate::TurnFailure::from_api(&error), crate::TurnFailure { kind: crate::FailureKind::RateLimited, retry_after_secs: Some(7) });
         server.join().unwrap();
+    }
+
+    #[test]
+    fn http_agents_use_the_platform_trust_store() {
+        for client in [agent(Duration::from_secs(5), Duration::from_secs(5), Duration::from_secs(5)), quick_agent(Duration::from_secs(5)), stream_agent(None)] {
+            assert!(
+                matches!(client.config().tls_config().root_certs(), ureq::tls::RootCerts::PlatformVerifier),
+                "expected PlatformVerifier, got {:?}",
+                client.config().tls_config().root_certs()
+            );
+        }
+    }
+
+    #[test]
+    fn untrusted_self_signed_tls_server_is_rejected_while_trusted_ca_succeeds() {
+        use std::io::Write;
+        use std::sync::Arc;
+
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = key.cert.der().clone();
+        let private = rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], private.into())
+                .unwrap(),
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("https://localhost:{port}/v1/models");
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((socket, _)) = listener.accept() else { break };
+                socket.set_nonblocking(false).unwrap();
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = socket.set_write_timeout(Some(Duration::from_secs(3)));
+                let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(server_cfg.clone()).unwrap(), socket);
+                let mut reader = BufReader::new(&mut tls);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let body = r#"{"data":[{"id":"local-model"}]}"#;
+                let _ = write!(tls, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            }
+        });
+
+        // Production agent must still strictly reject an untrusted self-signed certificate.
+        let untrusted = quick_agent(Duration::from_secs(5));
+        let err = get_json(&untrusted, "Local Gateway", &url, &[], Instant::now() + Duration::from_secs(5), None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::EngineMissing, "{err:?}");
+
+        // A client configured with the self-signed root CA succeeds against the same server.
+        let trusted_tls = ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::new_with_certs(&[ureq::tls::Certificate::from_der(cert.as_ref()).to_owned()]))
+            .build();
+        let trusted =
+            ureq::Agent::config_builder().http_status_as_error(false).tls_config(trusted_tls).timeout_connect(Some(Duration::from_secs(5))).build().new_agent();
+        let ok = get_json(&trusted, "Local Gateway", &url, &[], Instant::now() + Duration::from_secs(5), None).unwrap();
+        assert_eq!(ok["data"][0]["id"], "local-model");
+        server.join().unwrap();
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[test]
+    fn platform_trust_store_accepts_ca_from_ssl_cert_file_on_linux() {
+        use std::io::Write;
+        use std::sync::Arc;
+
+        if let Ok(url) = std::env::var("CRAFT_ANYTHING_TEST_TLS_URL") {
+            let agent = quick_agent(Duration::from_secs(5));
+            let ok = get_json(&agent, "Local Gateway", &url, &[], Instant::now() + Duration::from_secs(5), None).unwrap();
+            assert_eq!(ok["data"][0]["id"], "local-model");
+            return;
+        }
+
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = key.cert.der().clone();
+        let cert_pem = key.cert.pem();
+        let private = rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], private.into())
+                .unwrap(),
+        );
+
+        let pem_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(pem_file.path(), cert_pem.as_bytes()).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("https://localhost:{port}/v1/models");
+        let child_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let child_finished_srv = Arc::clone(&child_finished);
+        let server = std::thread::spawn(move || -> Result<(), String> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if child_finished_srv.load(std::sync::atomic::Ordering::Acquire) || Instant::now() >= deadline {
+                            return Err("child exited or timed out before connecting to test TLS server".into());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => return Err(format!("test TLS server accept failed: {err}")),
+                }
+            };
+            socket.set_nonblocking(false).map_err(|err| format!("set_nonblocking failed: {err}"))?;
+            let _ = socket.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = socket.set_write_timeout(Some(Duration::from_secs(3)));
+            let server_conn = rustls::ServerConnection::new(server_cfg).map_err(|err| format!("server TLS init failed: {err}"))?;
+            let mut tls = rustls::StreamOwned::new(server_conn, socket);
+            let mut reader = BufReader::new(&mut tls);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let body = r#"{"data":[{"id":"local-model"}]}"#;
+            let _ = write!(tls, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            Ok(())
+        });
+
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["--exact", "http::tests::platform_trust_store_accepts_ca_from_ssl_cert_file_on_linux", "--nocapture"])
+            .env("CRAFT_ANYTHING_TEST_TLS_URL", &url)
+            .env("SSL_CERT_FILE", pem_file.path());
+        for var in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+            cmd.env_remove(var);
+        }
+        let out = cmd.output().unwrap();
+        child_finished.store(true, std::sync::atomic::Ordering::Release);
+        let server_res = server.join().unwrap();
+        assert!(out.status.success(), "child failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        server_res.unwrap();
     }
 }

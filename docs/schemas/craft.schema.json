@@ -66,11 +66,19 @@
       "description": "The builder finished its turn and the run's checks haven't reported on it yet, so a run\nthat picks this up only needs to check: nothing is left to build.",
       "type": "boolean"
     },
-    "build_loop": {
-      "description": "The person's build loop for this project (runs that follow each other until a limit ends\nthem); none: never set. The person's, like the budget. An older build drops it when it\nsaves, which only turns the loop off, so the format version stays.",
+    "build_budget_usd": {
+      "description": "What builds billed to an API key may spend in this project before the build stops and asks\n(US dollars); none: no limit. Subscription and local-model builds don't count against it.\nThe person's, like the asset budget: read it through [`Manifest::build_budget`].",
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
+    "build_stage": {
+      "description": "The stage of the build method the next build run without a saved session works on (#2186).\nThe person sets it; nothing moves it on by itself. None, or a stage this build doesn't\nknow: the whole method, as before stages were kept.",
       "anyOf": [
         {
-          "$ref": "#/$defs/LoopSettings"
+          "$ref": "#/$defs/BuildStage"
         },
         {
           "type": "null"
@@ -98,6 +106,15 @@
         "$ref": "#/$defs/CheckResult"
       }
     },
+    "command_limit_minutes": {
+      "description": "The most minutes one of the builder's own shell commands may run in this project; none:\nthe ceiling in Settings (`build.command_limit_minutes`). The person's, like the spending\nlimit: read it through [`crate::settings::BuildSettings::command_limit_for`].",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
     "created_ms": {
       "type": "integer",
       "format": "uint64",
@@ -116,6 +133,17 @@
       "description": "The agent's last plain-words summary, shown when the project is reopened.",
       "type": "string",
       "default": ""
+    },
+    "limits_to_tell": {
+      "description": "What the project's next build first tells the person about its build limits; none once\nthey were told. A new project starts with `new` (set where the app, CLI and MCP make one), a\nproject from before version 10 with `changed`. The person's, like the spending limit.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/LimitsToTell"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "name": {
       "type": "string"
@@ -165,6 +193,13 @@
     "target": {
       "$ref": "#/$defs/TargetRef"
     },
+    "toolchain": {
+      "description": "The toolchain a move to `stack` was confirmed with (\"Gradle\", for a Java port that wrote\nbuild.gradle.kts beside an old pom.xml), when the stack has more than one; none: not recorded.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "updated_ms": {
       "type": "integer",
       "format": "uint64",
@@ -176,6 +211,17 @@
       "format": "uint32",
       "default": 0,
       "minimum": 0
+    },
+    "website_language": {
+      "description": "The person's most recent explicit website-language request, after it reached the builder.\nNone predates this record or means no language was explicitly requested.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WebsiteLanguage"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "required": [
@@ -203,6 +249,36 @@
           "description": "Not done, without asking: the builder is told to find another way.",
           "type": "string",
           "const": "refuse"
+        }
+      ]
+    },
+    "BuildStage": {
+      "description": "One stage of the build method (#2186), in the order a build goes through them. A later build\nrun with no saved session to carry on is told only its stage's part of the method; the first\nbuild, and a project with no stage recorded, get the whole method.",
+      "oneOf": [
+        {
+          "description": "Study the evidence and settle the open questions.",
+          "type": "string",
+          "const": "investigate"
+        },
+        {
+          "description": "Plan the work as a checklist.",
+          "type": "string",
+          "const": "map"
+        },
+        {
+          "description": "Write the code.",
+          "type": "string",
+          "const": "code"
+        },
+        {
+          "description": "Make it build.",
+          "type": "string",
+          "const": "compile"
+        },
+        {
+          "description": "Check it against the original.",
+          "type": "string",
+          "const": "test"
         }
       ]
     },
@@ -247,6 +323,12 @@
         "note": {
           "type": "string"
         },
+        "number": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
         "pages": {
           "type": "array",
           "default": [],
@@ -272,6 +354,10 @@
             "null"
           ],
           "format": "double"
+        },
+        "skipped": {
+          "type": "boolean",
+          "default": false
         },
         "unknowns": {
           "type": "array",
@@ -307,137 +393,20 @@
         "passed"
       ]
     },
-    "ClockTime": {
-      "description": "A time of day on the person's clock, 24-hour.",
-      "type": "object",
-      "properties": {
-        "hour": {
-          "type": "integer",
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0
-        },
-        "minute": {
-          "type": "integer",
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0
-        }
-      },
-      "required": [
-        "hour",
-        "minute"
-      ]
-    },
-    "Limit": {
-      "description": "A limit the person can switch on or off; its value is kept while it's off.",
-      "type": "object",
-      "properties": {
-        "on": {
-          "type": "boolean"
-        },
-        "value": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        }
-      },
-      "required": [
-        "on",
-        "value"
-      ]
-    },
-    "Limit2": {
-      "description": "A limit the person can switch on or off; its value is kept while it's off.",
-      "type": "object",
-      "properties": {
-        "on": {
-          "type": "boolean"
-        },
-        "value": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        }
-      },
-      "required": [
-        "on",
-        "value"
-      ]
-    },
-    "Limit3": {
-      "description": "A limit the person can switch on or off; its value is kept while it's off.",
-      "type": "object",
-      "properties": {
-        "on": {
-          "type": "boolean"
-        },
-        "value": {
-          "$ref": "#/$defs/ClockTime"
-        }
-      },
-      "required": [
-        "on",
-        "value"
-      ]
-    },
-    "LoopSettings": {
-      "description": "The person's build loop for one project.",
-      "type": "object",
-      "properties": {
-        "on": {
-          "description": "The loop is switched on: a run that ends well starts the next one.",
-          "type": "boolean",
-          "default": false
-        },
-        "prompt": {
-          "description": "What each run is told; empty means [`DEFAULT_LOOP_PROMPT`].",
+    "LimitsToTell": {
+      "description": "What a project still has to be told about its build limits before its next build (R5.3).",
+      "oneOf": [
+        {
+          "description": "A new project: the limits it will use, before its first build.",
           "type": "string",
-          "default": ""
+          "const": "new"
         },
-        "rounds_per_run": {
-          "description": "Refinement rounds in each run before the next run boots a fresh builder.",
-          "type": "integer",
-          "format": "uint32",
-          "default": 2,
-          "minimum": 0
-        },
-        "runs": {
-          "description": "End after this many runs.",
-          "$ref": "#/$defs/Limit",
-          "default": {
-            "on": true,
-            "value": 10
-          }
-        },
-        "stalled_runs": {
-          "description": "End after this many runs in a row that changed nothing: no new findings, questions,\nhypotheses or plan steps, and no change to the build's files.",
-          "$ref": "#/$defs/Limit",
-          "default": {
-            "on": true,
-            "value": 2
-          }
-        },
-        "stop_at": {
-          "description": "End at this time on the person's clock (the next time it comes round after the loop starts).",
-          "$ref": "#/$defs/Limit3",
-          "default": {
-            "on": false,
-            "value": {
-              "hour": 7,
-              "minute": 0
-            }
-          }
-        },
-        "tokens": {
-          "description": "End once the loop's runs have used this many tokens (input and output) together.",
-          "$ref": "#/$defs/Limit2",
-          "default": {
-            "on": false,
-            "value": 20000000
-          }
+        {
+          "description": "A project from before the limits' defaults changed: the command time limit's new ceiling,\nand a spending limit offered when it has none.",
+          "type": "string",
+          "const": "changed"
         }
-      }
+      ]
     },
     "PageLikeness": {
       "description": "How alike one page of a website and its rebuild are.",
@@ -546,6 +515,39 @@
           },
           "required": [
             "kind"
+          ]
+        }
+      ]
+    },
+    "WebsiteLanguage": {
+      "description": "The latest explicit language instruction handed to a website's builder. `Original` is kept\nexplicitly: clearing the field would revive a language named in the initial request.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "original"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "requested"
+            },
+            "tag": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "tag"
           ]
         }
       ]

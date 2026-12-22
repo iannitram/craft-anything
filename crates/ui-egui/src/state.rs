@@ -106,12 +106,15 @@ impl Default for MakeDraft {
 
 pub use craft_anything_ai::rebuild::feed::{FeedItem, PlanStatus, PlanStep, UserItem};
 
-/// The first-run steps. Never more than four.
+/// The first-run steps. Never more than five.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum FirstRunStep {
     #[default]
     Welcome,
     Brain,
+    /// The builds' limits (R5.3): the command time limit, and the spending limit for a builder
+    /// billed to an API key.
+    Limits,
     Purpose,
     Done,
 }
@@ -121,8 +124,9 @@ impl FirstRunStep {
         match self {
             FirstRunStep::Welcome => 0,
             FirstRunStep::Brain => 1,
-            FirstRunStep::Purpose => 2,
-            FirstRunStep::Done => 3,
+            FirstRunStep::Limits => 2,
+            FirstRunStep::Purpose => 3,
+            FirstRunStep::Done => 4,
         }
     }
 }
@@ -178,6 +182,26 @@ pub enum ChatItem {
     AddBrain,
 }
 
+/// A saved item attached to the next chat message: the record it's in and, when one was picked,
+/// the row within it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAttachment {
+    pub evidence_id: String,
+    pub operation: String,
+    /// What the person sees on the chip (the item's name, or the record's summary).
+    pub label: String,
+    /// The row within the record (a function, a string), when the item is one.
+    #[serde(default)]
+    pub item: Option<String>,
+}
+
+impl ChatAttachment {
+    /// What the AI is sent with the message.
+    pub fn for_ai(&self) -> String {
+        craft_anything_engine::tools::evidence_groups::attachment_text(&self.evidence_id, &self.operation, self.item.as_deref())
+    }
+}
+
 /// Left-rail sections in Experienced mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 pub enum RailKind {
@@ -190,10 +214,12 @@ pub enum RailKind {
     Classes,
     Modules,
     Resources,
+    /// What studies already found, from the saved evidence (`core_evidence_groups_list`).
+    Saved,
 }
 
 impl RailKind {
-    pub const ALL: [RailKind; 8] = [
+    pub const ALL: [RailKind; 9] = [
         RailKind::Targets,
         RailKind::Functions,
         RailKind::Strings,
@@ -202,6 +228,7 @@ impl RailKind {
         RailKind::Classes,
         RailKind::Modules,
         RailKind::Resources,
+        RailKind::Saved,
     ];
 
     pub fn title(self) -> &'static str {
@@ -214,6 +241,7 @@ impl RailKind {
             RailKind::Classes => "Classes",
             RailKind::Modules => "Modules",
             RailKind::Resources => "Resources",
+            RailKind::Saved => "Saved findings",
         }
     }
 
@@ -227,6 +255,7 @@ impl RailKind {
             RailKind::Classes => "boxes",
             RailKind::Modules => "package",
             RailKind::Resources => "folder-open",
+            RailKind::Saved => "history",
         }
     }
 
@@ -247,6 +276,7 @@ impl RailKind {
             },
             RailKind::Modules => &["js_app_map"],
             RailKind::Resources => &["native_pe_resources_list"],
+            RailKind::Saved => &[craft_anything_engine::tools::evidence_groups::GROUPS_TOOL],
         }
     }
 }
@@ -320,6 +350,8 @@ pub enum BottomTab {
     Agent,
     Jobs,
     Log,
+    /// Each agent's raw stream (#547), when Settings shows it.
+    Raw,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -357,6 +389,7 @@ pub enum Fill {
 /// A friendly modal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Modal {
+    Requests,
     ComingSoon {
         title: String,
         body: String,
@@ -429,6 +462,18 @@ pub struct UiState {
     /// The row picked in a rail list (JSON of the row).
     pub selection: Option<Value>,
     pub selected_evidence: Option<String>,
+    /// Which kind of saved findings the Saved findings list shows.
+    #[serde(default)]
+    pub saved_group: craft_anything_engine::tools::evidence_groups::Group,
+    /// The saved item the next message to the AI is about (from "Ask about this").
+    #[serde(default)]
+    pub chat_attachment: Option<ChatAttachment>,
+    /// Put the keyboard in the agent's prompt box on the next frame.
+    #[serde(skip)]
+    pub focus_composer: bool,
+    /// The ledger size the Saved findings list was last read at; it reads again when it changes.
+    #[serde(skip)]
+    pub saved_seen: Option<usize>,
     pub palette: PaletteState,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
@@ -473,9 +518,21 @@ pub struct UiState {
     /// Settings → Plugins: the plugin being added.
     #[serde(default)]
     pub plugin_form: PluginForm,
+    /// The remote command being typed for an SSH agent suggestion, by suggestion name.
+    #[serde(default)]
+    pub remote_commands: BTreeMap<String, String>,
     /// The Game files screen.
     #[serde(default)]
     pub game: GameFiles,
+    /// The console has a Raw tab with each agent's raw stream (#547). Off until turned on.
+    #[serde(default)]
+    pub show_raw: bool,
+    /// The Raw tab's kinds of entry the person turned off.
+    #[serde(default)]
+    pub raw_hidden: std::collections::BTreeSet<craft_anything_ai::raw::RawFilter>,
+    /// The agent whose raw stream is showing; `None`: the newest.
+    #[serde(skip)]
+    pub raw_agent: Option<String>,
 }
 
 /// The Game files screen: a game's folder, its archives, the one open and its rows.
@@ -562,24 +619,76 @@ pub struct PluginForm {
     pub id: String,
     /// A command (a local server), an https:// address (a remote one) or a `.wasm` file.
     pub place: String,
-    /// Arguments for a command, separated by spaces.
+    /// Arguments for a command, separated by spaces, or a JSON array of strings as other
+    /// clients' configuration files write them (the only way to give an argument with a space).
     pub args: String,
 }
 
+/// What a plugin's arguments field holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginArgs {
+    /// Arguments separated by spaces.
+    Words(Vec<String>),
+    /// A JSON array of strings, as other clients' configuration files write them.
+    List(Vec<String>),
+    /// Text in square brackets that isn't a JSON array of strings (`[1, 2]`, a trailing comma):
+    /// meant as a list, so it's refused rather than split on spaces (#2153).
+    BadList,
+}
+
+/// Reads a plugin's arguments field: text in square brackets is a JSON list, anything else is
+/// split on spaces.
+pub fn plugin_args(text: &str) -> PluginArgs {
+    let text = text.trim();
+    if text.starts_with('[') && text.ends_with(']') {
+        match serde_json::from_str::<Vec<String>>(text) {
+            Ok(list) => PluginArgs::List(list),
+            Err(_) => PluginArgs::BadList,
+        }
+    } else {
+        PluginArgs::Words(text.split_whitespace().map(str::to_owned).collect())
+    }
+}
+
 impl PluginForm {
-    /// The plugins_add params, or None while it's incomplete.
+    /// Whether the place is a command, the only kind that takes arguments.
+    fn is_command(&self) -> bool {
+        let place = self.place.trim();
+        !(place.starts_with("https://") || place.starts_with("http://") || place.to_ascii_lowercase().ends_with(".wasm"))
+    }
+
+    /// Whether the arguments are in square brackets but aren't a list of quoted words, so the
+    /// form can't be added until they're fixed.
+    pub fn args_refused(&self) -> bool {
+        self.is_command() && plugin_args(&self.args) == PluginArgs::BadList
+    }
+
+    /// The plugins_test params: those of plugins_add for an MCP server (a .wasm file has no
+    /// server to start).
+    pub fn test_params(&self) -> Option<serde_json::Value> {
+        self.params().filter(|p| p.get("wasm").is_none())
+    }
+
+    /// The plugins_add params, or None while it's incomplete or its arguments are refused.
     pub fn params(&self) -> Option<serde_json::Value> {
         let (id, place) = (self.id.trim(), self.place.trim());
         if id.is_empty() || place.is_empty() {
             return None;
         }
-        Some(if place.starts_with("https://") || place.starts_with("http://") {
-            serde_json::json!({"id": id, "url": place})
-        } else if place.to_ascii_lowercase().ends_with(".wasm") {
-            serde_json::json!({"id": id, "wasm": place})
-        } else {
-            serde_json::json!({"id": id, "command": place, "args": self.args.split_whitespace().collect::<Vec<_>>()})
-        })
+        if !self.is_command() {
+            return Some(if place.starts_with("https://") || place.starts_with("http://") {
+                serde_json::json!({"id": id, "url": place})
+            } else {
+                serde_json::json!({"id": id, "wasm": place})
+            });
+        }
+        // A pasted JSON array is the arguments as written; split on spaces it would leave
+        // brackets, quotes and commas in them (#2153).
+        let args = match plugin_args(&self.args) {
+            PluginArgs::Words(args) | PluginArgs::List(args) => args,
+            PluginArgs::BadList => return None,
+        };
+        Some(serde_json::json!({"id": id, "command": place, "args": args}))
     }
 }
 
@@ -604,6 +713,10 @@ impl Default for UiState {
             bottom_open: true,
             selection: None,
             selected_evidence: None,
+            saved_group: Default::default(),
+            chat_attachment: None,
+            focus_composer: false,
+            saved_seen: None,
             palette: PaletteState::default(),
             settings_open: false,
             settings_tab: SettingsTab::General,
@@ -623,7 +736,11 @@ impl Default for UiState {
             pin_draft: Default::default(),
             answers: BTreeMap::new(),
             plugin_form: PluginForm::default(),
+            remote_commands: BTreeMap::new(),
             game: GameFiles::default(),
+            show_raw: false,
+            raw_hidden: Default::default(),
+            raw_agent: None,
         }
     }
 }
@@ -649,8 +766,53 @@ mod tests {
         assert_eq!(f("docs", " https://mcp.example.com/mcp ", "ignored"), Some(serde_json::json!({"id": "docs", "url": "https://mcp.example.com/mcp"})));
         assert_eq!(f("fs", "npx", "-y  @scope/server  /tmp"), Some(serde_json::json!({"id": "fs", "command": "npx", "args": ["-y", "@scope/server", "/tmp"]})));
         assert_eq!(f("words", r"C:\plugins\Words.WASM", "ignored"), Some(serde_json::json!({"id": "words", "wasm": r"C:\plugins\Words.WASM"})));
+        // #2153: a JSON array pasted from another client's configuration is the arguments, spaces
+        // and backslashes included; anything else that starts with a bracket is split as before.
+        assert_eq!(
+            f("ls", "server", r#" ["--stdio", "--workspace", "C:\\my project"] "#),
+            Some(serde_json::json!({"id": "ls", "command": "server", "args": ["--stdio", "--workspace", r"C:\my project"]}))
+        );
+        assert_eq!(f("ls", "server", "[]"), Some(serde_json::json!({"id": "ls", "command": "server", "args": []})));
+        assert_eq!(f("ls", "server", "[1, 2] --x"), Some(serde_json::json!({"id": "ls", "command": "server", "args": ["[1,", "2]", "--x"]})));
         assert_eq!(f("", "npx", ""), None);
         assert_eq!(f("x", "  ", ""), None);
+    }
+
+    #[test]
+    fn only_a_plugin_server_is_tested() {
+        let form = |place: &str| PluginForm { id: "docs".into(), place: place.into(), args: String::new() };
+        assert_eq!(form("npx").test_params(), form("npx").params());
+        assert!(form("https://mcp.example.com/mcp").test_params().is_some());
+        assert_eq!(form("/plugins/words.wasm").test_params(), None);
+        assert_eq!(form("").test_params(), None);
+    }
+
+    #[test]
+    fn bracketed_plugin_arguments_that_arent_a_list_of_quoted_words_are_refused() {
+        let form = |place: &str, args: &str| PluginForm { id: "ls".into(), place: place.into(), args: args.into() };
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(plugin_args(r#" ["--port", "8080"] "#), PluginArgs::List(words(&["--port", "8080"])));
+        assert_eq!(plugin_args("[]"), PluginArgs::List(Vec::new()));
+        assert_eq!(plugin_args(" -y  @scope/server "), PluginArgs::Words(words(&["-y", "@scope/server"])));
+        assert_eq!(plugin_args(""), PluginArgs::Words(Vec::new()));
+        // Doesn't end with a bracket, so it isn't meant as a list: split as before.
+        assert_eq!(plugin_args("[1, 2] --x"), PluginArgs::Words(words(&["[1,", "2]", "--x"])));
+        assert_eq!(plugin_args("--x [1]"), PluginArgs::Words(words(&["--x", "[1]"])));
+        for bad in ["[1, 2]", r#"["a", "b",]"#, r#"[["a"]]"#, r#"["a" "b"]"#, "[--stdio]", "[ ]x]", r#"["a", null]"#] {
+            assert_eq!(plugin_args(bad), PluginArgs::BadList, "{bad}");
+            let f = form("server", bad);
+            assert!(f.args_refused(), "{bad}");
+            assert_eq!(f.params(), None, "a bad list is never saved: {bad}");
+        }
+        // Addresses and .wasm files take no arguments, so what's in the field doesn't stop them.
+        for place in ["https://mcp.example.com/mcp", r"C:\plugins\words.wasm"] {
+            let f = form(place, "[1, 2]");
+            assert!(!f.args_refused(), "{place}");
+            assert!(f.params().is_some(), "{place}");
+        }
+        assert_eq!(form("https://mcp.example.com/a.wasm", "").params(), Some(serde_json::json!({"id": "ls", "url": "https://mcp.example.com/a.wasm"})));
+        // Fixed, the same form is added.
+        assert_eq!(form("server", r#"["a", "b"]"#).params(), Some(serde_json::json!({"id": "ls", "command": "server", "args": ["a", "b"]})));
     }
 
     #[test]

@@ -63,7 +63,7 @@ pub struct ProviderParams {
     pub provider: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetParams {
     /// The provider's key.
@@ -71,6 +71,12 @@ pub struct SetParams {
     /// The asset provider's id (default `fal`).
     #[serde(default)]
     pub provider: Option<String>,
+}
+
+impl std::fmt::Debug for SetParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetParams").field("api_key", &"<redacted>").field("provider", &self.provider).finish()
+    }
 }
 
 /// The session's asset providers (a fork's or a test's, else the built-in ones).
@@ -119,7 +125,7 @@ fn assets_key_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     }
     let hub = hub(ctx)?;
     let stored_in = hub.set_asset_key(to.id(), key)?;
-    crate::keys::refresh_loaded(ctx.session, &hub.keys);
+    crate::keys::refresh_loaded(ctx.session, &hub.engine, &hub.keys);
     Ok(ToolOutput::Value(json!({"provider": to.id(), "stored": true, "stored_in": stored_in})))
 }
 
@@ -128,7 +134,7 @@ fn assets_key_remove(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let from = provider(ctx, p.provider.as_deref())?;
     let hub = hub(ctx)?;
     hub.remove_asset_key(from.id())?;
-    crate::keys::refresh_loaded(ctx.session, &hub.keys);
+    crate::keys::refresh_loaded(ctx.session, &hub.engine, &hub.keys);
     Ok(ToolOutput::Value(json!({"provider": from.id(), "stored": false})))
 }
 

@@ -60,7 +60,7 @@ fn a_merged_cache_variable_adds_merged() {
 fn a_type_declared_in_an_extension_leaves_out_the_extension_prefix() {
     assert_eq!(
         dm("_$s10Foundation15AttributeScopesO14XCUIAutomationE28SyntaxHighlightingAttributesVAfA0B5ScopeADWL"),
-        "lazy protocol witness table cache variable for type Foundation.AttributeScopes.SyntaxHighlightingAttributes and conformance Foundation.AttributeScopes.SyntaxHighlightingAttributes : Foundation.AttributeScope in XCUIAutomation"
+        "lazy protocol witness table cache variable for type (extension in XCUIAutomation):Foundation.AttributeScopes.SyntaxHighlightingAttributes and conformance (extension in XCUIAutomation):Foundation.AttributeScopes.SyntaxHighlightingAttributes : Foundation.AttributeScope in XCUIAutomation"
     );
 }
 
@@ -88,11 +88,11 @@ fn malformed_operands_are_invalid() {
     }
 }
 
-/// A conformance with generic requirements (`…Rzl` before the `W`) is not read, here as for `Wl`, and is reported
-/// invalid with a plain reason rather than a wrong text.
+/// A conformance with generic requirements (`…Rzl` before the `W`) is now read, here as for `Wl`.
 #[test]
-fn a_conformance_with_generic_requirements_is_invalid() {
-    let d = demangle("_$s10Foundation3URLVSgxSgSEsSERzlWL");
-    assert_eq!(d.status, Status::Invalid);
-    assert_eq!(d.reason.as_deref(), Some("a conformance with generic requirements is not supported"));
+fn a_conformance_with_generic_requirements_decodes() {
+    assert_eq!(
+        dm("_$s10Foundation3URLVSgxSgSEsSERzlWL"),
+        "lazy protocol witness table cache variable for type Foundation.URL? and conformance <A where A: Swift.Encodable> A? : Swift.Encodable in Swift"
+    );
 }

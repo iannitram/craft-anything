@@ -1,10 +1,10 @@
 # Code map
 
-Updated: 2026-11-18
+Updated: 2026-12-22 (fork state only; the rest is from 2026-11-18)
 
 This is a fork of `storytold/craft-anything` (MIT OR Apache-2.0). The code is upstream's; the spec and roadmap are upstream's `docs/ROADMAP.md`. This page maps the workspace for a session that needs to find its way, and lists what this fork changed. Upstream's own docs (`docs/STATUS.md`, `docs/extending.md`, `docs/tools.md`, `docs/pitfalls.md`) go deeper on each part.
 
-Fork state on 2026-11-18: `origin/main` is 355 commits behind upstream's `main` (`b60cca57`, 2026-11-18). No sync PR is open. Our own commits are the list under "What this fork changed".
+Fork state on 2026-12-22: upstream's `main` up to `a15e55f3` (0.7.0, 2026-12-22) is merged in. Our own commits are the list under "What this fork changed".
 
 ## Layout
 
